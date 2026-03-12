@@ -1,0 +1,59 @@
+[[LatencyBench]]
+name = "read_heavy_larger_than_memory"
+threads = [1, 4]
+warmup_secs = 3
+measure_secs = 10
+record_cnt = 2_000_000
+memory_size_mb = 8
+key_len = 16
+distribution = "Zipf_0.9"
+workload_mix = { read = 80, update = 20 }
+read_promotion_rate = 30
+
+[[LatencyBench]]
+name = "write_heavy_larger_than_memory"
+threads = [1, 4]
+warmup_secs = 3
+measure_secs = 10
+record_cnt = 2_000_000
+memory_size_mb = 8
+key_len = 16
+distribution = "Zipf_0.9"
+workload_mix = { read = 20, update = 80 }
+read_promotion_rate = 30
+
+[[LatencyBench]]
+name = "read_only_larger_than_memory"
+threads = [1, 4]
+warmup_secs = 3
+measure_secs = 10
+record_cnt = 2_000_000
+memory_size_mb = 8
+key_len = 16
+distribution = "Zipf_0.9"
+workload_mix = { read = 100, update = 0 }
+read_promotion_rate = 30
+
+[[LatencyBench]]
+name = "update_only_larger_than_memory"
+threads = [1, 4]
+warmup_secs = 3
+measure_secs = 10
+record_cnt = 2_000_000
+memory_size_mb = 8
+key_len = 16
+distribution = "Zipf_0.9"
+workload_mix = { read = 0, update = 100 }
+read_promotion_rate = 30
+
+[[LatencyBench]]
+name = "read_heavy_fits_in_memory"
+threads = [1, 4]
+warmup_secs = 3
+measure_secs = 10
+record_cnt = 200_000
+memory_size_mb = 32
+key_len = 16
+distribution = "Zipf_0.9"
+workload_mix = { read = 80, update = 20 }
+read_promotion_rate = 30

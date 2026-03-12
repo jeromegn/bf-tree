@@ -263,6 +263,24 @@ impl LeafStorage {
         Ok(advanced)
     }
 
+    /// Like `evict_from_buffer` but non-blocking: returns `Ok(0)` if the CB lock is contended.
+    pub(crate) fn try_evict_from_buffer(
+        &self,
+        mut callback: impl FnMut(&TombstoneHandle) -> Result<(), TreeError>,
+    ) -> Result<u32, TreeError> {
+        let mut callback = |h| -> Result<TombstoneHandle, TombstoneHandle> {
+            match callback(&h) {
+                Ok(_) => Ok(h),
+                Err(_e) => Err(h),
+            }
+        };
+        match self.circular_buffer.try_evict_one(&mut callback) {
+            Ok(Some(advanced)) => Ok(advanced),
+            Ok(None) | Err(crate::circular_buffer::CircularBufferError::WouldBlock) => Ok(0),
+            Err(_) => Ok(0),
+        }
+    }
+
     /// Returns the dealloc handle.
     /// Errors on contention
     pub(crate) fn begin_dealloc_mini_page(

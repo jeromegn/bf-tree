@@ -41,6 +41,13 @@ use crate::{
 };
 use std::path::Path;
 
+pub(crate) struct BgEvictorState {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    nudge: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
+    tree_ptr: Arc<std::sync::atomic::AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
 /// The bf-tree instance
 pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
@@ -50,6 +57,7 @@ pub struct BfTree {
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool, // If true, there is no permenant storage layer thus no durability guarantee of any upsert in the tree
     pub(crate) mini_page_size_classes: Vec<usize>, // Size classes of mini pages
+    pub(crate) bg_evictor: std::sync::Mutex<Option<BgEvictorState>>,
     #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
     pub metrics_recorder: Option<Arc<ThreadLocal<UnsafeCell<TlsRecorder>>>>, // Per-tree metrics recorder under "metrics-rt-debug" feature
 }
@@ -75,6 +83,17 @@ pub enum ScanIterError {
 
 impl Drop for BfTree {
     fn drop(&mut self) {
+        // Stop background evictor before tearing down storage
+        if let Some(mut state) = self.bg_evictor.lock().unwrap().take() {
+            state.stop.store(true, Ordering::Release);
+            // Wake the evictor in case it's sleeping on the condvar
+            let (_, cvar) = &*state.nudge;
+            cvar.notify_one();
+            if let Some(handle) = state.handle.take() {
+                let _ = handle.join();
+            }
+        }
+
         if let Some(ref wal) = self.wal {
             wal.stop_background_job();
         }
@@ -342,7 +361,7 @@ impl BfTree {
             drop(mini_page_guard);
             let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
 
-            return Ok(Self {
+            let mut tree = Self {
                 root_page_id: AtomicU64::new(root_id),
                 storage: leaf_storage,
                 wal,
@@ -355,10 +374,13 @@ impl BfTree {
                     config.max_fence_len,
                     config.cache_only,
                 ),
+                bg_evictor: std::sync::Mutex::new(None),
                 config,
                 #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
                 metrics_recorder: Some(Arc::new(ThreadLocal::new())),
-            });
+            };
+            tree.start_bg_evictor();
+            return Ok(tree);
         }
 
         let leaf_storage = LeafStorage::new(config.clone(), buffer_ptr);
@@ -367,7 +389,7 @@ impl BfTree {
         assert_eq!(root_id.as_id(), 0);
 
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
-        Ok(Self {
+        let mut tree = Self {
             root_page_id: AtomicU64::new(root_id),
             storage: leaf_storage,
             wal,
@@ -380,10 +402,13 @@ impl BfTree {
                 config.max_fence_len,
                 config.cache_only,
             ),
+            bg_evictor: std::sync::Mutex::new(None),
             config,
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
-        })
+        };
+        tree.start_bg_evictor();
+        Ok(tree)
     }
 
     pub fn config(&self) -> &Config {
@@ -417,11 +442,125 @@ impl BfTree {
     }
 
     pub(crate) fn should_promote_read(&self) -> bool {
-        get_rng().gen_range(0..100) < self.config.read_promotion_rate.load(Ordering::Relaxed)
+        let rate = self.config.read_promotion_rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return false;
+        }
+        // Scale down promotion probability as buffer fills up.
+        // At utilization <= 0.7 (bg evictor target), full rate.
+        // At utilization 1.0, rate is halved.
+        let util = self.buffer_utilization();
+        let effective_rate = if util > 0.7 {
+            let scale = 1.0 - (util - 0.7) / 0.6; // 1.0 at 0.7, 0.5 at 1.0
+            (rate as f64 * scale) as usize
+        } else {
+            rate
+        };
+        effective_rate > 0 && get_rng().gen_range(0..100) < effective_rate
     }
 
     pub(crate) fn should_promote_scan_page(&self) -> bool {
-        get_rng().gen_range(0..100) < self.config.scan_promotion_rate.load(Ordering::Relaxed)
+        let rate = self.config.scan_promotion_rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return false;
+        }
+        let util = self.buffer_utilization();
+        let effective_rate = if util > 0.7 {
+            let scale = 1.0 - (util - 0.7) / 0.6;
+            (rate as f64 * scale) as usize
+        } else {
+            rate
+        };
+        effective_rate > 0 && get_rng().gen_range(0..100) < effective_rate
+    }
+
+    /// Returns approximate buffer utilization (0.0 to 1.0), lock-free.
+    fn buffer_utilization(&self) -> f64 {
+        self.storage.circular_buffer.utilization()
+    }
+
+    /// Spawns the background evictor thread. Called from the constructor.
+    /// The thread sleeps on the condvar until `activate_bg_evictor` sets the
+    /// tree pointer, at which point it begins proactive eviction.
+    pub(crate) fn start_bg_evictor(&mut self) {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let nudge = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
+        let nudge_clone = Arc::clone(&nudge);
+        let tree_ptr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tree_ptr_clone = Arc::clone(&tree_ptr);
+
+        let handle = std::thread::Builder::new()
+            .name("bf-tree-bg-evictor".into())
+            .spawn(move || {
+                const HIGH_WATERMARK: f64 = 0.65;
+                const LOW_WATERMARK: f64 = 0.5;
+                const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(100);
+
+                // Wait for the tree pointer to be set (after tree is at final location)
+                let tree: &BfTree = loop {
+                    if stop_clone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let ptr = tree_ptr_clone.load(Ordering::Acquire);
+                    if ptr != 0 {
+                        // SAFETY: The BfTree outlives this thread — we join in Drop
+                        // before any fields are dropped. The pointer is set by
+                        // activate_bg_evictor once the tree is at its final location.
+                        break unsafe { &*(ptr as *const BfTree) };
+                    }
+                    let (lock, cvar) = &*nudge_clone;
+                    let guard = lock.lock().unwrap();
+                    let _ = cvar.wait_timeout(guard, POLL_INTERVAL);
+                };
+
+                while !stop_clone.load(Ordering::Relaxed) {
+                    let util = tree.buffer_utilization();
+                    if util > HIGH_WATERMARK {
+                        while !stop_clone.load(Ordering::Relaxed)
+                            && tree.buffer_utilization() > LOW_WATERMARK
+                        {
+                            match tree.try_evict_from_circular_buffer() {
+                                Ok(n) if n > 0 => {}
+                                _ => {
+                                    std::thread::yield_now();
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let (lock, cvar) = &*nudge_clone;
+                        let guard = lock.lock().unwrap();
+                        let _ = cvar.wait_timeout(guard, POLL_INTERVAL);
+                    }
+                }
+            })
+            .expect("Failed to spawn background evictor thread");
+
+        self.bg_evictor = std::sync::Mutex::new(Some(BgEvictorState {
+            stop,
+            nudge,
+            tree_ptr,
+            handle: Some(handle),
+        }));
+    }
+
+    /// Wake the background evictor. On first call, also sets the tree pointer
+    /// so the evictor can start working (the tree is now at its final location).
+    #[inline]
+    fn nudge_bg_evictor(&self) {
+        if let Ok(guard) = self.bg_evictor.try_lock() {
+            if let Some(ref state) = *guard {
+                // Activate on first nudge — set the tree pointer
+                if state.tree_ptr.load(Ordering::Relaxed) == 0 {
+                    state
+                        .tree_ptr
+                        .store(self as *const BfTree as usize, Ordering::Release);
+                }
+                let (_, cvar) = &*state.nudge;
+                cvar.notify_one();
+            }
+        }
     }
 
     /// Chance% to promote a base read record to mini page.
@@ -761,6 +900,16 @@ impl BfTree {
         Ok(evicted)
     }
 
+    /// Non-blocking eviction for background evictor. Returns Ok(0) if the lock is contended.
+    fn try_evict_from_circular_buffer(&self) -> Result<usize, TreeError> {
+        let n = self
+            .storage
+            .try_evict_from_buffer(|mini_page_handle: &TombstoneHandle| {
+                eviction_callback(mini_page_handle, self)
+            })?;
+        Ok(n as usize)
+    }
+
     /// Insert a key-value pair to the system, overrides existing value if present.
     ///
     /// ```
@@ -809,6 +958,7 @@ impl BfTree {
             ));
         }
 
+
         let backoff = Backoff::new();
         let mut aggressive_split = false;
 
@@ -831,6 +981,7 @@ impl BfTree {
                     info!("insert failed, started evict from circular buffer");
                     aggressive_split = true;
                     counter!(InsertCircularBufferFull);
+                    self.nudge_bg_evictor();
                     _ = self.evict_from_circular_buffer();
                     continue;
                 }
@@ -872,6 +1023,7 @@ impl BfTree {
             return LeafReadResult::InvalidKey;
         }
 
+
         let backoff = Backoff::new();
 
         info!(key_len = key.len(), "read");
@@ -896,10 +1048,9 @@ impl BfTree {
                 Err(TreeError::CircularBufferFull) => {
                     info!("read promotion failed, started evict from circular buffer");
                     aggressive_split = true;
-                    match self.evict_from_circular_buffer() {
-                        Ok(_) => continue,
-                        Err(_) => continue,
-                    };
+                    self.nudge_bg_evictor();
+                    _ = self.evict_from_circular_buffer();
+                    continue;
                 }
                 Err(_) => {
                     backoff.spin();
@@ -933,6 +1084,7 @@ impl BfTree {
             return;
         }
 
+
         let backoff = Backoff::new();
 
         info!(key_len = key.len(), "delete");
@@ -946,10 +1098,9 @@ impl BfTree {
                 Err(TreeError::CircularBufferFull) => {
                     info!("delete failed, started evict from circular buffer");
                     aggressive_split = true;
-                    match self.evict_from_circular_buffer() {
-                        Ok(_) => continue,
-                        Err(_) => continue,
-                    };
+                    self.nudge_bg_evictor();
+                    _ = self.evict_from_circular_buffer();
+                    continue;
                 }
                 Err(_) => {
                     aggressive_split = true;

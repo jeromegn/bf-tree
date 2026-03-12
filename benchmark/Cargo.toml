@@ -16,6 +16,9 @@ serde = { version = "1.0.199", features = ["derive"] }
 zipf = "7.0.1"
 serde_json = "1.0.116"
 libc = "0.2.154"
+hdrhistogram = "7.5.4"
+toml = "0.8"
+tempfile = "3"
 redb = { version = "1.5.1", optional = true }
 lmdb-rkv = { version = "0.14.0", optional = true }
 sled = { version = "0.34.7", optional = true }
@@ -36,7 +39,7 @@ metrics-rt-debug-all = ["bf-tree/metrics-rt-debug-all"]
 metrics-rt-debug-timer = ["bf-tree/metrics-rt-debug-timer"]
 flamegraph = ["shumai/flamegraph"]
 perf = ["shumai/perf"]
-spdk = ["bf-tree/spdk"]
+#spdk = ["bf-tree/spdk"]
 rocksdb = ["dep:rocksdb"]
 sled = ["dep:sled"]
 redb = ["dep:redb"]
@@ -74,3 +77,7 @@ path = "bin/bftree.rs"
 [[bin]]
 name = "e2e"
 path = "bin/e2e.rs"
+
+[[bin]]
+name = "latency"
+path = "bin/latency.rs"

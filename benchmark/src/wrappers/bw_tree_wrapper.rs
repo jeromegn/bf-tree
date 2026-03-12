@@ -18,8 +18,9 @@ impl BwTreeWrapper {
         config
             .read_record_cache(false)
             .max_mini_page_size(256)
-            .mini_page_binary_search(false)
-            .storage_backend(bf_tree::StorageBackend::IoUringBlocking);
+            .mini_page_binary_search(false);
+        #[cfg(target_os = "linux")]
+        config.storage_backend(bf_tree::StorageBackend::IoUringBlocking);
 
         Self {
             db: BfTree::with_config(config, None).unwrap(),

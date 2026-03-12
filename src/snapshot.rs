@@ -209,17 +209,20 @@ impl BfTree {
             config.max_fence_len,
             config.cache_only,
         );
-        Ok(BfTree {
+        let mut tree = BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
+            bg_evictor: std::sync::Mutex::new(None),
             config,
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
-        })
+        };
+        tree.start_bg_evictor();
+        Ok(tree)
     }
 
     /// Stop the world and take a snapshot of the current state.

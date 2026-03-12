@@ -23,6 +23,7 @@ impl PageCacheWrapper {
             unsafe { std::alloc::alloc(std::alloc::Layout::from_size_align(4096, 4096).unwrap()) };
 
         let mut config = bf_tree::Config::new(file_path, cache_size);
+        #[cfg(target_os = "linux")]
         config.storage_backend(bf_tree::StorageBackend::IoUringBlocking);
         let tree = BfTree::with_config(config, None).unwrap();
         Self {

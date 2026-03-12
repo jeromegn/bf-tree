@@ -32,7 +32,7 @@ impl BfTreeWrapper {
             {
                 config.storage_backend(bf_tree::StorageBackend::Spdk);
             }
-            #[cfg(not(feature = "spdk"))]
+            #[cfg(all(not(feature = "spdk"), target_os = "linux"))]
             {
                 config.storage_backend(bf_tree::StorageBackend::IoUringBlocking);
             }

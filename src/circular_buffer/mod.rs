@@ -639,6 +639,14 @@ impl CircularBuffer {
         unsafe { &*self.states.get() }.tail_addr()
     }
 
+    /// Returns approximate utilization as a fraction (0.0 to 1.0).
+    /// Lock-free, suitable for polling from a background thread.
+    pub fn utilization(&self) -> f64 {
+        let states = unsafe { &*self.states.get() };
+        let used = states.tail_addr().wrapping_sub(states.head_addr());
+        used as f64 / self.capacity as f64
+    }
+
     /// This is used to sanity check that
     /// the given address has already been tombstoned, if not, return false.
     ///
@@ -877,6 +885,82 @@ impl CircularBuffer {
                 backoff.snooze();
             }
         }
+    }
+
+    /// Like `evict_one`, but uses `try_lock` for the initial reservation.
+    /// Returns `Err(CircularBufferError::WouldBlock)` if the lock is contended.
+    pub fn try_evict_one<T>(&self, callback: &mut T) -> Result<Option<u32>, CircularBufferError>
+    where
+        T: FnMut(TombstoneHandle) -> Result<TombstoneHandle, TombstoneHandle>,
+    {
+        let (start_addr, end_addr) = {
+            let (lock, states) = self.try_get_states()?;
+
+            let evicting_addr = states.evicting_addr;
+
+            if evicting_addr == states.tail_addr() {
+                return Ok(None);
+            }
+
+            let evicting_meta = self.get_meta(evicting_addr);
+            let size = evicting_meta.size as usize;
+
+            let advance = size + CB_ALLOC_META_SIZE;
+
+            states.evicting_addr += advance;
+            drop(lock);
+            (evicting_addr, evicting_addr + advance)
+        };
+
+        let meta = self.get_meta(start_addr);
+        let data_ptr = meta.data_ptr();
+
+        let backoff = Backoff::new();
+
+        loop {
+            let h = unsafe { self.acquire_exclusive_dealloc_handle(data_ptr) };
+            match h {
+                Ok(v) => {
+                    match callback(v) {
+                        Ok(h) => {
+                            self.dealloc_inner(h, false);
+                            meta.states.tombstone_to_evicted();
+                            break;
+                        }
+                        Err(h) => {
+                            drop(h);
+                            backoff.spin();
+                        }
+                    };
+                }
+                Err(_) => {
+                    let state = meta.states.state();
+
+                    if state == MetaState::NotReady {
+                        // do nothing and wait for the ptr to be ready.
+                    } else {
+                        if state == MetaState::Tombstone {
+                            meta.states.tombstone_to_evicted();
+                            break;
+                        }
+                        if state == MetaState::FreeListed {
+                            let found =
+                                self.free_list.find_and_remove(data_ptr, meta.size as usize);
+                            if found {
+                                meta.states.free_list_to_tombstone();
+                                meta.states.tombstone_to_evicted();
+                                break;
+                            }
+                        }
+                    }
+                    backoff.spin();
+                }
+            }
+        }
+
+        let (_lock, states) = self.lock_states();
+        _ = self.try_bump_head_address_to_evicting_addr(states);
+        Ok(Some((end_addr - start_addr) as u32))
     }
 
     /// Evict one element from the buffer, it never fails.

@@ -3,7 +3,8 @@
 
 pub mod bench_bftree;
 pub mod bench_e2e;
-mod common;
+pub mod bench_latency;
+pub(crate) mod common;
 mod wrappers;
 
 /// Uniformed interface for a key-value store that can be benchmarked by us.
