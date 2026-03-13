@@ -447,11 +447,13 @@ impl BfTree {
             return false;
         }
         // Scale down promotion probability as buffer fills up.
-        // At utilization <= 0.7 (bg evictor target), full rate.
-        // At utilization 1.0, rate is halved.
+        // At utilization >= 0.9, stop promoting entirely — each promotion
+        // just causes an immediate eviction (pure churn).
         let util = self.buffer_utilization();
-        let effective_rate = if util > 0.7 {
-            let scale = 1.0 - (util - 0.7) / 0.6; // 1.0 at 0.7, 0.5 at 1.0
+        let effective_rate = if util > 0.9 {
+            0
+        } else if util > 0.5 {
+            let scale = 1.0 - (util - 0.5) / 0.4; // 1.0 at 0.5, 0.0 at 0.9
             (rate as f64 * scale) as usize
         } else {
             rate
@@ -465,8 +467,10 @@ impl BfTree {
             return false;
         }
         let util = self.buffer_utilization();
-        let effective_rate = if util > 0.7 {
-            let scale = 1.0 - (util - 0.7) / 0.6;
+        let effective_rate = if util > 0.9 {
+            0
+        } else if util > 0.5 {
+            let scale = 1.0 - (util - 0.5) / 0.4;
             (rate as f64 * scale) as usize
         } else {
             rate
@@ -881,7 +885,7 @@ impl BfTree {
         // Why we need to evict multiple times?
         // because we don't want each alloc to trigger evict, i.e., we want alloc to fail less often.
         // with default 1024 bytes, one eviction allows us to alloc 1024 bytes (4 256-byte mini pages) without failure.
-        const TARGET_EVICT_SIZE: usize = 1024;
+        const TARGET_EVICT_SIZE: usize = 4096;
         let mut evicted = 0;
 
         // A corner case: we may not have enough memory to evict (i.e., the buffer might be empty now)
