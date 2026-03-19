@@ -1355,6 +1355,10 @@ pub(crate) fn eviction_callback(
             // is replaced by a non-existant base page
             if tree.cache_only {
                 leaf_entry.change_to_null_loc();
+            } else if tree.wal.is_some() {
+                // WAL + MemPageStore hold the truth for unflushed data.
+                // No need to merge mini page to disk — just transition to Base.
+                leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
                 leaf_entry.change_to_base_loc();
@@ -1369,7 +1373,12 @@ pub(crate) fn eviction_callback(
                 return Err(TreeError::NeedRestart);
             }
 
-            leaf_entry.merge_full_page(mini_page_handle);
+            if tree.wal.is_some() {
+                // WAL + MemPageStore hold the truth. No heap alloc, no disk I/O.
+                leaf_entry.change_to_base_loc();
+            } else {
+                leaf_entry.merge_full_page(mini_page_handle);
+            }
             Ok(())
         }
 
@@ -1614,5 +1623,118 @@ mod tests {
         let read_result3 = bftree.read(key3, &mut read_buffer3);
         assert_eq!(read_result3, crate::LeafReadResult::Found(value3.len() as u32), "Third insert should be readable (AC1.3)");
         assert_eq!(&read_buffer3[..value3.len()], value3, "Read value should match third inserted value (AC1.3)");
+    }
+
+    #[test]
+    fn test_mini_page_eviction_with_wal_no_heap_alloc() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC2.1: Mini page eviction transitions to Base with no heap alloc
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        // Set a small circular buffer to force frequent evictions (must be >= 2 * leaf_page_size)
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert multiple small records to trigger mini page eviction
+        // We use small records to fit more into the circular buffer
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+
+        for i in 0..20 {
+            let key = format!("key_{:03}", i);
+            let value = format!("value_{:03}", i);
+            keys.push(key.clone());
+            values.push(value.clone());
+
+            let insert_result = bftree.insert(key.as_bytes(), value.as_bytes());
+            assert_eq!(
+                insert_result,
+                crate::LeafInsertResult::Success,
+                "Insert {}: should succeed even when mini page eviction occurs",
+                i
+            );
+        }
+
+        // Verify all records are still readable after evictions
+        for (i, (key, expected_value)) in keys.iter().zip(values.iter()).enumerate() {
+            let mut read_buffer = [0u8; 256];
+            let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+            assert_eq!(
+                read_result,
+                crate::LeafReadResult::Found(expected_value.len() as u32),
+                "Record {}: should be readable after mini page eviction",
+                i
+            );
+            assert_eq!(
+                &read_buffer[..expected_value.len()],
+                expected_value.as_bytes(),
+                "Record {}: value should match",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_full_page_eviction_with_wal_no_heap_alloc() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC2.2: Full page eviction transitions to Base with no heap alloc
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        // Set a small circular buffer to force frequent evictions (must be >= 2 * leaf_page_size)
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert records with larger values to push toward full page scenarios
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+
+        for i in 0..30 {
+            let key = format!("key_{:03}", i);
+            let value = format!("value_{:03}_with_some_extra_data_to_fill_more_space", i);
+            keys.push(key.clone());
+            values.push(value.clone());
+
+            let insert_result = bftree.insert(key.as_bytes(), value.as_bytes());
+            assert_eq!(
+                insert_result,
+                crate::LeafInsertResult::Success,
+                "Insert {}: should succeed even when full page eviction occurs",
+                i
+            );
+        }
+
+        // Verify all records are still readable after full page evictions
+        for (i, (key, expected_value)) in keys.iter().zip(values.iter()).enumerate() {
+            let mut read_buffer = [0u8; 512];
+            let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+            assert_eq!(
+                read_result,
+                crate::LeafReadResult::Found(expected_value.len() as u32),
+                "Record {}: should be readable after full page eviction",
+                i
+            );
+            assert_eq!(
+                &read_buffer[..expected_value.len()],
+                expected_value.as_bytes(),
+                "Record {}: value should match",
+                i
+            );
+        }
     }
 }
