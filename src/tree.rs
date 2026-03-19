@@ -984,17 +984,6 @@ impl BfTree {
         }
     }
 
-    /// Flush the oldest pages from mem_store to disk.
-    /// Returns the number of pages flushed and the oldest_lsn of the last page flushed.
-    ///
-    /// Two-phase process to prevent stale reads:
-    /// 1. select_oldest() identifies candidate pages (does NOT remove from mem_store)
-    /// 2. For each page: acquire write lock → take_page() → merge → write → release
-    ///
-    /// Since take_page() runs under the page table write lock, concurrent reads
-    /// on that page are blocked. When the lock is released, the disk has the merged data.
-    /// No window exists where reads could miss data.
-    ///
     /// Flush a single page's records into the tree, handling overflow with splits.
     /// Returns Ok(()) on success, Err(NeedRestart) if a split fails due to parent being full.
     fn flush_single_page(
@@ -1071,6 +1060,16 @@ impl BfTree {
         Ok(())
     }
 
+    /// Flush the oldest pages from mem_store to disk.
+    /// Returns the number of pages flushed and the oldest_lsn of the last page flushed.
+    ///
+    /// Two-phase process to prevent stale reads:
+    /// 1. select_oldest() identifies candidate pages (does NOT remove from mem_store)
+    /// 2. For each page: acquire write lock → take_page() → merge → write → release
+    ///
+    /// Since take_page() runs under the page table write lock, concurrent reads
+    /// on that page are blocked. When the lock is released, the disk has the merged data.
+    /// No window exists where reads could miss data.
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
@@ -1099,24 +1098,33 @@ impl BfTree {
             };
 
             // Retry loop for NeedRestart during split
+            let mut flush_succeeded = false;
             loop {
                 let result = self.flush_single_page(pid, &records);
                 match result {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        flush_succeeded = true;
+                        break;
+                    }
                     Err(TreeError::NeedRestart) => continue,
                     Err(e) => {
                         // Log unexpected errors but don't panic; skip this page.
                         // This allows the flush to continue with other pages rather than
                         // crashing the entire background flush operation.
-                        eprintln!("flush_single_page failed on page {:?}: {:?}, skipping", pid, e);
+                        eprintln!(
+                            "flush_single_page failed on page {:?}: {:?}, skipping",
+                            pid, e
+                        );
                         break;
                     }
                 }
             }
 
-            max_lsn = max_lsn.max(oldest_lsn);
-
-            flushed_count += 1;
+            // Only update max_lsn and increment count if the flush succeeded
+            if flush_succeeded {
+                max_lsn = max_lsn.max(oldest_lsn);
+                flushed_count += 1;
+            }
         }
 
         (flushed_count, max_lsn)
