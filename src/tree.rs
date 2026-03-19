@@ -811,18 +811,10 @@ impl BfTree {
                     let lsn = wal.append(&write_op, disk_offset);
                     self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Some(ref mem_pages) = self.mem_pages {
-                        let t_up = std::time::Instant::now();
-                        mem_pages.upsert(
-                            pid.as_id() as usize,
-                            write_op.key,
-                            write_op.value,
-                            write_op.op_type,
-                            lsn,
-                            pid.as_id(),
-                        );
-                        self.wal_metrics.mem_pages_upsert_ns.fetch_add(t_up.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    // With skip_writeback removed, the base page is written to disk
+                    // on every insert (via CB mini page merge + Drop). mem_pages is
+                    // only needed if skip_writeback were active (reads after eviction).
+                    // Skipping upsert eliminates ~7GB memory growth and DashMap contention.
                 }
             }
         }
@@ -1363,20 +1355,8 @@ impl BfTree {
                     panic!("Attempt to read a base page while in cache-only mode.");
                 }
 
-                // Check mem_store for pending unflushed operations on this page
-                if let Some(ref mem_pages) = self.mem_pages {
-                    // Use PageID as key (matches write path's pid.as_id())
-                    if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
-                        return Ok(match mem_result {
-                            MemPageResult::Found(value) => {
-                                let len = value.len();
-                                out_buffer[..len].copy_from_slice(&value);
-                                LeafReadResult::Found(len as u32)
-                            }
-                            MemPageResult::Deleted => LeafReadResult::Deleted,
-                        });
-                    }
-                }
+                // With skip_writeback removed, base pages are always up-to-date.
+                // No need to check mem_pages — data is on disk.
 
                 let v = match r {
                     LeafReadResult::Found(v) => v,
