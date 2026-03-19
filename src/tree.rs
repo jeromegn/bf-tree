@@ -742,18 +742,19 @@ impl BfTree {
                 }
 
                 if let Some(wal) = &self.wal {
-                    let lsn = wal.append_and_wait(&write_op, leaf_entry.get_disk_offset());
+                    let disk_offset = leaf_entry.get_disk_offset();
+                    let lsn = wal.append_and_wait(&write_op, disk_offset);
                     leaf_entry.update_lsn(lsn);
-                }
-
-                // Record operation in mem_store for reads against base pages
-                if let Some(ref mem_pages) = self.mem_pages {
-                    mem_pages.upsert(
-                        leaf_entry.get_disk_offset() as usize,
-                        write_op.key,
-                        write_op.value,
-                        write_op.op_type,
-                    );
+                    if let Some(ref mem_pages) = self.mem_pages {
+                        mem_pages.upsert(
+                            disk_offset as usize,
+                            write_op.key,
+                            write_op.value,
+                            write_op.op_type,
+                            lsn,
+                            pid.as_id(),
+                        );
+                    }
                 }
             }
         }
