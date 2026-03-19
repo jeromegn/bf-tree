@@ -1070,7 +1070,7 @@ impl BfTree {
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
         let mut total_records_flushed = 0usize;
-        let max_total_records = 16384;
+        let max_total_records = 65536;
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
             if total_records_flushed >= max_total_records {
