@@ -994,6 +994,7 @@ impl BfTree {
     /// Since take_page() runs under the page table write lock, concurrent reads
     /// on that page are blocked. When the lock is released, the disk has the merged data.
     /// No window exists where reads could miss data.
+    ///
     /// Flush a single page's records into the tree, handling overflow with splits.
     /// Returns Ok(()) on success, Err(NeedRestart) if a split fails due to parent being full.
     fn flush_single_page(
@@ -1103,7 +1104,13 @@ impl BfTree {
                 match result {
                     Ok(()) => break,
                     Err(TreeError::NeedRestart) => continue,
-                    Err(e) => panic!("flush_single_page failed: {:?}", e),
+                    Err(e) => {
+                        // Log unexpected errors but don't panic; skip this page.
+                        // This allows the flush to continue with other pages rather than
+                        // crashing the entire background flush operation.
+                        eprintln!("flush_single_page failed on page {:?}: {:?}, skipping", pid, e);
+                        break;
+                    }
                 }
             }
 
@@ -2301,14 +2308,16 @@ mod tests {
             bftree.insert(key.as_bytes(), value.as_bytes());
         }
 
-        // Force all records to a single page by filling with keys that sort together
+        // Check how many pages accumulated in the mem store
         let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
         let page_count = mem_pages.page_count();
 
-        // Skip if mem_pages is empty (all records fit in cache)
-        if page_count == 0 {
-            return;
-        }
+        // Fail loudly if test configuration does not produce mem_pages records
+        // (indicates records fit entirely in cache, not testing the flush+split path)
+        assert!(
+            page_count > 0,
+            "test configuration must produce mem_pages records to test overflow handling (AC4.2)"
+        );
 
         // Flush the accumulated records
         let (flushed_count, _) = bftree.flush_mem_pages(page_count);
@@ -2375,9 +2384,12 @@ mod tests {
         let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
         let page_count = mem_pages.page_count();
 
-        if page_count == 0 {
-            return;
-        }
+        // Fail loudly if test configuration does not produce mem_pages records
+        // (indicates records fit entirely in cache, not testing the flush+split path)
+        assert!(
+            page_count > 0,
+            "test configuration must produce mem_pages records to test split behavior (AC4.5)"
+        );
 
         // Flush the accumulated records, triggering splits
         let (flushed_count, _) = bftree.flush_mem_pages(page_count);
