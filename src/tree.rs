@@ -42,6 +42,57 @@ use crate::{
 };
 use std::path::Path;
 
+/// Runtime metrics for diagnosing performance bottlenecks.
+pub struct WalMetrics {
+    pub wal_appends: AtomicU64,
+    pub wal_append_ns: AtomicU64,
+    pub page_lock_ns: AtomicU64,
+    pub mem_pages_upsert_ns: AtomicU64,
+    pub cb_full_evictions: AtomicU64,
+    pub cb_full_eviction_ns: AtomicU64,
+    pub need_restart_count: AtomicU64,
+}
+
+impl WalMetrics {
+    pub fn new() -> Self {
+        Self {
+            wal_appends: AtomicU64::new(0),
+            wal_append_ns: AtomicU64::new(0),
+            page_lock_ns: AtomicU64::new(0),
+            mem_pages_upsert_ns: AtomicU64::new(0),
+            cb_full_evictions: AtomicU64::new(0),
+            cb_full_eviction_ns: AtomicU64::new(0),
+            need_restart_count: AtomicU64::new(0),
+        }
+    }
+
+    /// Print a summary of metrics and reset counters.
+    pub fn report_and_reset(&self) -> String {
+        let appends = self.wal_appends.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let append_ns = self.wal_append_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let lock_ns = self.page_lock_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let upsert_ns = self.mem_pages_upsert_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let evictions = self.cb_full_evictions.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let eviction_ns = self.cb_full_eviction_ns.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let restarts = self.need_restart_count.swap(0, std::sync::atomic::Ordering::Relaxed);
+
+        let avg = |total: u64, count: u64| -> u64 {
+            if count > 0 { total / count } else { 0 }
+        };
+
+        format!(
+            "wal_appends={} avg_append={}ns avg_page_lock={}ns avg_upsert={}ns cb_evictions={} avg_evict={}ns restarts={}",
+            appends,
+            avg(append_ns, appends),
+            avg(lock_ns, appends),
+            avg(upsert_ns, appends),
+            evictions,
+            avg(eviction_ns, evictions),
+            restarts,
+        )
+    }
+}
+
 /// The bf-tree instance
 pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
@@ -52,6 +103,7 @@ pub struct BfTree {
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool, // If true, there is no permenant storage layer thus no durability guarantee of any upsert in the tree
     pub(crate) mini_page_size_classes: Vec<usize>, // Size classes of mini pages
+    pub wal_metrics: WalMetrics,
     #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
     pub metrics_recorder: Option<Arc<ThreadLocal<UnsafeCell<TlsRecorder>>>>, // Per-tree metrics recorder under "metrics-rt-debug" feature
 }
@@ -359,6 +411,7 @@ impl BfTree {
                     config.cache_only,
                 ),
                 config,
+                wal_metrics: WalMetrics::new(),
                 #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
                 metrics_recorder: Some(Arc::new(ThreadLocal::new())),
             });
@@ -390,6 +443,7 @@ impl BfTree {
                 config.cache_only,
             ),
             config,
+            wal_metrics: WalMetrics::new(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -677,7 +731,11 @@ impl BfTree {
     fn write_inner(&self, write_op: WriteOp, aggressive_split: bool) -> Result<(), TreeError> {
         let (pid, parent) = self.traverse_to_leaf(write_op.key, aggressive_split)?;
 
+        let t_lock = std::time::Instant::now();
         let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        self.wal_metrics
+            .page_lock_ns
+            .fetch_add(t_lock.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
 
         check_parent!(self, pid, parent);
 
@@ -721,7 +779,8 @@ impl BfTree {
             }
             _ => {
                 // When WAL is enabled, skip writing to DB on Drop — WAL + mem_store handle durability
-                if self.wal.is_some() {
+                let has_wal = self.wal.is_some();
+                if has_wal {
                     leaf_entry.set_skip_writeback(true);
                 }
 
@@ -737,15 +796,33 @@ impl BfTree {
                 )?;
 
                 if leaf_entry.cache_page_about_to_evict(&self.storage) {
-                    // we don't care about the result here
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                if let Some(wal) = &self.wal {
-                    let disk_offset = leaf_entry.get_disk_offset();
+                // Capture disk_offset while we hold the page lock, then release it
+                // BEFORE the WAL append. This avoids holding the page write lock
+                // while waiting for the WAL mutex, which causes cascading blocks
+                // when multiple threads contend on different pages + the WAL.
+                let disk_offset = if has_wal {
+                    Some(leaf_entry.get_disk_offset())
+                } else {
+                    None
+                };
+
+                if !has_wal {
+                    // Non-WAL path: leaf_entry drop writes to disk as before
+                } else {
+                    // WAL path: drop page lock first, then append to WAL
+                    drop(leaf_entry);
+
+                    let wal = self.wal.as_ref().unwrap();
+                    let disk_offset = disk_offset.unwrap();
+                    let t_wal = std::time::Instant::now();
                     let lsn = wal.append(&write_op, disk_offset);
-                    leaf_entry.update_lsn(lsn);
+                    self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(ref mem_pages) = self.mem_pages {
+                        let t_up = std::time::Instant::now();
                         mem_pages.upsert(
                             disk_offset as usize,
                             write_op.key,
@@ -754,6 +831,7 @@ impl BfTree {
                             lsn,
                             pid.as_id(),
                         );
+                        self.wal_metrics.mem_pages_upsert_ns.fetch_add(t_up.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
@@ -846,13 +924,17 @@ impl BfTree {
                         shuttle::thread::yield_now();
                     }
                     counter!(InsertNeedRestart);
+                    self.wal_metrics.need_restart_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     aggressive_split = true;
                 }
                 Err(TreeError::CircularBufferFull) => {
                     info!("insert failed, started evict from circular buffer");
                     aggressive_split = true;
                     counter!(InsertCircularBufferFull);
+                    let t_evict = std::time::Instant::now();
                     _ = self.evict_from_circular_buffer();
+                    self.wal_metrics.cb_full_evictions.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.wal_metrics.cb_full_eviction_ns.fetch_add(t_evict.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 Err(TreeError::Locked) => {

@@ -224,6 +224,7 @@ impl BfTree {
             cache_only: false,
             mini_page_size_classes: size_classes,
             config,
+            wal_metrics: crate::tree::WalMetrics::new(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
