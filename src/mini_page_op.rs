@@ -305,6 +305,20 @@ impl<'a> LeafEntrySLocked<'a> {
         };
         Err(self)
     }
+
+    /// Get the disk offset of the page this entry points to.
+    /// Used for mem_store lookups during reads of base pages.
+    pub(crate) fn get_disk_offset(&self) -> u64 {
+        let page_loc = self.raw_guard.deref();
+        match page_loc {
+            PageLocation::Base(offset) => *offset as u64,
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
+                let mini_page = self.load_cache_page(*ptr);
+                mini_page.next_level.as_offset() as u64
+            }
+            PageLocation::Null => panic!("get_disk_offset on Null page"),
+        }
+    }
 }
 
 pub(crate) enum ReadResult {

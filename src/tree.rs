@@ -23,7 +23,7 @@ use crate::{
     counter,
     error::{ConfigError, TreeError},
     histogram, info,
-    mem_page_store::MemPageStore,
+    mem_page_store::{MemPageStore, MemPageResult},
     mini_page_op::{upgrade_to_full_page, LeafEntryXLocked, LeafOperations, ReadResult},
     nodes::{
         leaf_node::{LeafKVMeta, LeafReadResult, MiniPageNextLevel, OpType},
@@ -1159,6 +1159,21 @@ impl BfTree {
                     panic!("Attempt to read a base page while in cache-only mode.");
                 }
 
+                // Check mem_store for pending unflushed operations on this page
+                if let Some(ref mem_pages) = self.mem_pages {
+                    let disk_offset = leaf.get_disk_offset() as usize;
+                    if let Some(mem_result) = mem_pages.get(disk_offset, key) {
+                        return Ok(match mem_result {
+                            MemPageResult::Found(value) => {
+                                let len = value.len();
+                                out_buffer[..len].copy_from_slice(&value);
+                                LeafReadResult::Found(len as u32)
+                            }
+                            MemPageResult::Deleted => LeafReadResult::Deleted,
+                        });
+                    }
+                }
+
                 let v = match r {
                     LeafReadResult::Found(v) => v,
                     _ => return Ok(r),
@@ -1557,6 +1572,12 @@ mod tests {
             "mem_pages should have bytes after insert (AC1.1)"
         );
 
+        // Verify data is readable (functional correctness - AC1.1)
+        let mut read_buffer = [0u8; 256];
+        let read_result = bftree.read(key, &mut read_buffer);
+        assert_eq!(read_result, crate::LeafReadResult::Found(value.len() as u32), "First insert should be readable (AC1.1)");
+        assert_eq!(&read_buffer[..value.len()], value, "Read value should match inserted value (AC1.1)");
+
         // AC1.2: Perform multiple inserts to verify full page overflow handling doesn't trigger DB writes
         let key2 = b"another_key";
         let value2 = b"another_value";
@@ -1570,6 +1591,12 @@ mod tests {
             "mem_pages should accumulate bytes from second insert (AC1.2)"
         );
 
+        // Verify second insert is readable (functional correctness - AC1.2)
+        let mut read_buffer2 = [0u8; 256];
+        let read_result2 = bftree.read(key2, &mut read_buffer2);
+        assert_eq!(read_result2, crate::LeafReadResult::Found(value2.len() as u32), "Second insert should be readable (AC1.2)");
+        assert_eq!(&read_buffer2[..value2.len()], value2, "Read value should match second inserted value (AC1.2)");
+
         // Perform a third insert to further test the path
         let key3 = b"third_key";
         let value3 = b"third_value";
@@ -1581,6 +1608,11 @@ mod tests {
             bytes_after_third > bytes_after_second,
             "mem_pages should accumulate bytes from third insert"
         );
-    }
 
+        // Verify third insert is readable (functional correctness - AC1.3)
+        let mut read_buffer3 = [0u8; 256];
+        let read_result3 = bftree.read(key3, &mut read_buffer3);
+        assert_eq!(read_result3, crate::LeafReadResult::Found(value3.len() as u32), "Third insert should be readable (AC1.3)");
+        assert_eq!(&read_buffer3[..value3.len()], value3, "Read value should match third inserted value (AC1.3)");
+    }
 }
