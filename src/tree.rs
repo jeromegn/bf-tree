@@ -991,7 +991,10 @@ impl BfTree {
         pid: PageID,
         records: &[(Vec<u8>, Vec<u8>, OpType)],
     ) -> Result<(), TreeError> {
-        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let mut leaf_entry = self
+            .mapping_table()
+            .try_get_mut(&pid)
+            .ok_or(TreeError::Locked)?;
         let base_ref = leaf_entry.load_base_page_mut();
 
         // Try inserting all records
@@ -1022,7 +1025,10 @@ impl BfTree {
         // Re-traverse to get parent
         let (_found_pid, parent) = self.traverse_to_leaf(overflow_key, true)?;
 
-        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let mut leaf_entry = self
+            .mapping_table()
+            .try_get_mut(&pid)
+            .ok_or(TreeError::Locked)?;
         let base_ref = leaf_entry.load_base_page_mut();
 
         // Compute split key — get_split_key(false) returns (Vec<u8>, u16) for non-cache-only mode
@@ -1097,29 +1103,32 @@ impl BfTree {
                 None => continue, // Already taken by concurrent flush or removed
             };
 
-            // Retry loop for NeedRestart during split (bounded to prevent livelock)
-            let mut flush_succeeded = false;
-            let max_retries = 100;
-            for _attempt in 0..max_retries {
-                let result = self.flush_single_page(pid, &records);
-                match result {
-                    Ok(()) => {
-                        flush_succeeded = true;
-                        break;
+            // Try flush — non-blocking. If page is locked by insert thread, put records back.
+            let result = self.flush_single_page(pid, &records);
+            let flush_succeeded = match result {
+                Ok(()) => true,
+                Err(TreeError::NeedRestart) => {
+                    // Put records back for next flush cycle
+                    for (key, value, op_type) in &records {
+                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                     }
-                    Err(TreeError::NeedRestart) => continue,
-                    Err(e) => {
-                        // Log unexpected errors but don't panic; skip this page.
-                        // This allows the flush to continue with other pages rather than
-                        // crashing the entire background flush operation.
-                        eprintln!(
-                            "flush_single_page failed on page {:?}: {:?}, skipping",
-                            pid, e
-                        );
-                        break;
-                    }
+                    false
                 }
-            }
+                Err(TreeError::Locked) => {
+                    // Page is locked by another thread — put records back
+                    for (key, value, op_type) in &records {
+                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                    }
+                    false
+                }
+                Err(e) => {
+                    eprintln!(
+                        "flush_single_page failed on page {:?}: {:?}, skipping",
+                        pid, e
+                    );
+                    false
+                }
+            };
 
             // Only update max_lsn and increment count if the flush succeeded
             if flush_succeeded {

@@ -127,6 +127,20 @@ impl PageTable {
         )
     }
 
+    /// Non-blocking try_get_mut. Returns None if the page is already locked.
+    pub(crate) fn try_get_mut(&self, pid: &PageID) -> Option<LeafEntryXLocked<'_>> {
+        let id = pid.as_id();
+        let v = self.table.get(id);
+        let v = v.try_write().ok()?;
+        Some(LeafEntryXLocked::new(
+            v,
+            #[cfg(feature = "tracing")]
+            *pid,
+            self.vfs.as_ref(),
+            self.config.leaf_page_size,
+        ))
+    }
+
     /// Mostly, you need to clean up the offset, i.e., adding the offset to the free list.
     #[must_use = "this function allocates resources, your responsibility to cleanup if not used."]
     pub(crate) fn alloc_base_page_mapping(&self) -> (PageID, LeafEntryXLocked<'_>) {
