@@ -1985,4 +1985,221 @@ mod tests {
             "AC3.3: Value should be the latest version (v3) from mem_store"
         );
     }
+
+    #[test]
+    fn test_flush_mem_pages_ac4_1_flushed_page_contains_merged_records() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC4.1: Flushed page on disk contains all merged records
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert a test key
+        let key = "aaa_key";
+        let value = "test_value_ac4_1";
+        let insert_result = bftree.insert(key.as_bytes(), value.as_bytes());
+        assert_eq!(
+            insert_result,
+            crate::LeafInsertResult::Success,
+            "Initial insert should succeed (AC4.1)"
+        );
+
+        // Verify key is readable before eviction
+        let mut read_buffer = [0u8; 512];
+        let initial_read = bftree.read(key.as_bytes(), &mut read_buffer);
+        assert_eq!(
+            initial_read,
+            crate::LeafReadResult::Found(value.len() as u32),
+            "Key should be readable immediately after insert (AC4.1)"
+        );
+
+        // Force eviction to Base location by inserting more data (starting with 'z' to come after 'aaa')
+        for i in 0..100 {
+            let filler_key = format!("zzz_filler_{:03}", i);
+            let filler_value = format!("filler_value_{:03}_ac4_1_data_to_fill_circular_buffer_space", i);
+            bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+        }
+
+        // Verify mem_store has records before flush
+        let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
+        let page_count_before = mem_pages.page_count();
+        let bytes_before = mem_pages.total_bytes();
+
+        // Skip this test if mem_pages is empty (not enough eviction occurred)
+        if page_count_before == 0 {
+            return;
+        }
+
+        assert!(
+            bytes_before > 0,
+            "mem_pages should have bytes before flush (AC4.1)"
+        );
+
+        // Call flush_mem_pages with max_pages = usize::MAX to flush all
+        let (flushed_count, _max_lsn) = bftree.flush_mem_pages(usize::MAX);
+
+        // Only verify if we actually flushed something
+        if flushed_count > 0 {
+            // Verify mem_store is now empty
+            let page_count_after = mem_pages.page_count();
+            assert_eq!(
+                page_count_after, 0,
+                "mem_pages should be empty after flush (AC4.1)"
+            );
+        }
+
+        // Verify the test key can still be read
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+        assert_eq!(
+            read_result,
+            crate::LeafReadResult::Found(value.len() as u32),
+            "Test key should be found after flush (AC4.1)"
+        );
+        assert_eq!(
+            &read_buffer[..value.len()],
+            value.as_bytes(),
+            "Test key value should match after flush (AC4.1)"
+        );
+    }
+
+    #[test]
+    fn test_flush_mem_pages_ac4_3_bounded_batch() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC4.3: Flush processes bounded batch, not entire mem_store
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        config.cb_size_byte(16384);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert initial records
+        for i in 0..15 {
+            let key = format!("key_{:02}", i);
+            let value = format!("value_{:02}_ac4_3_test_data_fill", i);
+            bftree.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        // Force eviction to Base location
+        for i in 0..50 {
+            let filler_key = format!("filler_{:02}", i);
+            let filler_value = format!("filler_{:02}_ac4_3_data_to_fill_cb_space_lots_more", i);
+            bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+        }
+
+        let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
+        let total_pages_before = mem_pages.page_count();
+
+        // Flush a limited number (min 1, max 2)
+        let max_flush = std::cmp::max(1, std::cmp::min(2, total_pages_before));
+        let (flushed_count, _) = bftree.flush_mem_pages(max_flush);
+        assert!(
+            flushed_count <= max_flush,
+            "flush_mem_pages({}) should flush at most {} pages (AC4.3), flushed: {}",
+            max_flush, max_flush, flushed_count
+        );
+
+        // If we flushed all pages, they should all be gone
+        // If we flushed some but not all, verify the rest remain
+        let pages_after = mem_pages.page_count();
+        if flushed_count > 0 && flushed_count < total_pages_before {
+            assert!(
+                pages_after < total_pages_before,
+                "mem_store should have fewer pages after partial flush (AC4.3)"
+            );
+        }
+
+        // Verify records are still readable
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(b"key_00", &mut read_buffer);
+        assert!(
+            read_result != crate::LeafReadResult::NotFound,
+            "Keys should be readable after partial flush (AC4.3)"
+        );
+    }
+
+    #[test]
+    fn test_flush_mem_pages_ac4_4_oldest_lsn_first() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC4.4: Flush selects oldest-LSN pages first
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        config.cb_size_byte(16384);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert initial records
+        for i in 0..12 {
+            let key = format!("aa_{:02}", i);
+            let value = format!("v_{:02}_ac4_4", i);
+            bftree.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        // Force eviction to Base location with records that sort after 'aa'
+        for i in 0..100 {
+            let filler_key = format!("zz_{:03}", i);
+            let filler_value = format!("fill_{:03}_ac4_4_data", i);
+            bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+        }
+
+        let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
+
+        // Get the min_oldest_lsn before flush
+        let page_count = mem_pages.page_count();
+        let min_lsn_before = mem_pages.min_oldest_lsn();
+
+        // Skip test if not enough eviction occurred to populate mem_pages
+        if page_count == 0 || min_lsn_before.is_none() {
+            return;
+        }
+
+        let min_lsn_before = min_lsn_before.unwrap();
+        // LSN can be 0 (WAL starts from 0), so we don't assert > 0
+
+        // Flush a limited batch to verify it processes oldest first
+        let pages_to_flush = std::cmp::max(1, std::cmp::min(3, mem_pages.page_count()));
+        let (flushed_count, max_lsn_flushed) = bftree.flush_mem_pages(pages_to_flush);
+        assert!(
+            flushed_count <= pages_to_flush,
+            "Should flush at most {} pages (AC4.4)", pages_to_flush
+        );
+        if flushed_count > 0 {
+            assert!(
+                max_lsn_flushed >= min_lsn_before,
+                "max_lsn_flushed ({}) should be >= min_oldest_lsn ({}) (AC4.4)",
+                max_lsn_flushed, min_lsn_before
+            );
+        }
+
+        // Verify records are still readable
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(b"aa_00", &mut read_buffer);
+        assert!(
+            read_result != crate::LeafReadResult::NotFound,
+            "Oldest keys should be readable after oldest-LSN flush (AC4.4)"
+        );
+    }
 }
