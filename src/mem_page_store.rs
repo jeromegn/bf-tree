@@ -13,6 +13,10 @@ pub(crate) type PageRecords = Vec<(Vec<u8>, Vec<u8>, OpType)>;
 struct MemPage {
     /// key → (value, op_type). Sorted by key (BTreeMap).
     records: BTreeMap<Vec<u8>, (Vec<u8>, OpType)>,
+    /// LSN of the first record added to this page (oldest unflushed record)
+    oldest_lsn: u64,
+    /// PageID (as_id() value, without ID_MASK) for this page, used by flush to acquire write lock
+    pid_id: u64,
 }
 
 /// In-memory page store keyed by disk offset.
@@ -39,10 +43,14 @@ impl MemPageStore {
         key: &[u8],
         value: &[u8],
         op_type: OpType,
+        lsn: u64,
+        pid_id: u64,
     ) {
         let new_bytes = key.len() + value.len();
         let mut entry = self.pages.entry(page_offset).or_insert_with(|| MemPage {
             records: BTreeMap::new(),
+            oldest_lsn: lsn,
+            pid_id,
         });
         let old_bytes = if let Some((old_val, _)) = entry.records.get(key) {
             key.len() + old_val.len()
@@ -120,6 +128,62 @@ impl MemPageStore {
                 .sum();
             self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// Select the `max_pages` pages with the oldest LSNs.
+    /// Returns Vec of (page_offset, pid_id, oldest_lsn) sorted by oldest_lsn.
+    /// Does NOT remove pages from the store — use take_page() after acquiring locks.
+    #[allow(dead_code)]
+    pub(crate) fn select_oldest(
+        &self,
+        max_pages: usize,
+    ) -> Vec<(usize, u64, u64)> {
+        let mut candidates: Vec<(usize, u64, u64)> = self
+            .pages
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().pid_id, entry.value().oldest_lsn))
+            .collect();
+
+        candidates.sort_by_key(|&(_, _, lsn)| lsn);
+        candidates.truncate(max_pages);
+        candidates
+    }
+
+    /// Atomically take a page's records from the store.
+    /// Call this while holding the page table write lock to prevent stale reads.
+    /// Returns None if the page was already taken by another flush or removed.
+    #[allow(dead_code)]
+    pub(crate) fn take_page(
+        &self,
+        page_offset: usize,
+    ) -> Option<PageRecords> {
+        if let Some((_, page)) = self.pages.remove(&page_offset) {
+            let bytes: usize = page
+                .records
+                .iter()
+                .map(|(k, (v, _))| k.len() + v.len())
+                .sum();
+            self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+
+            let records: PageRecords = page
+                .records
+                .into_iter()
+                .map(|(k, (v, op))| (k, v, op))
+                .collect();
+            Some(records)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the minimum oldest_lsn across all pages.
+    /// Returns None if the store is empty.
+    #[allow(dead_code)]
+    pub(crate) fn min_oldest_lsn(&self) -> Option<u64> {
+        self.pages
+            .iter()
+            .map(|entry| entry.value().oldest_lsn)
+            .min()
     }
 }
 
