@@ -18,6 +18,7 @@ mod wal;
 pub mod metric;
 
 mod mini_page_op;
+mod mem_page_store;
 mod range_scan;
 mod storage;
 pub(crate) mod sync;
