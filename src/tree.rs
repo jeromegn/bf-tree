@@ -1075,12 +1075,6 @@ impl BfTree {
             None => return (0, 0),
         };
 
-        // Only flush when there are multiple pages — if there's only 1 page,
-        // it's the hot page and locking it blocks all inserts.
-        if mem_pages.page_count() <= 1 {
-            return (0, 0);
-        }
-
         let candidates = mem_pages.select_oldest(max_pages);
         if candidates.is_empty() {
             return (0, 0);
@@ -1090,44 +1084,64 @@ impl BfTree {
         let mut max_lsn: u64 = 0;
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
-            let pid = PageID::from_id(pid_id);
-
-            // Non-blocking lock — skip busy pages
-            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
-                Some(entry) => entry,
-                None => continue,
-            };
-
-            // Take records while holding page lock
+            // Take records from mem_pages (no page lock needed for this)
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
                 None => continue,
             };
 
-            // Load base page and insert as many records as fit
-            let base_ref = leaf_entry.load_base_page_mut();
-            let mut remaining = Vec::new();
-
-            for (key, value, op_type) in records {
-                if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
-                    base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
-                    if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
-                        remaining.push((key, value, op_type));
+            // Insert each record through the normal write path.
+            // Each insert briefly acquires its own page lock via traverse_to_leaf,
+            // handles splits naturally, and writes to disk (skip_writeback=false).
+            // No WAL append needed — records are already durable in the WAL.
+            let mut failed = false;
+            for (key, value, op_type) in &records {
+                let mut done = false;
+                let backoff = Backoff::new();
+                for _ in 0..1000 {
+                    let result = (|| -> Result<(), TreeError> {
+                        let (pid, parent) = self.traverse_to_leaf(key, true)?;
+                        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+                        check_parent!(self, pid, parent);
+                        leaf_entry.insert(
+                            key,
+                            value,
+                            parent,
+                            *op_type,
+                            &self.storage,
+                            &self.write_load_full_page,
+                            &self.cache_only,
+                            &self.mini_page_size_classes,
+                        )?;
+                        // leaf_entry drops: skip_writeback=false → writes to disk
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => { done = true; break; }
+                        Err(TreeError::NeedRestart) => continue,
+                        Err(TreeError::CircularBufferFull) => {
+                            let _ = self.evict_from_circular_buffer();
+                        }
+                        Err(TreeError::Locked) => { backoff.snooze(); }
+                        Err(_) => break,
                     }
                 }
-            }
-
-            // leaf_entry drops here: skip_writeback=false so base page writes to disk
-            drop(leaf_entry);
-
-            if !remaining.is_empty() {
-                for (key, value, op_type) in &remaining {
-                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                if !done {
+                    failed = true;
+                    break;
                 }
             }
 
-            flushed_count += 1;
-            max_lsn = max_lsn.max(oldest_lsn);
+            if failed {
+                // Put all records back — some may have been written to disk
+                // but duplicates are handled by insert (update in place)
+                for (key, value, op_type) in &records {
+                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                }
+            } else {
+                flushed_count += 1;
+                max_lsn = max_lsn.max(oldest_lsn);
+            }
         }
 
         (flushed_count, max_lsn)
