@@ -18,7 +18,7 @@ mod wal;
 pub mod metric;
 
 mod mini_page_op;
-mod mem_page_store;
+pub mod mem_page_store;
 mod range_scan;
 mod storage;
 pub(crate) mod sync;
@@ -31,6 +31,7 @@ mod utils;
 
 pub use config::{Config, StorageBackend, WalConfig};
 pub use error::ConfigError;
+pub use mem_page_store::{MemPageResult, MemPageStore};
 pub use nodes::leaf_node::LeafReadResult;
 pub use range_scan::{ScanIter, ScanReturnField};
 pub use tree::{BfTree, LeafInsertResult, ScanIterError};

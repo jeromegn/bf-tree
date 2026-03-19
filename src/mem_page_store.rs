@@ -22,7 +22,7 @@ struct MemPage {
 /// In-memory page store keyed by disk offset.
 /// Holds all pending (unflushed) record operations per page.
 /// Deduplicates by key (latest op wins). Sorted for efficient merge.
-pub(crate) struct MemPageStore {
+pub struct MemPageStore {
     pages: DashMap<usize, MemPage>,
     total_bytes: AtomicUsize,
 }
@@ -69,8 +69,7 @@ impl MemPageStore {
 
     /// Look up a key in a specific page. Returns the latest value/delete status.
     /// Used in Phase 3 (read path through MemPageStore).
-    #[allow(dead_code)]
-    pub(crate) fn get(&self, page_offset: usize, key: &[u8]) -> Option<MemPageResult> {
+    pub fn get(&self, page_offset: usize, key: &[u8]) -> Option<MemPageResult> {
         if let Some(page) = self.pages.get(&page_offset) {
             if let Some((value, op_type)) = page.records.get(key) {
                 return match op_type {
@@ -86,15 +85,13 @@ impl MemPageStore {
 
     /// Returns total bytes accumulated in the store.
     /// Used in Phase 3 and later for monitoring.
-    #[allow(dead_code)]
-    pub(crate) fn total_bytes(&self) -> usize {
+    pub fn total_bytes(&self) -> usize {
         self.total_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns number of pages with pending records.
     /// Used in Phase 3 and later for monitoring.
-    #[allow(dead_code)]
-    pub(crate) fn page_count(&self) -> usize {
+    pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
@@ -189,8 +186,7 @@ impl MemPageStore {
 
 /// Result of a lookup in MemPageStore.
 /// Used in Phase 3 (read path through MemPageStore).
-#[allow(dead_code)]
-pub(crate) enum MemPageResult {
+pub enum MemPageResult {
     Found(Vec<u8>),
     Deleted,
 }

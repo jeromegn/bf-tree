@@ -47,7 +47,7 @@ pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
     pub(crate) storage: LeafStorage,
     pub(crate) wal: Option<Arc<WriteAheadLog>>,
-    pub(crate) mem_pages: Option<MemPageStore>,
+    pub mem_pages: Option<MemPageStore>,
     pub(crate) config: Arc<Config>,
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool, // If true, there is no permenant storage layer thus no durability guarantee of any upsert in the tree
@@ -1163,6 +1163,16 @@ impl BfTree {
         }
 
         flushed
+    }
+
+    /// Trigger CB eviction. Public API for background eviction threads.
+    pub fn evict(&self) {
+        let _ = self.evict_from_circular_buffer();
+    }
+
+    /// Sync the DB file to disk (fsync).
+    pub fn sync_data(&self) {
+        self.storage.flush();
     }
 
     /// Scan records in the tree, with starting key and desired scan count.

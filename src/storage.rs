@@ -341,6 +341,10 @@ impl LeafStorage {
         }
         Ok(new_page)
     }
+
+    pub(crate) fn flush(&self) {
+        self.page_table.vfs.flush();
+    }
 }
 
 pub(crate) struct DiskOffsetGuard<'a> {
