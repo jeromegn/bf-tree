@@ -1130,6 +1130,40 @@ impl BfTree {
         (flushed_count, max_lsn)
     }
 
+    /// Checkpoint: flush pending mem_store pages to disk, then reclaim WAL space.
+    ///
+    /// 1. Flush oldest pages from mem_store to disk
+    /// 2. Compute safe LSN (minimum unflushed LSN remaining in mem_store)
+    /// 3. Reclaim WAL segments up to safe LSN
+    ///
+    /// Returns the number of pages flushed.
+    pub fn checkpoint(&self, max_flush_pages: usize) -> usize {
+        let (flushed, _) = self.flush_mem_pages(max_flush_pages);
+
+        if let (Some(wal), Some(mem_pages)) = (&self.wal, &self.mem_pages) {
+            // Safe LSN: everything below the minimum oldest_lsn still in mem_store
+            // has been flushed to disk and is safe to reclaim from WAL.
+            let safe_lsn = match mem_pages.min_oldest_lsn() {
+                Some(min_lsn) => {
+                    if min_lsn > 0 {
+                        min_lsn - 1 // Everything below min_lsn is safe
+                    } else {
+                        0
+                    }
+                }
+                None => {
+                    // mem_store is empty — all records have been flushed.
+                    // The flushed_lsn from WAL is the safe point.
+                    // Use u64::MAX to indicate "everything is safe"
+                    u64::MAX
+                }
+            };
+            wal.checkpoint(safe_lsn);
+        }
+
+        flushed
+    }
+
     /// Scan records in the tree, with starting key and desired scan count.
     /// Returns a iterator that yields key-value pairs.
     pub fn scan_with_count<'a>(
