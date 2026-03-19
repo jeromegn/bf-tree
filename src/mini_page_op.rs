@@ -410,6 +410,11 @@ impl<'a> LeafEntryXLocked<'a> {
         }
     }
 
+    /// Set the page location directly. Used by flush to atomically swap Base offsets.
+    pub(crate) fn set_page_location(&mut self, loc: PageLocation) {
+        *self.raw_guard.deref_mut() = loc;
+    }
+
     pub(crate) fn with_buffer(
         raw_guard: RwLockWriteGuard<'a, PageLocation>,
         file_handle: &'a dyn VfsImpl,

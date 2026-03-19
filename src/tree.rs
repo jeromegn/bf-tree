@@ -803,28 +803,29 @@ impl BfTree {
                 // BEFORE the WAL append. This avoids holding the page write lock
                 // while waiting for the WAL mutex, which causes cascading blocks
                 // when multiple threads contend on different pages + the WAL.
-                let disk_offset = if has_wal {
-                    Some(leaf_entry.get_disk_offset())
-                } else {
-                    None
-                };
-
                 if !has_wal {
                     // Non-WAL path: leaf_entry drop writes to disk as before
                 } else {
-                    // WAL path: drop page lock first, then append to WAL
+                    // Capture disk_offset for WAL, then drop page lock
+                    let disk_offset = leaf_entry.get_disk_offset();
                     drop(leaf_entry);
 
                     let wal = self.wal.as_ref().unwrap();
-                    let disk_offset = disk_offset.unwrap();
                     let t_wal = std::time::Instant::now();
                     let lsn = wal.append(&write_op, disk_offset);
                     self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(ref mem_pages) = self.mem_pages {
                         let t_up = std::time::Instant::now();
+                        // Key by PageID (unique per page), NOT disk_offset
+                        let page_key = pid.as_id() as usize;
+                        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n < 20 || (n < 1000 && n % 100 == 0) || n % 10000 == 0 {
+                            eprintln!("  upsert page_key={} pid={} disk_offset={}", page_key, pid.raw(), disk_offset);
+                        }
                         mem_pages.upsert(
-                            disk_offset as usize,
+                            page_key,
                             write_op.key,
                             write_op.value,
                             write_op.op_type,
@@ -1062,13 +1063,17 @@ impl BfTree {
         }
     }
 
-    /// Flush mem_pages records directly to base pages on disk.
-    /// For each page: load base page, insert as many records as fit (no splits),
-    /// put back any that don't fit. Over multiple cycles, the tree naturally splits
-    /// from regular inserts and flush gradually drains mem_pages.
+    /// Flush mem_pages records to disk WITHOUT blocking the write path.
     ///
-    /// Only flushes pages that have at least 2 entries in mem_pages (avoids locking
-    /// the single hot page during early tree life when everything maps to one page).
+    /// For each candidate page:
+    /// 1. Take a batch of records from mem_pages (no page lock)
+    /// 2. Read the old base page from disk via VFS (no page lock)
+    /// 3. Merge records into a local buffer copy
+    /// 4. Write the merged page to a NEW disk offset (no page lock)
+    /// 5. Briefly lock the page to swap Base(old) → Base(new) (microseconds)
+    ///
+    /// The write path is never blocked during steps 1-4 (the expensive I/O).
+    /// Step 5 is a trivial pointer swap under the lock.
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
@@ -1080,45 +1085,83 @@ impl BfTree {
             return (0, 0);
         }
 
+        let vfs = &self.storage.vfs;
+        let page_size = self.config.leaf_page_size;
+        let max_fence_len = self.config.max_fence_len;
+
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
         let mut total_records_flushed = 0usize;
-        let max_total_records = 4096; // Cap total records per flush cycle
+        let max_total_records = 4096;
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
             if total_records_flushed >= max_total_records {
                 break;
             }
-            let pid = PageID::from_id(pid_id);
 
-            // Try lock FIRST (non-blocking), then take batch while holding the lock.
-            // This avoids take+putback overhead when the page is busy.
-            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
-                Some(e) => e,
-                None => continue, // Page busy, skip — records stay in mem_pages
-            };
-
-            // Now take a small batch while we hold the page lock
+            // Step 1: Take a batch of records (no page lock needed)
             let budget = max_total_records.saturating_sub(total_records_flushed);
             let to_flush = match mem_pages.take_batch(page_offset, budget) {
                 Some(r) => r,
                 None => continue,
             };
-            let base_ref = leaf_entry.load_base_page_mut();
 
+            // Step 2: Read old base page from disk into a local buffer (no page lock)
+            let mut buf = vec![0u8; page_size];
+            vfs.read(page_offset, &mut buf);
+            let base_page = unsafe { &mut *(buf.as_mut_ptr() as *mut LeafNode) };
+
+            // Step 3: Merge records into the local copy
             let mut count = 0;
             for (key, value, op_type) in &to_flush {
-                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
-                    base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
-                    if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
-                        // Page full — put this record back
+                if !base_page.insert(key, value, *op_type, max_fence_len) {
+                    base_page.consolidate_inner(OpType::Insert, None, true, false, None);
+                    if !base_page.insert(key, value, *op_type, max_fence_len) {
+                        // Page full — put record back
                         mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                         continue;
                     }
                 }
                 count += 1;
             }
-            drop(leaf_entry); // writes merged base page to disk
+
+            if count == 0 {
+                // Nothing merged — put all records back
+                for (key, value, op_type) in &to_flush {
+                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                }
+                continue;
+            }
+
+            // Step 4: Write merged page to a NEW disk offset (no page lock)
+            let new_offset = vfs.alloc_offset(page_size);
+            vfs.write(new_offset, &buf);
+
+            // Step 5: Briefly lock the page to swap Base(old) → Base(new)
+            // This is a trivial pointer swap — microseconds under the lock.
+            let pid = PageID::from_id(pid_id);
+            let mut leaf_entry = self.mapping_table().get_mut(&pid);
+            let loc = leaf_entry.get_page_location();
+            match loc {
+                PageLocation::Base(offset) if *offset == page_offset => {
+                    // Page is still at the old base offset — swap to new
+                    leaf_entry.set_page_location(PageLocation::Base(new_offset));
+                    vfs.dealloc_offset(page_offset);
+                }
+                PageLocation::Mini(_) | PageLocation::Full(_) => {
+                    // Page has been loaded into CB since we read it.
+                    // The CB version has newer data. Update the mini page's
+                    // next_level to point to the new base offset so when
+                    // the page is evicted, it uses our merged data.
+                    // For now, just dealloc the new offset — our merge is stale.
+                    vfs.dealloc_offset(new_offset);
+                }
+                _ => {
+                    // Page moved — our merge is stale, dealloc
+                    vfs.dealloc_offset(new_offset);
+                }
+            }
+            drop(leaf_entry);
 
             total_records_flushed += count;
             flushed_count += 1;
@@ -1371,8 +1414,8 @@ impl BfTree {
 
                 // Check mem_store for pending unflushed operations on this page
                 if let Some(ref mem_pages) = self.mem_pages {
-                    let disk_offset = leaf.get_disk_offset() as usize;
-                    if let Some(mem_result) = mem_pages.get(disk_offset, key) {
+                    // Use PageID as key (matches write path's pid.as_id())
+                    if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
                         return Ok(match mem_result {
                             MemPageResult::Found(value) => {
                                 let len = value.len();

@@ -59,7 +59,7 @@ fn main() {
                     }
                 }
 
-                tree.checkpoint(64);
+                // tree.checkpoint(64); // DISABLED for page_count diagnosis
 
                 if tick % 100 == 0 {
                     if let Some(ref mem_pages) = tree.mem_pages {
@@ -75,33 +75,43 @@ fn main() {
         });
     }
 
-    // --- Ingest: match benchmark's ingest() function ---
-    // Keys: 16-byte random-ish, Values: 100 bytes (matching --value-size 100)
-    let total = 100_000;
-    let value = vec![42u8; 100];
+    // --- Ingest: match benchmark (1M items, 8 threads for read-write phase) ---
+    let total = 100_000u64;
+    let value = vec![42u8; 64]; // --value-size 64
 
-    eprintln!("Starting ingestion of {total} items...");
+    // Debug: check how many unique pages exist after ingestion
+    eprintln!("Starting ingestion of {total} items (single-threaded, then 8-thread read-write)...");
     let start = Instant::now();
-    let mut count = 0u64;
+    let count = std::sync::atomic::AtomicU64::new(0);
 
+    // Single-threaded ingestion (matching benchmark's ingest())
+    // Keys: u64 big-endian bytes (8 bytes), matching x.to_be_bytes()
     for i in 0..total {
-        // Benchmark uses random keys, but sequential is fine for repro
-        let key = format!("{:016}", i);
-        tree.insert(key.as_bytes(), &value);
-        count += 1;
+        let key = (i as u64).to_be_bytes();
+        tree.insert(&key, &value);
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        if count % 10_000 == 0 {
+        let c = count.load(std::sync::atomic::Ordering::Relaxed);
+        if c % 100_000 == 0 {
             eprintln!(
-                "Ingested {count}/{total} in {:?} ({:.0} ops/sec)",
+                "Ingested {c}/{total} in {:?} ({:.0} ops/sec)",
                 start.elapsed(),
-                count as f64 / start.elapsed().as_secs_f64()
+                c as f64 / start.elapsed().as_secs_f64()
             );
         }
     }
 
+    let final_count = count.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some(ref mem_pages) = tree.mem_pages {
+        eprintln!(
+            "After ingestion: mem_pages={:.1}MB/{} pages",
+            mem_pages.total_bytes() as f64 / 1048576.0,
+            mem_pages.page_count(),
+        );
+    }
     eprintln!(
-        "Done! Ingested {count} items in {:?} ({:.0} ops/sec)",
+        "Done! Ingested {final_count} items in {:?} ({:.0} ops/sec)",
         start.elapsed(),
-        count as f64 / start.elapsed().as_secs_f64()
+        final_count as f64 / start.elapsed().as_secs_f64()
     );
 }
