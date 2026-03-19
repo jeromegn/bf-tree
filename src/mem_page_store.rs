@@ -146,6 +146,52 @@ impl MemPageStore {
         candidates
     }
 
+    /// Take up to `max_records` from a page. Returns the taken records.
+    /// Remaining records stay in the page. If the page becomes empty, removes it.
+    pub(crate) fn take_batch(
+        &self,
+        page_offset: usize,
+        max_records: usize,
+    ) -> Option<PageRecords> {
+        let mut entry = self.pages.get_mut(&page_offset)?;
+        if entry.records.is_empty() {
+            drop(entry);
+            self.pages.remove(&page_offset);
+            return None;
+        }
+
+        let take_count = max_records.min(entry.records.len());
+        let mut taken = Vec::with_capacity(take_count);
+        let mut bytes_taken = 0usize;
+
+        // BTreeMap: split_off takes the right half. We want the left (smallest keys).
+        // Take the first N keys by collecting them.
+        let keys_to_take: Vec<Vec<u8>> = entry
+            .records
+            .keys()
+            .take(take_count)
+            .cloned()
+            .collect();
+
+        for key in keys_to_take {
+            if let Some((value, op)) = entry.records.remove(&key) {
+                bytes_taken += key.len() + value.len();
+                taken.push((key, value, op));
+            }
+        }
+
+        self.total_bytes.fetch_sub(bytes_taken, Ordering::Relaxed);
+
+        // If page is now empty, let it be cleaned up next time
+        drop(entry);
+
+        if taken.is_empty() {
+            None
+        } else {
+            Some(taken)
+        }
+    }
+
     /// Atomically take a page's records from the store.
     /// Call this while holding the page table write lock to prevent stale reads.
     /// Returns None if the page was already taken by another flush or removed.

@@ -1075,14 +1075,6 @@ impl BfTree {
             None => return (0, 0),
         };
 
-        // Skip flush entirely when there's only 1 page — it's the hot page
-        // that inserts are actively using. try_get_mut will always fail, and
-        // take_page + putback for hundreds of thousands of records is expensive.
-        // Flush will start working once the tree splits and creates multiple pages.
-        if mem_pages.page_count() <= 1 {
-            return (0, 0);
-        }
-
         let candidates = mem_pages.select_oldest(max_pages);
         if candidates.is_empty() {
             return (0, 0);
@@ -1099,63 +1091,34 @@ impl BfTree {
             }
             let pid = PageID::from_id(pid_id);
 
-            // Take records from mem_pages
-            let records = match mem_pages.take_page(page_offset) {
+            // Try lock FIRST (non-blocking), then take batch while holding the lock.
+            // This avoids take+putback overhead when the page is busy.
+            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
+                Some(e) => e,
+                None => continue, // Page busy, skip — records stay in mem_pages
+            };
+
+            // Now take a small batch while we hold the page lock
+            let budget = max_total_records.saturating_sub(total_records_flushed);
+            let to_flush = match mem_pages.take_batch(page_offset, budget) {
                 Some(r) => r,
                 None => continue,
             };
-
-            // Limit records per page to stay within total budget
-            let budget = max_total_records.saturating_sub(total_records_flushed);
-            let (to_flush, to_keep) = if records.len() > budget {
-                let mut flush = records;
-                let keep = flush.split_off(budget);
-                (flush, Some(keep))
-            } else {
-                (records, None)
-            };
-
-            // Put back excess records immediately
-            if let Some(keep) = &to_keep {
-                for (key, value, op_type) in keep {
-                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
-                }
-            }
-
-            // Direct base page merge: load page, insert as many as fit, write back.
-            // No CB allocation, no WAL, no traversal — just one pread + pwrite.
-            // Use non-blocking lock to avoid stalling inserts on the hot page.
-            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
-                Some(e) => e,
-                None => {
-                    // Page busy — put records back
-                    for (key, value, op_type) in to_flush {
-                        mem_pages.upsert(page_offset, &key, &value, op_type, oldest_lsn, pid_id);
-                    }
-                    continue;
-                }
-            };
             let base_ref = leaf_entry.load_base_page_mut();
 
-            let mut remaining = Vec::new();
             let mut count = 0;
-            for (key, value, op_type) in to_flush {
-                if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
+            for (key, value, op_type) in &to_flush {
+                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
                     base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
-                    if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
-                        remaining.push((key, value, op_type));
+                    if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                        // Page full — put this record back
+                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                         continue;
                     }
                 }
                 count += 1;
             }
             drop(leaf_entry); // writes merged base page to disk
-
-            if !remaining.is_empty() {
-                for (key, value, op_type) in &remaining {
-                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
-                }
-            }
 
             total_records_flushed += count;
             flushed_count += 1;
