@@ -1070,7 +1070,7 @@ impl BfTree {
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
         let mut total_records_flushed = 0usize;
-        let max_total_records = 65536;
+        let max_total_records = 16384;
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
             if total_records_flushed >= max_total_records {
@@ -1079,19 +1079,20 @@ impl BfTree {
 
             let pid = PageID::from_id(pid_id);
 
-            // Take a small batch of records
+            // Step 1: Take batch FIRST (no page lock!) to avoid deadlock.
+            // Holding page lock + needing DashMap lock deadlocks with readers
+            // that hold DashMap read lock + need page read lock.
             let budget = max_total_records.saturating_sub(total_records_flushed);
             let to_flush = match mem_pages.take_batch(page_offset, budget) {
                 Some(r) => r,
                 None => continue,
             };
 
-            // Non-blocking lock — skip pages that inserts are using.
-            // With 33K+ pages, most are cold and lockable.
+            // Step 2: THEN lock the page (non-blocking).
             let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
                 Some(e) => e,
                 None => {
-                    // Put records back — will retry next cycle
+                    // Page busy — put records back (cheap, small batch)
                     for (key, value, op_type) in &to_flush {
                         mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                     }
