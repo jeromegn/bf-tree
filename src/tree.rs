@@ -1195,6 +1195,14 @@ impl BfTree {
                 }
             }
 
+            // If flush failed, put records back into mem_pages to avoid data loss.
+            // take_page already removed them — they must go back or they're gone.
+            if !flush_succeeded {
+                for (key, value, op_type) in &records {
+                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                }
+            }
+
             // Only update max_lsn and increment count if the flush succeeded
             if flush_succeeded {
                 max_lsn = max_lsn.max(oldest_lsn);
