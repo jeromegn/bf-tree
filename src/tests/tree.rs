@@ -342,3 +342,67 @@ fn test_wal_checkpoint_bounded_file_growth() {
         "At least some pages should have been flushed across all cycles"
     );
 }
+
+#[test]
+fn test_wal_insert_read_delete_proptest() {
+    // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
+    // Uses default WAL segment_size to avoid buffer overflow livelock.
+    use crate::config::WalConfig;
+    use std::sync::Arc;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let wal_path = temp_dir.path().join("test_wal_proptest.wal");
+
+    let mut config = BfTreeConfig::default();
+    config.cb_size_byte(8 * 1024); // Small CB to force evictions
+    config.cb_min_record_size = 32;
+    config.cb_max_record_size = 1952;
+    config.leaf_page_size = 4096;
+    config.cache_only = false;
+
+    // Enable WAL with default segment_size
+    let wal_config = WalConfig::new(wal_path);
+    config.enable_write_ahead_log(Arc::new(wal_config));
+
+    leaf_insert_read_inner(500..5000, &config);
+}
+
+#[test]
+fn test_wal_memory_bounded_with_flush() {
+    // AC6.2 automated: Run 10 rounds of insert-1000 + flush_mem_pages(usize::MAX),
+    // asserting mem_pages.page_count() == 0 after each flush.
+    // Uses default WAL segment_size.
+    use crate::config::WalConfig;
+    use std::sync::Arc;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let wal_path = temp_dir.path().join("test_wal_flush.wal");
+
+    let mut config = BfTreeConfig::default();
+    let wal_config = WalConfig::new(wal_path);
+    config.enable_write_ahead_log(Arc::new(wal_config));
+
+    let tree = BfTree::with_config(config, None).unwrap();
+    let mem_pages = tree.mem_pages.as_ref().expect("mem_pages should exist");
+
+    for round in 0..10 {
+        // Insert 1000 records in this round
+        for i in 0..1000 {
+            let key = format!("r{:02}k{:04}", round, i);
+            let value = vec![42u8; 32];
+            tree.insert(key.as_bytes(), &value);
+        }
+
+        // Flush all mem_pages
+        let (flushed, _) = tree.flush_mem_pages(usize::MAX);
+
+        // Verify mem_pages is empty after flush
+        assert_eq!(
+            mem_pages.page_count(),
+            0,
+            "mem_pages should be empty after flush in round {} (flushed={} pages)",
+            round,
+            flushed
+        );
+    }
+}

@@ -190,3 +190,155 @@ pub enum MemPageResult {
     Found(Vec<u8>),
     Deleted,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nodes::leaf_node::OpType;
+
+    #[test]
+    fn test_mem_page_store_upsert_dedup() {
+        // Insert same key twice, verify only latest value retained
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"key";
+        let value1 = b"value1";
+        let value2 = b"value2";
+
+        store.upsert(page_offset, key, value1, OpType::Insert, 1, 100);
+        store.upsert(page_offset, key, value2, OpType::Insert, 2, 100);
+
+        let result = store.get(page_offset, key).expect("Key should exist");
+        match result {
+            MemPageResult::Found(v) => {
+                assert_eq!(v, value2);
+            }
+            _ => panic!("Expected Found result"),
+        }
+    }
+
+    #[test]
+    fn test_mem_page_store_get_found() {
+        // Insert key, verify get returns Found
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"test";
+        let value = b"data";
+
+        store.upsert(page_offset, key, value, OpType::Insert, 1, 100);
+
+        let result = store.get(page_offset, key).expect("Key should exist");
+        match result {
+            MemPageResult::Found(v) => {
+                assert_eq!(v, value);
+            }
+            _ => panic!("Expected Found result"),
+        }
+    }
+
+    #[test]
+    fn test_mem_page_store_get_deleted() {
+        // Insert key with Delete op, verify get returns Deleted
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"delkey";
+        let value = b"";
+
+        store.upsert(page_offset, key, value, OpType::Delete, 1, 100);
+
+        let result = store.get(page_offset, key).expect("Key should exist");
+        match result {
+            MemPageResult::Deleted => {
+                // Expected
+            }
+            _ => panic!("Expected Deleted result"),
+        }
+    }
+
+    #[test]
+    fn test_mem_page_store_get_missing() {
+        // Verify get on non-existent key returns None
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"missing";
+
+        let result = store.get(page_offset, key);
+        assert!(result.is_none(), "Missing key should return None");
+    }
+
+    #[test]
+    fn test_mem_page_store_remove_page() {
+        // Insert, remove_page, verify page_count is 0
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"k1";
+        let value = b"v1";
+
+        store.upsert(page_offset, key, value, OpType::Insert, 1, 100);
+        assert_eq!(store.page_count(), 1);
+
+        store.remove_page(page_offset);
+        assert_eq!(store.page_count(), 0);
+    }
+
+    #[test]
+    fn test_mem_page_store_select_oldest() {
+        // Insert to multiple pages with different LSNs, verify select_oldest returns sorted by LSN
+        let store = MemPageStore::new();
+
+        // Insert to page 0 with LSN 50
+        store.upsert(0, b"k0", b"v0", OpType::Insert, 50, 100);
+
+        // Insert to page 1 with LSN 10
+        store.upsert(1, b"k1", b"v1", OpType::Insert, 10, 101);
+
+        // Insert to page 2 with LSN 30
+        store.upsert(2, b"k2", b"v2", OpType::Insert, 30, 102);
+
+        // Select oldest 2 pages
+        let oldest = store.select_oldest(2);
+
+        assert_eq!(oldest.len(), 2);
+        // Should be sorted by LSN (10, 30)
+        assert_eq!(oldest[0].2, 10); // page 1 with LSN 10
+        assert_eq!(oldest[1].2, 30); // page 2 with LSN 30
+    }
+
+    #[test]
+    fn test_mem_page_store_take_page() {
+        // Insert, take_page, verify returns records and page is gone
+        let store = MemPageStore::new();
+        let page_offset = 0;
+        let key = b"key";
+        let value = b"val";
+
+        store.upsert(page_offset, key, value, OpType::Insert, 1, 100);
+        assert_eq!(store.page_count(), 1);
+
+        let records = store.take_page(page_offset).expect("Page should exist");
+
+        assert_eq!(store.page_count(), 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(&records[0].0, key);
+        assert_eq!(&records[0].1, value);
+        assert_eq!(records[0].2, OpType::Insert);
+    }
+
+    #[test]
+    fn test_mem_page_store_min_oldest_lsn() {
+        // Insert to multiple pages, verify min_oldest_lsn returns the smallest
+        let store = MemPageStore::new();
+
+        // Insert with LSN 100
+        store.upsert(0, b"k0", b"v0", OpType::Insert, 100, 100);
+
+        // Insert with LSN 50
+        store.upsert(1, b"k1", b"v1", OpType::Insert, 50, 101);
+
+        // Insert with LSN 75
+        store.upsert(2, b"k2", b"v2", OpType::Insert, 75, 102);
+
+        let min_lsn = store.min_oldest_lsn().expect("Should have LSN values");
+        assert_eq!(min_lsn, 50, "min_oldest_lsn should return the smallest LSN");
+    }
+}
