@@ -1082,8 +1082,13 @@ impl BfTree {
 
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
+        let mut total_records_flushed = 0usize;
+        let max_total_records = 4096; // Cap total records per flush cycle
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
+            if total_records_flushed >= max_total_records {
+                break;
+            }
             // Take records from mem_pages (no page lock needed for this)
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
@@ -1153,12 +1158,11 @@ impl BfTree {
             }
 
             if failed {
-                // Put all records back — some may have been written to disk
-                // but duplicates are handled by insert (update in place)
                 for (key, value, op_type) in &records {
                     mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                 }
             } else {
+                total_records_flushed += records.len();
                 flushed_count += 1;
                 max_lsn = max_lsn.max(oldest_lsn);
             }
