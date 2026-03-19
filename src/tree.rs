@@ -1081,24 +1081,19 @@ impl BfTree {
         let mut max_lsn: u64 = 0;
 
         for (page_offset, pid_id, oldest_lsn) in candidates {
+            let pid = PageID::from_id(pid_id);
+
+            // Try to acquire page lock FIRST (non-blocking) — avoid taking records
+            // only to put them all back if the page is busy.
+            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
+                Some(entry) => entry,
+                None => continue, // Page locked — skip, records stay in mem_pages
+            };
+
+            // Now take records while we hold the page lock
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
                 None => continue,
-            };
-
-            let pid = PageID::from_id(pid_id);
-
-            // Try to acquire page lock non-blocking to avoid stalling inserts
-            let leaf_entry = self.mapping_table().try_get_mut(&pid);
-            let mut leaf_entry = match leaf_entry {
-                Some(entry) => entry,
-                None => {
-                    // Page is locked — put records back for next cycle
-                    for (key, value, op_type) in &records {
-                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
-                    }
-                    continue;
-                }
             };
 
             // Load base page and insert as many records as fit
