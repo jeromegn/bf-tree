@@ -1062,9 +1062,10 @@ impl BfTree {
         }
     }
 
-    /// Flush mem_pages records to disk by inserting them through the normal write path.
-    /// This handles splits naturally without holding long page locks.
-    /// Returns the number of records flushed and the max LSN.
+    /// Flush mem_pages records directly to base pages on disk.
+    /// For each page: load base page, insert as many records as fit (no splits),
+    /// put back any that don't fit. Over multiple cycles, the tree naturally splits
+    /// from regular inserts and flush gradually drains mem_pages.
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
@@ -1085,60 +1086,49 @@ impl BfTree {
                 None => continue,
             };
 
-            // Insert each record through the normal write path.
-            // This uses traverse_to_leaf → get_mut → insert → split as needed,
-            // which is the same proven path that regular inserts use.
-            // WAL append is skipped (records are already in the WAL).
-            let mut all_ok = true;
-            for (key, value, op_type) in &records {
-                // Use write_inner directly — skip WAL since records are already durable.
-                // Temporarily disable WAL for this insert by going through the non-WAL code path.
-                let backoff = Backoff::new();
-                let mut done = false;
-                for _attempt in 0..100 {
-                    // Traverse, lock page, insert record, page writes to disk on drop
-                    let result = (|| -> Result<(), TreeError> {
-                        let (pid, parent) = self.traverse_to_leaf(key, true)?;
-                        let mut leaf_entry = self.mapping_table().get_mut(&pid);
-                        check_parent!(self, pid, parent);
-                        // skip_writeback = false (default) — we WANT to write to disk
-                        leaf_entry.insert(
-                            key,
-                            value,
-                            parent,
-                            *op_type,
-                            &self.storage,
-                            &self.write_load_full_page,
-                            &self.cache_only,
-                            &self.mini_page_size_classes,
-                        )?;
-                        Ok(())
-                    })();
-                    match result {
-                        Ok(()) => { done = true; break; }
-                        Err(TreeError::NeedRestart) => continue,
-                        Err(TreeError::CircularBufferFull) => {
-                            let _ = self.evict_from_circular_buffer();
-                            continue;
-                        }
-                        Err(TreeError::Locked) => { backoff.snooze(); continue; }
-                        Err(_) => break,
+            let pid = PageID::from_id(pid_id);
+
+            // Try to acquire page lock non-blocking to avoid stalling inserts
+            let leaf_entry = self.mapping_table().try_get_mut(&pid);
+            let mut leaf_entry = match leaf_entry {
+                Some(entry) => entry,
+                None => {
+                    // Page is locked — put records back for next cycle
+                    for (key, value, op_type) in &records {
+                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                     }
+                    continue;
                 }
-                if !done {
-                    all_ok = false;
-                    break;
+            };
+
+            // Load base page and insert as many records as fit
+            let base_ref = leaf_entry.load_base_page_mut();
+            let mut remaining = Vec::new();
+
+            for (key, value, op_type) in records {
+                if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
+                    // Try consolidate to reclaim space
+                    base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
+                    if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
+                        // Page is full — save this and rest for later
+                        remaining.push((key, value, op_type));
+                    }
                 }
             }
 
-            if all_ok {
-                max_lsn = max_lsn.max(oldest_lsn);
+            // leaf_entry drops here: skip_writeback=false so base page is written to disk
+
+            if remaining.is_empty() {
                 flushed_count += 1;
+                max_lsn = max_lsn.max(oldest_lsn);
             } else {
-                // Put remaining records back
-                for (key, value, op_type) in &records {
+                // Put back records that didn't fit
+                for (key, value, op_type) in &remaining {
                     mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                 }
+                // Still count as partial flush
+                flushed_count += 1;
+                max_lsn = max_lsn.max(oldest_lsn);
             }
         }
 
