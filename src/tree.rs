@@ -1066,11 +1066,20 @@ impl BfTree {
     /// For each page: load base page, insert as many records as fit (no splits),
     /// put back any that don't fit. Over multiple cycles, the tree naturally splits
     /// from regular inserts and flush gradually drains mem_pages.
+    ///
+    /// Only flushes pages that have at least 2 entries in mem_pages (avoids locking
+    /// the single hot page during early tree life when everything maps to one page).
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
             None => return (0, 0),
         };
+
+        // Only flush when there are multiple pages — if there's only 1 page,
+        // it's the hot page and locking it blocks all inserts.
+        if mem_pages.page_count() <= 1 {
+            return (0, 0);
+        }
 
         let candidates = mem_pages.select_oldest(max_pages);
         if candidates.is_empty() {
@@ -1083,14 +1092,13 @@ impl BfTree {
         for (page_offset, pid_id, oldest_lsn) in candidates {
             let pid = PageID::from_id(pid_id);
 
-            // Try to acquire page lock FIRST (non-blocking) — avoid taking records
-            // only to put them all back if the page is busy.
+            // Non-blocking lock — skip busy pages
             let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
                 Some(entry) => entry,
-                None => continue, // Page locked — skip, records stay in mem_pages
+                None => continue,
             };
 
-            // Now take records while we hold the page lock
+            // Take records while holding page lock
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
                 None => continue,
@@ -1102,29 +1110,24 @@ impl BfTree {
 
             for (key, value, op_type) in records {
                 if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
-                    // Try consolidate to reclaim space
                     base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
                     if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
-                        // Page is full — save this and rest for later
                         remaining.push((key, value, op_type));
                     }
                 }
             }
 
-            // leaf_entry drops here: skip_writeback=false so base page is written to disk
+            // leaf_entry drops here: skip_writeback=false so base page writes to disk
+            drop(leaf_entry);
 
-            if remaining.is_empty() {
-                flushed_count += 1;
-                max_lsn = max_lsn.max(oldest_lsn);
-            } else {
-                // Put back records that didn't fit
+            if !remaining.is_empty() {
                 for (key, value, op_type) in &remaining {
                     mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                 }
-                // Still count as partial flush
-                flushed_count += 1;
-                max_lsn = max_lsn.max(oldest_lsn);
             }
+
+            flushed_count += 1;
+            max_lsn = max_lsn.max(oldest_lsn);
         }
 
         (flushed_count, max_lsn)
