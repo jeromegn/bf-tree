@@ -743,7 +743,7 @@ impl BfTree {
 
                 if let Some(wal) = &self.wal {
                     let disk_offset = leaf_entry.get_disk_offset();
-                    let lsn = wal.append_and_wait(&write_op, disk_offset);
+                    let lsn = wal.append(&write_op, disk_offset);
                     leaf_entry.update_lsn(lsn);
                     if let Some(ref mem_pages) = self.mem_pages {
                         mem_pages.upsert(
@@ -1142,6 +1142,13 @@ impl BfTree {
         let (flushed, _) = self.flush_mem_pages(max_flush_pages);
 
         if let (Some(wal), Some(mem_pages)) = (&self.wal, &self.mem_pages) {
+            // Only checkpoint WAL if we actually flushed something.
+            // Checkpointing when nothing was flushed wastes time force-flushing
+            // the WAL buffer to disk (64MB write) and blocks append_and_wait.
+            if flushed == 0 {
+                return 0;
+            }
+
             // Safe LSN: everything below the minimum oldest_lsn still in mem_store
             // has been flushed to disk and is safe to reclaim from WAL.
             let safe_lsn = match mem_pages.min_oldest_lsn() {
@@ -1163,6 +1170,20 @@ impl BfTree {
         }
 
         flushed
+    }
+
+    /// Flush WAL buffer to OS page cache (not fsync).
+    pub fn flush_wal(&self) {
+        if let Some(wal) = &self.wal {
+            wal.flush();
+        }
+    }
+
+    /// Fsync the WAL file to stable storage.
+    pub fn fsync_wal(&self) {
+        if let Some(wal) = &self.wal {
+            wal.fsync();
+        }
     }
 
     /// Trigger CB eviction. Public API for background eviction threads.
