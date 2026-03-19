@@ -1086,10 +1086,18 @@ impl BfTree {
                 None => continue,
             };
 
-            // Lock page, load base page, merge records, write back on drop.
-            // Without skip_writeback, the tree has many pages (splits work),
-            // so this lock only blocks inserts to this specific page.
-            let mut leaf_entry = self.mapping_table().get_mut(&pid);
+            // Non-blocking lock — skip pages that inserts are using.
+            // With 33K+ pages, most are cold and lockable.
+            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
+                Some(e) => e,
+                None => {
+                    // Put records back — will retry next cycle
+                    for (key, value, op_type) in &to_flush {
+                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                    }
+                    continue;
+                }
+            };
             let base_ref = leaf_entry.load_base_page_mut();
 
             let mut count = 0;
