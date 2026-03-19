@@ -1737,4 +1737,191 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_read_path_checks_mem_store_ac3_1_key_inserted_readable_before_flush() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC3.1: Key inserted via WAL+mem_store is readable before flush
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        // Set a small circular buffer to force eviction to Base location
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        let key = "key1";
+        let value = "val_ac3_1_test_data_here";
+
+        // Insert the key via WAL
+        let insert_result = bftree.insert(key.as_bytes(), value.as_bytes());
+        assert_eq!(
+            insert_result,
+            crate::LeafInsertResult::Success,
+            "Insert should succeed"
+        );
+
+        // Force the page to evict to Base location by inserting more data
+        // This ensures the original page is evicted from the circular buffer
+        for i in 0..20 {
+            let filler_key = format!("f{:02}", i);
+            let filler_value = format!("filler_value_{:02}_data_to_fill_circular_buffer_space", i);
+            let fill_result = bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+            assert_eq!(
+                fill_result,
+                crate::LeafInsertResult::Success,
+                "Filler insert {}: should succeed",
+                i
+            );
+        }
+
+        // Now the original page should be at Base location with data pending in mem_store
+        // Read the key and verify it returns the value from mem_store (not from disk)
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+        assert_eq!(
+            read_result,
+            crate::LeafReadResult::Found(value.len() as u32),
+            "AC3.1: Key should be readable from mem_store after eviction"
+        );
+        assert_eq!(
+            &read_buffer[..value.len()],
+            value.as_bytes(),
+            "AC3.1: Value should match the inserted value from mem_store"
+        );
+    }
+
+    #[test]
+    fn test_read_path_checks_mem_store_ac3_2_deleted_key_returns_not_found() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC3.2: Key deleted via WAL+mem_store returns NotFound before flush
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        let key = "key2";
+        let value = "val_ac3_2_deleted";
+
+        // Insert the key
+        let insert_result = bftree.insert(key.as_bytes(), value.as_bytes());
+        assert_eq!(
+            insert_result,
+            crate::LeafInsertResult::Success,
+            "Insert should succeed"
+        );
+
+        // Delete the key
+        bftree.delete(key.as_bytes());
+
+        // Force eviction to Base location
+        for i in 0..20 {
+            let filler_key = format!("d{:02}", i);
+            let filler_value = format!("filler_val_{:02}_data_to_fill_space", i);
+            let fill_result = bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+            assert_eq!(
+                fill_result,
+                crate::LeafInsertResult::Success,
+                "Filler insert {}: should succeed",
+                i
+            );
+        }
+
+        // Read the deleted key — mem_store should record it as Deleted
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+        assert_eq!(
+            read_result,
+            crate::LeafReadResult::Deleted,
+            "AC3.2: Deleted key should return Deleted status from mem_store"
+        );
+    }
+
+    #[test]
+    fn test_read_path_checks_mem_store_ac3_3_multiple_updates_returns_latest() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC3.3: Key updated multiple times returns latest value from mem_store
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        let mut config = crate::Config::default();
+        config.cb_size_byte(8192);
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        let key = "key3";
+        let value_v1 = "val_v1_short";
+        let value_v2 = "val_v2_medium_size";
+        let value_v3 = "val_v3_longest_version";
+
+        // Insert with first version
+        let insert_result = bftree.insert(key.as_bytes(), value_v1.as_bytes());
+        assert_eq!(
+            insert_result,
+            crate::LeafInsertResult::Success,
+            "First insert should succeed"
+        );
+
+        // Update to version 2
+        let update_result_1 = bftree.insert(key.as_bytes(), value_v2.as_bytes());
+        assert_eq!(
+            update_result_1,
+            crate::LeafInsertResult::Success,
+            "First update should succeed"
+        );
+
+        // Update to version 3
+        let update_result_2 = bftree.insert(key.as_bytes(), value_v3.as_bytes());
+        assert_eq!(
+            update_result_2,
+            crate::LeafInsertResult::Success,
+            "Second update should succeed"
+        );
+
+        // Force eviction to Base location
+        for i in 0..20 {
+            let filler_key = format!("u{:02}", i);
+            let filler_value = format!("filler_{:02}_update_test_data_fill", i);
+            let fill_result = bftree.insert(filler_key.as_bytes(), filler_value.as_bytes());
+            assert_eq!(
+                fill_result,
+                crate::LeafInsertResult::Success,
+                "Filler insert {}: should succeed",
+                i
+            );
+        }
+
+        // Read the key — should return the latest value (v3) from mem_store
+        let mut read_buffer = [0u8; 512];
+        let read_result = bftree.read(key.as_bytes(), &mut read_buffer);
+        assert_eq!(
+            read_result,
+            crate::LeafReadResult::Found(value_v3.len() as u32),
+            "AC3.3: Key should return latest value after multiple updates"
+        );
+        assert_eq!(
+            &read_buffer[..value_v3.len()],
+            value_v3.as_bytes(),
+            "AC3.3: Value should be the latest version (v3) from mem_store"
+        );
+    }
 }
