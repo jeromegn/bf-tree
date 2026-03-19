@@ -294,6 +294,7 @@ impl<'a> LeafEntrySLocked<'a> {
                     file_handle: self.file_handle,
                     tmp_buffer_size: self.tmp_buffer_size,
                     tmp_buffer: self.tmp_buffer.take(),
+                    skip_writeback: false,
                 };
                 // here we don't need to explicitly forget self.
                 return Ok(x);
@@ -321,10 +322,14 @@ pub(crate) struct LeafEntryXLocked<'a> {
     file_handle: &'a dyn VfsImpl,
     tmp_buffer_size: usize,
     tmp_buffer: Option<TmpBuffer>,
+    skip_writeback: bool,
 }
 
 impl Drop for LeafEntryXLocked<'_> {
     fn drop(&mut self) {
+        if self.skip_writeback {
+            return;
+        }
         if let Some(ref b) = self.tmp_buffer {
             if b.is_dirty {
                 let offset = match self.raw_guard.deref() {
@@ -387,6 +392,7 @@ impl<'a> LeafEntryXLocked<'a> {
             pid: page_id,
             tmp_buffer_size,
             tmp_buffer: None,
+            skip_writeback: false,
         }
     }
 
@@ -404,7 +410,12 @@ impl<'a> LeafEntryXLocked<'a> {
             pid: page_id,
             tmp_buffer_size,
             tmp_buffer: Some(TmpBuffer::from_leaf_node(leaf_buffer, tmp_buffer_size)),
+            skip_writeback: false,
         }
+    }
+
+    pub(crate) fn set_skip_writeback(&mut self, skip: bool) {
+        self.skip_writeback = skip;
     }
 
     #[allow(dead_code)]
