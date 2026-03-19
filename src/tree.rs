@@ -1090,6 +1090,26 @@ impl BfTree {
                 None => continue,
             };
 
+            // Limit records per flush cycle to avoid monopolizing the thread.
+            // Remaining records go back to mem_pages for next cycle.
+            let max_records_per_flush = 1024;
+            let (to_flush, to_keep) = if records.len() > max_records_per_flush {
+                let mut flush = records;
+                let keep = flush.split_off(max_records_per_flush);
+                (flush, Some(keep))
+            } else {
+                (records, None)
+            };
+
+            // Put back excess records immediately
+            if let Some(keep) = &to_keep {
+                for (key, value, op_type) in keep {
+                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                }
+            }
+
+            let records = to_flush;
+
             // Insert each record through the normal write path.
             // Each insert briefly acquires its own page lock via traverse_to_leaf,
             // handles splits naturally, and writes to disk (skip_writeback=false).
