@@ -23,6 +23,7 @@ use crate::{
     counter,
     error::{ConfigError, TreeError},
     histogram, info,
+    mem_page_store::MemPageStore,
     mini_page_op::{upgrade_to_full_page, LeafEntryXLocked, LeafOperations, ReadResult},
     nodes::{
         leaf_node::{LeafKVMeta, LeafReadResult, MiniPageNextLevel, OpType},
@@ -46,6 +47,7 @@ pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
     pub(crate) storage: LeafStorage,
     pub(crate) wal: Option<Arc<WriteAheadLog>>,
+    pub(crate) mem_pages: Option<MemPageStore>,
     pub(crate) config: Arc<Config>,
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool, // If true, there is no permenant storage layer thus no durability guarantee of any upsert in the tree
@@ -346,6 +348,7 @@ impl BfTree {
                 root_page_id: AtomicU64::new(root_id),
                 storage: leaf_storage,
                 wal,
+                mem_pages: None,
                 cache_only: config.cache_only,
                 write_load_full_page: write_load_full,
                 mini_page_size_classes: Self::create_mem_page_size_classes(
@@ -367,10 +370,16 @@ impl BfTree {
         assert_eq!(root_id.as_id(), 0);
 
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
+        let mem_pages = if wal.is_some() {
+            Some(MemPageStore::new())
+        } else {
+            None
+        };
         Ok(Self {
             root_page_id: AtomicU64::new(root_id),
             storage: leaf_storage,
             wal,
+            mem_pages,
             cache_only: config.cache_only,
             write_load_full_page: write_load_full,
             mini_page_size_classes: Self::create_mem_page_size_classes(
@@ -711,6 +720,11 @@ impl BfTree {
                 counter!(InsertCreatedMiniPage);
             }
             _ => {
+                // When WAL is enabled, skip writing to DB on Drop — WAL + mem_store handle durability
+                if self.wal.is_some() {
+                    leaf_entry.set_skip_writeback(true);
+                }
+
                 leaf_entry.insert(
                     write_op.key,
                     write_op.value,
@@ -730,6 +744,16 @@ impl BfTree {
                 if let Some(wal) = &self.wal {
                     let lsn = wal.append_and_wait(&write_op, leaf_entry.get_disk_offset());
                     leaf_entry.update_lsn(lsn);
+                }
+
+                // Record operation in mem_store for reads against base pages
+                if let Some(ref mem_pages) = self.mem_pages {
+                    mem_pages.upsert(
+                        leaf_entry.get_disk_offset() as usize,
+                        write_op.key,
+                        write_op.value,
+                        write_op.op_type,
+                    );
                 }
             }
         }
@@ -1345,7 +1369,7 @@ pub(crate) fn eviction_callback(
 #[cfg(test)]
 mod tests {
     use crate::error::ConfigError;
-    use crate::BfTree;
+    use crate::{BfTree, LeafInsertResult};
 
     #[test]
     fn test_mini_page_size_classes() {
@@ -1449,5 +1473,54 @@ mod tests {
         } else {
             panic!("Expected error but got Ok");
         }
+    }
+
+    #[test]
+    fn test_insert_with_wal_initializes_mem_pages() {
+        use crate::WalConfig;
+        use std::path::PathBuf;
+        use std::str::FromStr;
+        use std::sync::Arc;
+
+        // Create a temporary WAL file
+        let wal_path = PathBuf::from_str("target/test_wal_insert.log").unwrap();
+        let _ = std::fs::remove_file(&wal_path);
+
+        // Create BfTree with WAL enabled
+        let mut config = crate::Config::default();
+        let wal_config = WalConfig::new(wal_path.clone());
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).unwrap();
+
+        // Verify mem_pages is initialized when WAL is enabled
+        assert!(bftree.mem_pages.is_some(), "mem_pages should be initialized when WAL is enabled");
+
+        // Verify mem_pages starts empty
+        let mem_pages = bftree.mem_pages.as_ref().unwrap();
+        assert_eq!(mem_pages.page_count(), 0, "mem_pages should start empty");
+        assert_eq!(mem_pages.total_bytes(), 0, "mem_pages should have zero bytes initially");
+
+        // Clean up
+        drop(bftree);
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    #[test]
+    fn test_insert_without_wal_no_mem_pages() {
+        // Create BfTree without WAL
+        let bftree = BfTree::with_config(crate::Config::default(), None).unwrap();
+
+        // Verify mem_pages is NOT initialized when WAL is not enabled
+        assert!(bftree.mem_pages.is_none(), "mem_pages should not be initialized without WAL");
+    }
+
+    #[test]
+    fn test_mem_pages_not_initialized_without_wal() {
+        // Create BfTree without WAL
+        let bftree = BfTree::with_config(crate::Config::default(), None).unwrap();
+
+        // Verify mem_pages is NOT initialized when WAL is not enabled
+        assert!(bftree.mem_pages.is_none(), "mem_pages should not be initialized without WAL");
     }
 }

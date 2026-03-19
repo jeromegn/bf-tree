@@ -209,10 +209,17 @@ impl BfTree {
             config.max_fence_len,
             config.cache_only,
         );
+        let mem_pages = if wal.is_some() {
+            use crate::mem_page_store::MemPageStore;
+            Some(MemPageStore::new())
+        } else {
+            None
+        };
         Ok(BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
+            mem_pages,
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
