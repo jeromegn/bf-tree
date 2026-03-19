@@ -50,6 +50,7 @@ pub struct Config {
     pub(crate) write_ahead_log: Option<Arc<WalConfig>>,
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool,
+    pub(crate) evict_target_size: usize,
 }
 
 impl Clone for Config {
@@ -72,6 +73,7 @@ impl Clone for Config {
             write_ahead_log: self.write_ahead_log.clone(),
             write_load_full_page: self.write_load_full_page,
             cache_only: self.cache_only,
+            evict_target_size: self.evict_target_size,
         }
     }
 }
@@ -139,6 +141,7 @@ impl Default for Config {
             write_ahead_log: None,
             write_load_full_page: true,
             cache_only: false,
+            evict_target_size: 1024,
         }
     }
 }
@@ -200,6 +203,7 @@ impl Config {
             write_ahead_log: None,
             write_load_full_page: config_file.write_load_full_page,
             cache_only: config_file.cache_only,
+            evict_target_size: 1024,
         }
     }
 
@@ -290,6 +294,13 @@ impl Config {
     /// Default: false
     pub fn cache_only(&mut self, cache_only: bool) -> &mut Self {
         self.cache_only = cache_only;
+        self
+    }
+
+    /// How many bytes to evict per eviction call. Default: 1024.
+    /// For high-concurrency workloads with WAL, use 64 * 1024 (64KB).
+    pub fn evict_target_size(&mut self, size: usize) -> &mut Self {
+        self.evict_target_size = size;
         self
     }
 

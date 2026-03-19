@@ -764,16 +764,12 @@ impl BfTree {
 
     /// Make sure you're not holding any lock while calling this function.
     pub(crate) fn evict_from_circular_buffer(&self) -> Result<usize, TreeError> {
-        // Why we need to evict multiple times?
-        // because we don't want each alloc to trigger evict, i.e., we want alloc to fail less often.
-        // with default 1024 bytes, one eviction allows us to alloc 1024 bytes (4 256-byte mini pages) without failure.
-        const TARGET_EVICT_SIZE: usize = 1024;
+        let target = self.config.evict_target_size;
+        let max_retries = if target <= 1024 { 10 } else { target / 1024 + 10 };
         let mut evicted = 0;
-
-        // A corner case: we may not have enough memory to evict (i.e., the buffer might be empty now)
         let mut retry_cnt = 0;
 
-        while evicted < TARGET_EVICT_SIZE && retry_cnt < 10 {
+        while evicted < target && retry_cnt < max_retries {
             let n = self
                 .storage
                 .evict_from_buffer(|mini_page_handle: &TombstoneHandle| {
