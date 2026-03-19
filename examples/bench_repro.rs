@@ -59,7 +59,7 @@ fn main() {
                     }
                 }
 
-                // tree.checkpoint(64); // DISABLED for page_count diagnosis
+                tree.checkpoint(64);
 
                 if tick % 100 == 0 {
                     if let Some(ref mem_pages) = tree.mem_pages {
@@ -76,7 +76,7 @@ fn main() {
     }
 
     // --- Ingest: match benchmark (1M items, 8 threads for read-write phase) ---
-    let total = 100_000u64;
+    let total = 1_000_000u64;
     let value = vec![42u8; 64]; // --value-size 64
 
     // Debug: check how many unique pages exist after ingestion

@@ -778,11 +778,7 @@ impl BfTree {
                 counter!(InsertCreatedMiniPage);
             }
             _ => {
-                // When WAL is enabled, skip writing to DB on Drop — WAL + mem_store handle durability
                 let has_wal = self.wal.is_some();
-                if has_wal {
-                    leaf_entry.set_skip_writeback(true);
-                }
 
                 leaf_entry.insert(
                     write_op.key,
@@ -817,15 +813,8 @@ impl BfTree {
                     self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if let Some(ref mem_pages) = self.mem_pages {
                         let t_up = std::time::Instant::now();
-                        // Key by PageID (unique per page), NOT disk_offset
-                        let page_key = pid.as_id() as usize;
-                        static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        let n = LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if n < 20 || (n < 1000 && n % 100 == 0) || n % 10000 == 0 {
-                            eprintln!("  upsert page_key={} pid={} disk_offset={}", page_key, pid.raw(), disk_offset);
-                        }
                         mem_pages.upsert(
-                            page_key,
+                            pid.as_id() as usize,
                             write_op.key,
                             write_op.value,
                             write_op.op_type,
@@ -1063,17 +1052,10 @@ impl BfTree {
         }
     }
 
-    /// Flush mem_pages records to disk WITHOUT blocking the write path.
-    ///
-    /// For each candidate page:
-    /// 1. Take a batch of records from mem_pages (no page lock)
-    /// 2. Read the old base page from disk via VFS (no page lock)
-    /// 3. Merge records into a local buffer copy
-    /// 4. Write the merged page to a NEW disk offset (no page lock)
-    /// 5. Briefly lock the page to swap Base(old) → Base(new) (microseconds)
-    ///
-    /// The write path is never blocked during steps 1-4 (the expensive I/O).
-    /// Step 5 is a trivial pointer swap under the lock.
+    /// Flush mem_pages records to base pages on disk.
+    /// Takes a small batch per page, merges directly into the base page.
+    /// Without skip_writeback, the tree splits normally and pages distribute
+    /// across many PIDs, so no single page is a bottleneck.
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
@@ -1085,10 +1067,6 @@ impl BfTree {
             return (0, 0);
         }
 
-        let vfs = &self.storage.vfs;
-        let page_size = self.config.leaf_page_size;
-        let max_fence_len = self.config.max_fence_len;
-
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
         let mut total_records_flushed = 0usize;
@@ -1099,67 +1077,31 @@ impl BfTree {
                 break;
             }
 
-            // Step 1: Take a batch of records (no page lock needed)
+            let pid = PageID::from_id(pid_id);
+
+            // Take a small batch of records
             let budget = max_total_records.saturating_sub(total_records_flushed);
             let to_flush = match mem_pages.take_batch(page_offset, budget) {
                 Some(r) => r,
                 None => continue,
             };
 
-            // Step 2: Read old base page from disk into a local buffer (no page lock)
-            let mut buf = vec![0u8; page_size];
-            vfs.read(page_offset, &mut buf);
-            let base_page = unsafe { &mut *(buf.as_mut_ptr() as *mut LeafNode) };
+            // Lock page, load base page, merge records, write back on drop.
+            // Without skip_writeback, the tree has many pages (splits work),
+            // so this lock only blocks inserts to this specific page.
+            let mut leaf_entry = self.mapping_table().get_mut(&pid);
+            let base_ref = leaf_entry.load_base_page_mut();
 
-            // Step 3: Merge records into the local copy
             let mut count = 0;
             for (key, value, op_type) in &to_flush {
-                if !base_page.insert(key, value, *op_type, max_fence_len) {
-                    base_page.consolidate_inner(OpType::Insert, None, true, false, None);
-                    if !base_page.insert(key, value, *op_type, max_fence_len) {
-                        // Page full — put record back
+                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                    base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
+                    if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
                         mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                         continue;
                     }
                 }
                 count += 1;
-            }
-
-            if count == 0 {
-                // Nothing merged — put all records back
-                for (key, value, op_type) in &to_flush {
-                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
-                }
-                continue;
-            }
-
-            // Step 4: Write merged page to a NEW disk offset (no page lock)
-            let new_offset = vfs.alloc_offset(page_size);
-            vfs.write(new_offset, &buf);
-
-            // Step 5: Briefly lock the page to swap Base(old) → Base(new)
-            // This is a trivial pointer swap — microseconds under the lock.
-            let pid = PageID::from_id(pid_id);
-            let mut leaf_entry = self.mapping_table().get_mut(&pid);
-            let loc = leaf_entry.get_page_location();
-            match loc {
-                PageLocation::Base(offset) if *offset == page_offset => {
-                    // Page is still at the old base offset — swap to new
-                    leaf_entry.set_page_location(PageLocation::Base(new_offset));
-                    vfs.dealloc_offset(page_offset);
-                }
-                PageLocation::Mini(_) | PageLocation::Full(_) => {
-                    // Page has been loaded into CB since we read it.
-                    // The CB version has newer data. Update the mini page's
-                    // next_level to point to the new base offset so when
-                    // the page is evicted, it uses our merged data.
-                    // For now, just dealloc the new offset — our merge is stale.
-                    vfs.dealloc_offset(new_offset);
-                }
-                _ => {
-                    // Page moved — our merge is stale, dealloc
-                    vfs.dealloc_offset(new_offset);
-                }
             }
             drop(leaf_entry);
 
