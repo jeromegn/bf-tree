@@ -69,6 +69,10 @@ impl VfsImpl for StdVfs {
         self.file.sync_all().unwrap();
     }
 
+    fn truncate(&self, len: usize) {
+        self.file.set_len(len as u64).unwrap();
+    }
+
     #[cfg(unix)]
     fn write(&self, offset: usize, buf: &[u8]) {
         counter!(IOWriteRequest);

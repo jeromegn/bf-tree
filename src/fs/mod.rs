@@ -42,6 +42,12 @@ pub(crate) trait VfsImpl: Send + Sync {
     /// Flush the data to disk, similar to fsync on Linux.
     fn flush(&self);
 
+    /// Truncate the file to the specified length.
+    /// Default no-op for backends that don't support truncation.
+    fn truncate(&self, _len: usize) {
+        // Default no-op
+    }
+
     fn open(path: impl AsRef<std::path::Path>) -> Self
     where
         Self: Sized;

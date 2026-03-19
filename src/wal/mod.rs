@@ -66,6 +66,7 @@ struct WriteAheadLogInner {
     next_lsn: u64,
     flushed_lsn: u64,
     need_flush: bool,
+    checkpoint_lsn: u64, // All records <= this LSN are safely on disk
 }
 
 impl WriteAheadLogInner {
@@ -139,6 +140,7 @@ impl WriteAheadLog {
                 next_lsn: 0,
                 flushed_lsn: 0,
                 need_flush: false,
+                checkpoint_lsn: 0,
             }),
             flushed_cond: Condvar::new(),
             need_flush_cond: Condvar::new(),
@@ -226,6 +228,28 @@ impl WriteAheadLog {
             inner = self.flushed_cond.wait(inner).unwrap();
         }
         lsn
+    }
+
+    /// Checkpoint the WAL: reclaim space for records with LSN <= safe_lsn.
+    /// If all flushed records have been checkpointed, truncate the WAL file
+    /// and reset offsets to reclaim disk space.
+    pub(crate) fn checkpoint(&self, safe_lsn: u64) {
+        let mut inner = self.inner.lock().unwrap();
+
+        if safe_lsn <= inner.checkpoint_lsn {
+            return; // Already checkpointed past this point
+        }
+
+        inner.checkpoint_lsn = safe_lsn;
+
+        // If all records written to the WAL file have been flushed to the DB,
+        // we can truncate the WAL file and start fresh.
+        // safe_lsn >= flushed_lsn means all flushed records are on disk.
+        if inner.checkpoint_lsn >= inner.flushed_lsn && inner.buffer_cursor == 0 {
+            // All WAL data is checkpointed and buffer is empty — truncate file
+            inner.file_handle.truncate(0);
+            inner.file_offset = 0;
+        }
     }
 }
 
