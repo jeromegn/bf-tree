@@ -1062,99 +1062,15 @@ impl BfTree {
         }
     }
 
-    /// Flush a single page's records into the tree, handling overflow with splits.
-    /// Returns Ok(()) on success, Err(NeedRestart) if a split fails due to parent being full.
-    fn flush_single_page(
-        &self,
-        pid: PageID,
-        records: &[(Vec<u8>, Vec<u8>, OpType)],
-    ) -> Result<(), TreeError> {
-        let mut leaf_entry = self.mapping_table().get_mut(&pid);
-        let base_ref = leaf_entry.load_base_page_mut();
-
-        // Try inserting all records
-        let mut overflow_idx = None;
-        for (i, (key, value, op_type)) in records.iter().enumerate() {
-            if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
-                // Try consolidate first to reclaim space from deleted/phantom records
-                base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
-                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
-                    overflow_idx = Some(i);
-                    break;
-                }
-            }
-        }
-
-        if overflow_idx.is_none() {
-            // All records merged successfully
-            return Ok(());
-        }
-
-        // Page overflow — need to split
-        let overflow_at = overflow_idx.unwrap();
-        let overflow_key = &records[overflow_at].0;
-
-        // Drop leaf_entry first to avoid lock ordering issues (drop child lock before acquiring parent)
-        drop(leaf_entry);
-
-        // Re-traverse to get parent
-        let (_found_pid, parent) = self.traverse_to_leaf(overflow_key, true)?;
-
-        let mut leaf_entry = self.mapping_table().get_mut(&pid);
-        let base_ref = leaf_entry.load_base_page_mut();
-
-        // Compute split key — get_split_key(false) returns (Vec<u8>, u16) for non-cache-only mode
-        let (split_key, _) = base_ref.get_split_key(false);
-
-        let parent = parent.ok_or(TreeError::NeedRestart)?;
-        parent.check_version()?;
-        let mut x_parent = parent.upgrade().map_err(|(_, e)| e)?;
-
-        if !x_parent.as_ref().have_space_for(&split_key) {
-            x_parent.as_mut().meta.set_split_flag();
-            return Err(TreeError::NeedRestart);
-        }
-
-        let (sibling_pid, mut sibling_entry) = self.storage.alloc_base_page_and_lock();
-        let sibling_ref = sibling_entry.load_base_page_mut();
-
-        base_ref.split_with_key(sibling_ref, &split_key, false);
-        x_parent.as_mut().insert(&split_key, sibling_pid);
-
-        drop(x_parent);
-
-        // Now insert remaining records into the appropriate page
-        for (key, value, op_type) in &records[overflow_at..] {
-            if key.as_slice() >= split_key.as_slice() {
-                let ok = sibling_ref.insert(key, value, *op_type, self.config.max_fence_len);
-                assert!(ok, "Record should fit after split");
-            } else {
-                let ok = base_ref.insert(key, value, *op_type, self.config.max_fence_len);
-                assert!(ok, "Record should fit after split");
-            }
-        }
-
-        // Both leaf_entry and sibling_entry drop here, writing to disk
-        Ok(())
-    }
-
-    /// Flush the oldest pages from mem_store to disk.
-    /// Returns the number of pages flushed and the oldest_lsn of the last page flushed.
-    ///
-    /// Two-phase process to prevent stale reads:
-    /// 1. select_oldest() identifies candidate pages (does NOT remove from mem_store)
-    /// 2. For each page: acquire write lock → take_page() → merge → write → release
-    ///
-    /// Since take_page() runs under the page table write lock, concurrent reads
-    /// on that page are blocked. When the lock is released, the disk has the merged data.
-    /// No window exists where reads could miss data.
+    /// Flush mem_pages records to disk by inserting them through the normal write path.
+    /// This handles splits naturally without holding long page locks.
+    /// Returns the number of records flushed and the max LSN.
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
             None => return (0, 0),
         };
 
-        // Phase 1: Select candidates (read-only, no removal)
         let candidates = mem_pages.select_oldest(max_pages);
         if candidates.is_empty() {
             return (0, 0);
@@ -1163,50 +1079,66 @@ impl BfTree {
         let mut flushed_count = 0;
         let mut max_lsn: u64 = 0;
 
-        // Phase 2: For each candidate, lock → take → merge → write
         for (page_offset, pid_id, oldest_lsn) in candidates {
-            let pid = PageID::from_id(pid_id);
-
-            // Atomically take records from mem_store while holding write lock.
-            // This prevents stale reads: no concurrent read can see the page
-            // while we hold the write lock, so removing from mem_store is safe.
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
-                None => continue, // Already taken by concurrent flush or removed
+                None => continue,
             };
 
-            // Retry loop for NeedRestart (bounded). Page lock is blocking
-            // but safe — inserts release page lock before WAL append.
-            let mut flush_succeeded = false;
-            for _attempt in 0..10 {
-                match self.flush_single_page(pid, &records) {
-                    Ok(()) => {
-                        flush_succeeded = true;
-                        break;
+            // Insert each record through the normal write path.
+            // This uses traverse_to_leaf → get_mut → insert → split as needed,
+            // which is the same proven path that regular inserts use.
+            // WAL append is skipped (records are already in the WAL).
+            let mut all_ok = true;
+            for (key, value, op_type) in &records {
+                // Use write_inner directly — skip WAL since records are already durable.
+                // Temporarily disable WAL for this insert by going through the non-WAL code path.
+                let backoff = Backoff::new();
+                let mut done = false;
+                for _attempt in 0..100 {
+                    // Traverse, lock page, insert record, page writes to disk on drop
+                    let result = (|| -> Result<(), TreeError> {
+                        let (pid, parent) = self.traverse_to_leaf(key, true)?;
+                        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+                        check_parent!(self, pid, parent);
+                        // skip_writeback = false (default) — we WANT to write to disk
+                        leaf_entry.insert(
+                            key,
+                            value,
+                            parent,
+                            *op_type,
+                            &self.storage,
+                            &self.write_load_full_page,
+                            &self.cache_only,
+                            &self.mini_page_size_classes,
+                        )?;
+                        Ok(())
+                    })();
+                    match result {
+                        Ok(()) => { done = true; break; }
+                        Err(TreeError::NeedRestart) => continue,
+                        Err(TreeError::CircularBufferFull) => {
+                            let _ = self.evict_from_circular_buffer();
+                            continue;
+                        }
+                        Err(TreeError::Locked) => { backoff.snooze(); continue; }
+                        Err(_) => break,
                     }
-                    Err(TreeError::NeedRestart) => continue,
-                    Err(e) => {
-                        eprintln!(
-                            "flush_single_page failed on page {:?}: {:?}, skipping",
-                            pid, e
-                        );
-                        break;
-                    }
+                }
+                if !done {
+                    all_ok = false;
+                    break;
                 }
             }
 
-            // If flush failed, put records back into mem_pages to avoid data loss.
-            // take_page already removed them — they must go back or they're gone.
-            if !flush_succeeded {
+            if all_ok {
+                max_lsn = max_lsn.max(oldest_lsn);
+                flushed_count += 1;
+            } else {
+                // Put remaining records back
                 for (key, value, op_type) in &records {
                     mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                 }
-            }
-
-            // Only update max_lsn and increment count if the flush succeeded
-            if flush_succeeded {
-                max_lsn = max_lsn.max(oldest_lsn);
-                flushed_count += 1;
             }
         }
 
