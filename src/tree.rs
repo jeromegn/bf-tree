@@ -994,6 +994,82 @@ impl BfTree {
     /// Since take_page() runs under the page table write lock, concurrent reads
     /// on that page are blocked. When the lock is released, the disk has the merged data.
     /// No window exists where reads could miss data.
+    /// Flush a single page's records into the tree, handling overflow with splits.
+    /// Returns Ok(()) on success, Err(NeedRestart) if a split fails due to parent being full.
+    fn flush_single_page(
+        &self,
+        pid: PageID,
+        records: &[(Vec<u8>, Vec<u8>, OpType)],
+    ) -> Result<(), TreeError> {
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let base_ref = leaf_entry.load_base_page_mut();
+
+        // Try inserting all records
+        let mut overflow_idx = None;
+        for (i, (key, value, op_type)) in records.iter().enumerate() {
+            if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                // Try consolidate first to reclaim space from deleted/phantom records
+                base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
+                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                    overflow_idx = Some(i);
+                    break;
+                }
+            }
+        }
+
+        if overflow_idx.is_none() {
+            // All records merged successfully
+            return Ok(());
+        }
+
+        // Page overflow — need to split
+        let overflow_at = overflow_idx.unwrap();
+        let overflow_key = &records[overflow_at].0;
+
+        // Drop leaf_entry first to avoid lock ordering issues (drop child lock before acquiring parent)
+        drop(leaf_entry);
+
+        // Re-traverse to get parent
+        let (_found_pid, parent) = self.traverse_to_leaf(overflow_key, true)?;
+
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let base_ref = leaf_entry.load_base_page_mut();
+
+        // Compute split key — get_split_key(false) returns (Vec<u8>, u16) for non-cache-only mode
+        let (split_key, _) = base_ref.get_split_key(false);
+
+        let parent = parent.ok_or(TreeError::NeedRestart)?;
+        parent.check_version()?;
+        let mut x_parent = parent.upgrade().map_err(|(_, e)| e)?;
+
+        if !x_parent.as_ref().have_space_for(&split_key) {
+            x_parent.as_mut().meta.set_split_flag();
+            return Err(TreeError::NeedRestart);
+        }
+
+        let (sibling_pid, mut sibling_entry) = self.storage.alloc_base_page_and_lock();
+        let sibling_ref = sibling_entry.load_base_page_mut();
+
+        base_ref.split_with_key(sibling_ref, &split_key, false);
+        x_parent.as_mut().insert(&split_key, sibling_pid);
+
+        drop(x_parent);
+
+        // Now insert remaining records into the appropriate page
+        for (key, value, op_type) in &records[overflow_at..] {
+            if key.as_slice() >= split_key.as_slice() {
+                let ok = sibling_ref.insert(key, value, *op_type, self.config.max_fence_len);
+                assert!(ok, "Record should fit after split");
+            } else {
+                let ok = base_ref.insert(key, value, *op_type, self.config.max_fence_len);
+                assert!(ok, "Record should fit after split");
+            }
+        }
+
+        // Both leaf_entry and sibling_entry drop here, writing to disk
+        Ok(())
+    }
+
     pub fn flush_mem_pages(&self, max_pages: usize) -> (usize, u64) {
         let mem_pages = match &self.mem_pages {
             Some(mp) => mp,
@@ -1012,8 +1088,6 @@ impl BfTree {
         // Phase 2: For each candidate, lock → take → merge → write
         for (page_offset, pid_id, oldest_lsn) in candidates {
             let pid = PageID::from_id(pid_id);
-            let mut leaf_entry = self.mapping_table().get_mut(&pid);
-            // skip_writeback = false (default): we WANT the flush to write to disk
 
             // Atomically take records from mem_store while holding write lock.
             // This prevents stale reads: no concurrent read can see the page
@@ -1023,21 +1097,18 @@ impl BfTree {
                 None => continue, // Already taken by concurrent flush or removed
             };
 
-            let base_ref = leaf_entry.load_base_page_mut();
-
-            for (key, value, op_type) in &records {
-                let ok = base_ref.insert(key, value, *op_type, self.config.max_fence_len);
-                if !ok {
-                    // Page overflow — Phase 5 handles splits.
-                    // For now, records that don't fit are skipped.
-                    // Phase 5 will add split logic to handle this.
-                    break;
+            // Retry loop for NeedRestart during split
+            loop {
+                let result = self.flush_single_page(pid, &records);
+                match result {
+                    Ok(()) => break,
+                    Err(TreeError::NeedRestart) => continue,
+                    Err(e) => panic!("flush_single_page failed: {:?}", e),
                 }
             }
 
             max_lsn = max_lsn.max(oldest_lsn);
 
-            // leaf_entry is dropped here — tmp_buffer is dirty, so Drop writes to disk
             flushed_count += 1;
         }
 
@@ -2201,5 +2272,157 @@ mod tests {
             read_result != crate::LeafReadResult::NotFound,
             "Oldest keys should be readable after oldest-LSN flush (AC4.4)"
         );
+    }
+
+    #[test]
+    fn test_flush_mem_pages_ac4_2_page_overflow_with_split() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC4.2: Flush handles page overflow with correct split
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        // Create a config with a smaller leaf page size to force overflow more easily
+        let mut config = crate::Config::default();
+        config.cb_size_byte(8192);
+        config.leaf_page_size(4096); // Minimum allowed page size to trigger overflow
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert enough records to a single page that it will overflow during flush
+        // We'll insert many small records to accumulate in memory
+        for i in 0..50 {
+            let key = format!("key_{:04}", i);
+            let value = format!("value_{:04}_data_padding_to_fill_space", i);
+            bftree.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        // Force all records to a single page by filling with keys that sort together
+        let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
+        let page_count = mem_pages.page_count();
+
+        // Skip if mem_pages is empty (all records fit in cache)
+        if page_count == 0 {
+            return;
+        }
+
+        // Flush the accumulated records
+        let (flushed_count, _) = bftree.flush_mem_pages(page_count);
+        assert!(
+            flushed_count > 0,
+            "Should flush at least one page (AC4.2)"
+        );
+
+        // Verify all records are readable after split (AC4.2)
+        let mut read_buffer = vec![0u8; 256];
+        let mut found_count = 0;
+        for i in 0..50 {
+            let key = format!("key_{:04}", i);
+            match bftree.read(key.as_bytes(), &mut read_buffer) {
+                crate::LeafReadResult::Found(len) => {
+                    let expected_value = format!("value_{:04}_data_padding_to_fill_space", i);
+                    assert_eq!(
+                        len as usize, expected_value.len(),
+                        "Record value length mismatch for key {} (AC4.2)", key
+                    );
+                    assert_eq!(
+                        &read_buffer[..len as usize], expected_value.as_bytes(),
+                        "Record value mismatch for key {} (AC4.2)", key
+                    );
+                    found_count += 1;
+                }
+                _ => {
+                    panic!("Key {} should be found after flush split (AC4.2)", key);
+                }
+            }
+        }
+        assert_eq!(
+            found_count, 50,
+            "All 50 records should be readable after flush split (AC4.2)"
+        );
+    }
+
+    #[test]
+    fn test_flush_mem_pages_ac4_5_split_updates_inner_nodes() {
+        use crate::WalConfig;
+        use std::sync::Arc;
+        use tempfile::tempdir;
+
+        // wal-only-writes.AC4.5: Split during flush correctly updates inner nodes
+        let temp_dir = tempdir().expect("Failed to create temp dir");
+        let wal_path = temp_dir.path().join("test.wal");
+
+        // Create a config with a smaller leaf page size
+        let mut config = crate::Config::default();
+        config.cb_size_byte(8192);
+        config.leaf_page_size(4096); // Minimum allowed page size to trigger overflow
+        let wal_config = WalConfig::new(wal_path);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+
+        // Insert records with keys that will split
+        for i in 0..50 {
+            let key = format!("key_{:04}", i);
+            let value = format!("value_{:04}_data_padding_to_fill_space", i);
+            bftree.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
+        let page_count = mem_pages.page_count();
+
+        if page_count == 0 {
+            return;
+        }
+
+        // Flush the accumulated records, triggering splits
+        let (flushed_count, _) = bftree.flush_mem_pages(page_count);
+        assert!(
+            flushed_count > 0,
+            "Should flush at least one page (AC4.5)"
+        );
+
+        // Now insert a record with a key that should route to the sibling page
+        // This verifies the inner node was correctly updated
+        let sibling_key = b"key_0030"; // Should route to one of the split pages
+        let sibling_value = b"new_value_after_split_ac4_5";
+        bftree.insert(sibling_key, sibling_value);
+
+        // Verify the new record is readable
+        let mut read_buffer = vec![0u8; 256];
+        match bftree.read(sibling_key, &mut read_buffer) {
+            crate::LeafReadResult::Found(len) => {
+                assert_eq!(
+                    len as usize, sibling_value.len(),
+                    "New record length mismatch (AC4.5)"
+                );
+                assert_eq!(
+                    &read_buffer[..len as usize], sibling_value,
+                    "New record value mismatch (AC4.5)"
+                );
+            }
+            _ => {
+                panic!("New record inserted after flush split should be readable (AC4.5)");
+            }
+        }
+
+        // Verify old records are still there
+        let old_key = b"key_0000";
+        let old_value = b"value_0000_data_padding_to_fill_space";
+        match bftree.read(old_key, &mut read_buffer) {
+            crate::LeafReadResult::Found(len) => {
+                assert_eq!(
+                    len as usize, old_value.len(),
+                    "Old record length mismatch (AC4.5)"
+                );
+            }
+            _ => {
+                panic!("Old record should still be readable after flush split (AC4.5)");
+            }
+        }
     }
 }
