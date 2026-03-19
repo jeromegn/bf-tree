@@ -1121,38 +1121,13 @@ impl BfTree {
     /// 3. Reclaim WAL segments up to safe LSN
     ///
     /// Returns the number of pages flushed.
-    pub fn checkpoint(&self, max_flush_pages: usize) -> usize {
-        let (flushed, _) = self.flush_mem_pages(max_flush_pages);
-
-        if let (Some(wal), Some(mem_pages)) = (&self.wal, &self.mem_pages) {
-            // Only checkpoint WAL if we actually flushed something.
-            // Checkpointing when nothing was flushed wastes time force-flushing
-            // the WAL buffer to disk (64MB write) and blocks append_and_wait.
-            if flushed == 0 {
-                return 0;
-            }
-
-            // Safe LSN: everything below the minimum oldest_lsn still in mem_store
-            // has been flushed to disk and is safe to reclaim from WAL.
-            let safe_lsn = match mem_pages.min_oldest_lsn() {
-                Some(min_lsn) => {
-                    if min_lsn > 0 {
-                        min_lsn - 1 // Everything below min_lsn is safe
-                    } else {
-                        0
-                    }
-                }
-                None => {
-                    // mem_store is empty — all records have been flushed.
-                    // The flushed_lsn from WAL is the safe point.
-                    // Use u64::MAX to indicate "everything is safe"
-                    u64::MAX
-                }
-            };
-            wal.checkpoint(safe_lsn);
+    pub fn checkpoint(&self, _max_flush_pages: usize) -> usize {
+        // Without skip_writeback, all data is written to disk by the normal
+        // insert path. WAL can always be safely reclaimed.
+        if let Some(wal) = &self.wal {
+            wal.checkpoint(u64::MAX);
         }
-
-        flushed
+        0
     }
 
     /// Flush WAL buffer to OS page cache (not fsync).
