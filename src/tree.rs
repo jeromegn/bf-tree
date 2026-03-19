@@ -1075,6 +1075,14 @@ impl BfTree {
             None => return (0, 0),
         };
 
+        // Skip flush entirely when there's only 1 page — it's the hot page
+        // that inserts are actively using. try_get_mut will always fail, and
+        // take_page + putback for hundreds of thousands of records is expensive.
+        // Flush will start working once the tree splits and creates multiple pages.
+        if mem_pages.page_count() <= 1 {
+            return (0, 0);
+        }
+
         let candidates = mem_pages.select_oldest(max_pages);
         if candidates.is_empty() {
             return (0, 0);
@@ -1089,18 +1097,19 @@ impl BfTree {
             if total_records_flushed >= max_total_records {
                 break;
             }
-            // Take records from mem_pages (no page lock needed for this)
+            let pid = PageID::from_id(pid_id);
+
+            // Take records from mem_pages
             let records = match mem_pages.take_page(page_offset) {
                 Some(r) => r,
                 None => continue,
             };
 
-            // Limit records per flush cycle to avoid monopolizing the thread.
-            // Remaining records go back to mem_pages for next cycle.
-            let max_records_per_flush = 1024;
-            let (to_flush, to_keep) = if records.len() > max_records_per_flush {
+            // Limit records per page to stay within total budget
+            let budget = max_total_records.saturating_sub(total_records_flushed);
+            let (to_flush, to_keep) = if records.len() > budget {
                 let mut flush = records;
-                let keep = flush.split_off(max_records_per_flush);
+                let keep = flush.split_off(budget);
                 (flush, Some(keep))
             } else {
                 (records, None)
@@ -1113,59 +1122,44 @@ impl BfTree {
                 }
             }
 
-            let records = to_flush;
+            // Direct base page merge: load page, insert as many as fit, write back.
+            // No CB allocation, no WAL, no traversal — just one pread + pwrite.
+            // Use non-blocking lock to avoid stalling inserts on the hot page.
+            let mut leaf_entry = match self.mapping_table().try_get_mut(&pid) {
+                Some(e) => e,
+                None => {
+                    // Page busy — put records back
+                    for (key, value, op_type) in to_flush {
+                        mem_pages.upsert(page_offset, &key, &value, op_type, oldest_lsn, pid_id);
+                    }
+                    continue;
+                }
+            };
+            let base_ref = leaf_entry.load_base_page_mut();
 
-            // Insert each record through the normal write path.
-            // Each insert briefly acquires its own page lock via traverse_to_leaf,
-            // handles splits naturally, and writes to disk (skip_writeback=false).
-            // No WAL append needed — records are already durable in the WAL.
-            let mut failed = false;
-            for (key, value, op_type) in &records {
-                let mut done = false;
-                let backoff = Backoff::new();
-                for _ in 0..1000 {
-                    let result = (|| -> Result<(), TreeError> {
-                        let (pid, parent) = self.traverse_to_leaf(key, true)?;
-                        let mut leaf_entry = self.mapping_table().get_mut(&pid);
-                        check_parent!(self, pid, parent);
-                        leaf_entry.insert(
-                            key,
-                            value,
-                            parent,
-                            *op_type,
-                            &self.storage,
-                            &self.write_load_full_page,
-                            &self.cache_only,
-                            &self.mini_page_size_classes,
-                        )?;
-                        // leaf_entry drops: skip_writeback=false → writes to disk
-                        Ok(())
-                    })();
-                    match result {
-                        Ok(()) => { done = true; break; }
-                        Err(TreeError::NeedRestart) => continue,
-                        Err(TreeError::CircularBufferFull) => {
-                            let _ = self.evict_from_circular_buffer();
-                        }
-                        Err(TreeError::Locked) => { backoff.snooze(); }
-                        Err(_) => break,
+            let mut remaining = Vec::new();
+            let mut count = 0;
+            for (key, value, op_type) in to_flush {
+                if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
+                    base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
+                    if !base_ref.insert(&key, &value, op_type, self.config.max_fence_len) {
+                        remaining.push((key, value, op_type));
+                        continue;
                     }
                 }
-                if !done {
-                    failed = true;
-                    break;
+                count += 1;
+            }
+            drop(leaf_entry); // writes merged base page to disk
+
+            if !remaining.is_empty() {
+                for (key, value, op_type) in &remaining {
+                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
                 }
             }
 
-            if failed {
-                for (key, value, op_type) in &records {
-                    mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
-                }
-            } else {
-                total_records_flushed += records.len();
-                flushed_count += 1;
-                max_lsn = max_lsn.max(oldest_lsn);
-            }
+            total_records_flushed += count;
+            flushed_count += 1;
+            max_lsn = max_lsn.max(oldest_lsn);
         }
 
         (flushed_count, max_lsn)
