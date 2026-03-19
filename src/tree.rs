@@ -1069,10 +1069,7 @@ impl BfTree {
         pid: PageID,
         records: &[(Vec<u8>, Vec<u8>, OpType)],
     ) -> Result<(), TreeError> {
-        let mut leaf_entry = self
-            .mapping_table()
-            .try_get_mut(&pid)
-            .ok_or(TreeError::Locked)?;
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
         let base_ref = leaf_entry.load_base_page_mut();
 
         // Try inserting all records
@@ -1103,10 +1100,7 @@ impl BfTree {
         // Re-traverse to get parent
         let (_found_pid, parent) = self.traverse_to_leaf(overflow_key, true)?;
 
-        let mut leaf_entry = self
-            .mapping_table()
-            .try_get_mut(&pid)
-            .ok_or(TreeError::Locked)?;
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
         let base_ref = leaf_entry.load_base_page_mut();
 
         // Compute split key — get_split_key(false) returns (Vec<u8>, u16) for non-cache-only mode
@@ -1181,32 +1175,25 @@ impl BfTree {
                 None => continue, // Already taken by concurrent flush or removed
             };
 
-            // Try flush — non-blocking. If page is locked by insert thread, put records back.
-            let result = self.flush_single_page(pid, &records);
-            let flush_succeeded = match result {
-                Ok(()) => true,
-                Err(TreeError::NeedRestart) => {
-                    // Put records back for next flush cycle
-                    for (key, value, op_type) in &records {
-                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+            // Retry loop for NeedRestart (bounded). Page lock is blocking
+            // but safe — inserts release page lock before WAL append.
+            let mut flush_succeeded = false;
+            for _attempt in 0..10 {
+                match self.flush_single_page(pid, &records) {
+                    Ok(()) => {
+                        flush_succeeded = true;
+                        break;
                     }
-                    false
-                }
-                Err(TreeError::Locked) => {
-                    // Page is locked by another thread — put records back
-                    for (key, value, op_type) in &records {
-                        mem_pages.upsert(page_offset, key, value, *op_type, oldest_lsn, pid_id);
+                    Err(TreeError::NeedRestart) => continue,
+                    Err(e) => {
+                        eprintln!(
+                            "flush_single_page failed on page {:?}: {:?}, skipping",
+                            pid, e
+                        );
+                        break;
                     }
-                    false
                 }
-                Err(e) => {
-                    eprintln!(
-                        "flush_single_page failed on page {:?}: {:?}, skipping",
-                        pid, e
-                    );
-                    false
-                }
-            };
+            }
 
             // Only update max_lsn and increment count if the flush succeeded
             if flush_succeeded {
