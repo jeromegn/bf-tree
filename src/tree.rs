@@ -1581,21 +1581,9 @@ pub(crate) fn eviction_callback(
             }
 
             if tree.wal.is_some() {
-                if tree.mem_pages.is_some() {
-                    let mp = unsafe { &*mini_page };
-                    let page_offset = pid.as_id() as usize;
-                    let pid_id = pid.as_id();
-                    let mut buf = deferred.lock().unwrap();
-                    for meta in mp.meta_iter() {
-                        let op = meta.op_type();
-                        if !op.is_dirty() {
-                            continue;
-                        }
-                        let key = mp.get_full_key(meta);
-                        let value = mp.get_value(meta).to_vec();
-                        buf.push((page_offset, key, value, op, pid_id));
-                    }
-                }
+                // Full pages are complete base page copies — all their records
+                // are already on disk. No need to copy to mem_pages.
+                // (Unlike Mini pages which have delta records not yet on disk.)
                 leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.merge_full_page(mini_page_handle);
