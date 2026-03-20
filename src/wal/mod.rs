@@ -161,20 +161,18 @@ impl WriteAheadLog {
     /// No-op with mmap — no background thread to stop.
     pub(crate) fn stop_background_job(&self) {}
 
-    /// Checkpoint: reset the WAL cursor to reclaim space.
+    /// Checkpoint: reset the WAL cursor to reuse space.
     /// Only call when all WAL records have been materialized to the DB.
+    /// Does NOT truncate the file — mmap stays valid.
+    /// Old data is overwritten by subsequent appends.
     pub(crate) fn checkpoint(&self, _safe_lsn: u64) {
-        // Reset cursor to 0 — all records are in the DB.
         self.cursor.store(0, Ordering::Relaxed);
-        // Zero out the first header as sentinel for reader
+        // Zero the first header so readers know data starts fresh
         if self.capacity >= 8 {
             unsafe {
                 std::ptr::write_bytes(self.mmap_ptr, 0, 8);
             }
         }
-        // Truncate and re-extend to release disk space
-        let _ = self.file.set_len(0);
-        let _ = self.file.set_len(self.capacity as u64);
     }
 }
 
