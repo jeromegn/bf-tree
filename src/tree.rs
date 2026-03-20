@@ -1524,24 +1524,39 @@ pub(crate) fn eviction_callback(
             if tree.cache_only {
                 leaf_entry.change_to_null_loc();
             } else if tree.wal.is_some() {
-                // Copy mini page delta records to mem_pages before eviction.
-                // These records are not on the base page on disk — only in the
-                // CB mini page which is about to be freed. mem_pages bridges
-                // the gap so reads after eviction find the correct data.
-                if let Some(ref mem_pages) = tree.mem_pages {
+                // Copy mini page delta records WHILE holding page lock,
+                // then release page lock, THEN upsert to mem_pages.
+                // This prevents deadlock: flush holds DashMap lock → eviction
+                // blocks on DashMap while holding page lock → inserts block.
+                let records = if tree.mem_pages.is_some() {
                     let mp = unsafe { &*mini_page };
-                    let page_offset = pid.as_id() as usize;
+                    let mut recs = Vec::new();
                     for meta in mp.meta_iter() {
                         let op = meta.op_type();
                         if !op.is_dirty() {
                             continue;
                         }
                         let key = mp.get_full_key(meta);
-                        let value = mp.get_value(meta);
-                        mem_pages.upsert(page_offset, &key, value, op, 0, pid.as_id());
+                        let value = mp.get_value(meta).to_vec();
+                        recs.push((key, value, op));
+                    }
+                    Some(recs)
+                } else {
+                    None
+                };
+
+                leaf_entry.change_to_base_loc();
+                drop(leaf_entry); // Release page lock FIRST
+
+                // Now upsert to mem_pages without holding page lock
+                if let (Some(records), Some(ref mem_pages)) = (records, &tree.mem_pages) {
+                    let page_offset = pid.as_id() as usize;
+                    for (key, value, op) in &records {
+                        mem_pages.upsert(page_offset, key, value, *op, 0, pid.as_id());
                     }
                 }
-                leaf_entry.change_to_base_loc();
+
+                return Ok(()); // Already dropped leaf_entry
             } else {
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
                 leaf_entry.change_to_base_loc();
@@ -1557,21 +1572,34 @@ pub(crate) fn eviction_callback(
             }
 
             if tree.wal.is_some() {
-                // Copy full page delta records to mem_pages before eviction.
-                if let Some(ref mem_pages) = tree.mem_pages {
+                let records = if tree.mem_pages.is_some() {
                     let mp = unsafe { &*mini_page };
-                    let page_offset = pid.as_id() as usize;
+                    let mut recs = Vec::new();
                     for meta in mp.meta_iter() {
                         let op = meta.op_type();
                         if !op.is_dirty() {
                             continue;
                         }
                         let key = mp.get_full_key(meta);
-                        let value = mp.get_value(meta);
-                        mem_pages.upsert(page_offset, &key, value, op, 0, pid.as_id());
+                        let value = mp.get_value(meta).to_vec();
+                        recs.push((key, value, op));
+                    }
+                    Some(recs)
+                } else {
+                    None
+                };
+
+                leaf_entry.change_to_base_loc();
+                drop(leaf_entry);
+
+                if let (Some(records), Some(ref mem_pages)) = (records, &tree.mem_pages) {
+                    let page_offset = pid.as_id() as usize;
+                    for (key, value, op) in &records {
+                        mem_pages.upsert(page_offset, key, value, *op, 0, pid.as_id());
                     }
                 }
-                leaf_entry.change_to_base_loc();
+
+                return Ok(());
             } else {
                 leaf_entry.merge_full_page(mini_page_handle);
             }
