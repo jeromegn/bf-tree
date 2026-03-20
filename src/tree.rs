@@ -2928,4 +2928,94 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_restart_then_write_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+            config
+        };
+
+        // Phase 1: Insert 500 keys, persist
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            for i in 0..500u64 {
+                let key = format!("key_{:06}", i);
+                tree.insert(key.as_bytes(), b"phase1");
+            }
+            tree.persist();
+        }
+
+        // Phase 2: Reopen, write 500 more keys, read all 1000
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+
+            // Write new keys
+            for i in 500..1000u64 {
+                let key = format!("key_{:06}", i);
+                tree.insert(key.as_bytes(), b"phase2");
+            }
+
+            // Overwrite some phase1 keys
+            for i in 0..100u64 {
+                let key = format!("key_{:06}", i);
+                tree.insert(key.as_bytes(), b"updated");
+            }
+
+            // Read all 1000
+            let mut buf = [0u8; 1024];
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(_)),
+                    "key_{:06} not found after restart+write, got {:?}", i, result);
+            }
+
+            // Verify overwritten keys have new value
+            let result = tree.read(b"key_000050", &mut buf);
+            if let crate::nodes::leaf_node::LeafReadResult::Found(len) = result {
+                assert_eq!(&buf[..len as usize], b"updated");
+            }
+
+            // Persist again
+            tree.persist();
+        }
+
+        // Phase 3: Reopen again — verify everything survived two restarts
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let mut buf = [0u8; 1024];
+
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(_)),
+                    "key_{:06} not found after second restart, got {:?}", i, result);
+            }
+
+            // Verify values are correct
+            let result = tree.read(b"key_000050", &mut buf);
+            if let crate::nodes::leaf_node::LeafReadResult::Found(len) = result {
+                assert_eq!(&buf[..len as usize], b"updated", "overwritten key should have updated value");
+            }
+
+            let result = tree.read(b"key_000200", &mut buf);
+            if let crate::nodes::leaf_node::LeafReadResult::Found(len) = result {
+                assert_eq!(&buf[..len as usize], b"phase1", "non-overwritten phase1 key should retain original value");
+            }
+
+            let result = tree.read(b"key_000700", &mut buf);
+            if let crate::nodes::leaf_node::LeafReadResult::Found(len) = result {
+                assert_eq!(&buf[..len as usize], b"phase2", "phase2 key should have phase2 value");
+            }
+        }
+    }
 }
