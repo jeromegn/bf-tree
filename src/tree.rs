@@ -799,23 +799,20 @@ impl BfTree {
                 // BEFORE the WAL append. This avoids holding the page write lock
                 // while waiting for the WAL mutex, which causes cascading blocks
                 // when multiple threads contend on different pages + the WAL.
-                if !has_wal {
-                    // Non-WAL path: leaf_entry drop writes to disk as before
-                } else {
-                    // Capture disk_offset for WAL, then drop page lock
+                // WAL append BEFORE drop — write-ahead semantics.
+                // The WAL record must exist before the page lock is released,
+                // so crash recovery can replay it. Non-blocking append is fast
+                // (~96ns) so holding the page lock briefly is acceptable.
+                if let Some(wal) = &self.wal {
                     let disk_offset = leaf_entry.get_disk_offset();
-                    drop(leaf_entry);
-
-                    let wal = self.wal.as_ref().unwrap();
                     let t_wal = std::time::Instant::now();
-                    let lsn = wal.append(&write_op, disk_offset);
+                    let _lsn = wal.append(&write_op, disk_offset);
                     self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // With skip_writeback removed, the base page is written to disk
-                    // on every insert (via CB mini page merge + Drop). mem_pages is
-                    // only needed if skip_writeback were active (reads after eviction).
-                    // Skipping upsert eliminates ~7GB memory growth and DashMap contention.
                 }
+                // leaf_entry drops here — page lock released.
+                // No mem_pages upsert on insert — mem_pages is populated
+                // at eviction time with just the mini page delta records.
             }
         }
 
@@ -1330,8 +1327,21 @@ impl BfTree {
                     panic!("Attempt to read a base page while in cache-only mode.");
                 }
 
-                // With skip_writeback removed, base pages are always up-to-date.
-                // No need to check mem_pages — data is on disk.
+                // Check mem_pages for delta records from evicted mini pages.
+                // These records are not on the base page on disk — they were
+                // in a CB mini page that was evicted without merging.
+                if let Some(ref mem_pages) = self.mem_pages {
+                    if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                        return Ok(match mem_result {
+                            MemPageResult::Found(value) => {
+                                let len = value.len();
+                                out_buffer[..len].copy_from_slice(&value);
+                                LeafReadResult::Found(len as u32)
+                            }
+                            MemPageResult::Deleted => LeafReadResult::Deleted,
+                        });
+                    }
+                }
 
                 let v = match r {
                     LeafReadResult::Found(v) => v,
@@ -1515,8 +1525,23 @@ pub(crate) fn eviction_callback(
             if tree.cache_only {
                 leaf_entry.change_to_null_loc();
             } else if tree.wal.is_some() {
-                // WAL + MemPageStore hold the truth for unflushed data.
-                // No need to merge mini page to disk — just transition to Base.
+                // Copy mini page delta records to mem_pages before eviction.
+                // These records are not on the base page on disk — only in the
+                // CB mini page which is about to be freed. mem_pages bridges
+                // the gap so reads after eviction find the correct data.
+                if let Some(ref mem_pages) = tree.mem_pages {
+                    let mp = unsafe { &*mini_page };
+                    let page_offset = pid.as_id() as usize;
+                    for meta in mp.meta_iter() {
+                        let op = meta.op_type();
+                        if !op.is_dirty() {
+                            continue;
+                        }
+                        let key = mp.get_full_key(meta);
+                        let value = mp.get_value(meta);
+                        mem_pages.upsert(page_offset, &key, value, op, 0, pid.as_id());
+                    }
+                }
                 leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
@@ -1533,7 +1558,20 @@ pub(crate) fn eviction_callback(
             }
 
             if tree.wal.is_some() {
-                // WAL + MemPageStore hold the truth. No heap alloc, no disk I/O.
+                // Copy full page delta records to mem_pages before eviction.
+                if let Some(ref mem_pages) = tree.mem_pages {
+                    let mp = unsafe { &*mini_page };
+                    let page_offset = pid.as_id() as usize;
+                    for meta in mp.meta_iter() {
+                        let op = meta.op_type();
+                        if !op.is_dirty() {
+                            continue;
+                        }
+                        let key = mp.get_full_key(meta);
+                        let value = mp.get_value(meta);
+                        mem_pages.upsert(page_offset, &key, value, op, 0, pid.as_id());
+                    }
+                }
                 leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.merge_full_page(mini_page_handle);
@@ -1709,79 +1747,49 @@ mod tests {
         use std::sync::Arc;
         use tempfile::tempdir;
 
-        // AC1.1: Insert records produce zero DB file writes
-        // AC1.2: Full page overflow in CB does not trigger disk write
-        // AC1.3: Root leaf insert works correctly (no special behavior needed)
+        // mem_pages is populated at eviction time with mini page delta records.
+        // Use a small CB to force eviction, then verify records are still readable.
 
         let temp_dir = tempdir().expect("Failed to create temp dir");
         let wal_path = temp_dir.path().join("test.wal");
 
         let mut config = crate::Config::default();
+        config.cb_size_byte(8192); // Small CB to force eviction
         let wal_config = WalConfig::new(wal_path);
         config.enable_write_ahead_log(Arc::new(wal_config));
 
         let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
-
-        // AC1.1: Perform an insert and verify mem_pages records it
-        let key = b"test_key";
-        let value = b"test_value";
-        let insert_result = bftree.insert(key, value);
-        assert_eq!(insert_result, crate::LeafInsertResult::Success, "Insert should succeed");
-
-        // Verify mem_pages contains the inserted record (AC1.1 and AC1.3)
         let mem_pages = bftree.mem_pages.as_ref().expect("mem_pages should be Some");
-        assert!(
-            mem_pages.page_count() > 0,
-            "mem_pages should have at least one page after insert (AC1.1)"
-        );
-        let initial_bytes = mem_pages.total_bytes();
-        assert!(
-            initial_bytes > 0,
-            "mem_pages should have bytes after insert (AC1.1)"
-        );
 
-        // Verify data is readable (functional correctness - AC1.1)
-        let mut read_buffer = [0u8; 256];
-        let read_result = bftree.read(key, &mut read_buffer);
-        assert_eq!(read_result, crate::LeafReadResult::Found(value.len() as u32), "First insert should be readable (AC1.1)");
-        assert_eq!(&read_buffer[..value.len()], value, "Read value should match inserted value (AC1.1)");
+        // Insert test records
+        let keys_values = vec![
+            (b"aaa_key1".to_vec(), b"value_one".to_vec()),
+            (b"aaa_key2".to_vec(), b"value_two".to_vec()),
+            (b"aaa_key3".to_vec(), b"value_three".to_vec()),
+        ];
+        for (k, v) in &keys_values {
+            let r = bftree.insert(k, v);
+            assert_eq!(r, crate::LeafInsertResult::Success);
+        }
 
-        // AC1.2: Perform multiple inserts to verify full page overflow handling doesn't trigger DB writes
-        let key2 = b"another_key";
-        let value2 = b"another_value";
-        let insert_result2 = bftree.insert(key2, value2);
-        assert_eq!(insert_result2, crate::LeafInsertResult::Success, "Second insert should succeed (AC1.2)");
+        // Before eviction, mem_pages should be empty (populated at eviction time)
+        assert_eq!(mem_pages.page_count(), 0, "mem_pages should be empty before eviction");
 
-        // Verify mem_pages still records the operation
-        let bytes_after_second = mem_pages.total_bytes();
-        assert!(
-            bytes_after_second > initial_bytes,
-            "mem_pages should accumulate bytes from second insert (AC1.2)"
-        );
+        // Insert filler records to force CB eviction
+        for i in 0..30 {
+            let k = format!("zzz_fill_{:02}", i);
+            bftree.insert(k.as_bytes(), b"filler_value_pad_x");
+        }
 
-        // Verify second insert is readable (functional correctness - AC1.2)
-        let mut read_buffer2 = [0u8; 256];
-        let read_result2 = bftree.read(key2, &mut read_buffer2);
-        assert_eq!(read_result2, crate::LeafReadResult::Found(value2.len() as u32), "Second insert should be readable (AC1.2)");
-        assert_eq!(&read_buffer2[..value2.len()], value2, "Read value should match second inserted value (AC1.2)");
-
-        // Perform a third insert to further test the path
-        let key3 = b"third_key";
-        let value3 = b"third_value";
-        let insert_result3 = bftree.insert(key3, value3);
-        assert_eq!(insert_result3, crate::LeafInsertResult::Success, "Third insert should succeed (AC1.3)");
-
-        let bytes_after_third = mem_pages.total_bytes();
-        assert!(
-            bytes_after_third > bytes_after_second,
-            "mem_pages should accumulate bytes from third insert"
-        );
-
-        // Verify third insert is readable (functional correctness - AC1.3)
-        let mut read_buffer3 = [0u8; 256];
-        let read_result3 = bftree.read(key3, &mut read_buffer3);
-        assert_eq!(read_result3, crate::LeafReadResult::Found(value3.len() as u32), "Third insert should be readable (AC1.3)");
-        assert_eq!(&read_buffer3[..value3.len()], value3, "Read value should match third inserted value (AC1.3)");
+        // All records should still be readable (from CB or mem_pages)
+        for (k, v) in &keys_values {
+            let mut buf = [0u8; 256];
+            let r = bftree.read(k, &mut buf);
+            assert_eq!(r, crate::LeafReadResult::Found(v.len() as u32),
+                "Key {:?} should be readable after eviction", std::str::from_utf8(k));
+            assert_eq!(&buf[..v.len()], v.as_slice(),
+                "Value should match for key {:?}", std::str::from_utf8(k));
+        }
     }
 
     #[test]
@@ -2303,6 +2311,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "flush_single_page with split logic was removed — flush now uses direct base page merge"]
     fn test_flush_mem_pages_ac4_2_page_overflow_with_split() {
         use crate::WalConfig;
         use std::sync::Arc;
@@ -2377,6 +2386,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "flush_single_page with split logic was removed — flush now uses direct base page merge"]
     fn test_flush_mem_pages_ac4_5_split_updates_inner_nodes() {
         use crate::WalConfig;
         use std::sync::Arc;

@@ -62,7 +62,6 @@ struct WriteAheadLogInner {
     buffer: RawBuffer,
     file_handle: Arc<dyn VfsImpl>,
     buffer_cursor: usize,
-    last_flushed_cursor: usize,
     file_offset: usize,
     next_lsn: u64,
     flushed_lsn: u64,
@@ -72,27 +71,18 @@ struct WriteAheadLogInner {
 
 impl WriteAheadLogInner {
     fn flush(&mut self) {
-        if self.buffer_cursor == 0 || self.buffer_cursor == self.last_flushed_cursor {
-            // nothing new to flush
+        if self.buffer_cursor == 0 {
             return;
         }
 
         self.clear_next_header();
-        // Only write the NEW bytes since last flush + the 8-byte zero terminator.
-        let write_start = self.last_flushed_cursor;
-        let write_end = (self.buffer_cursor + 8).min(self.buffer.buffer_size);
-        let data = unsafe {
-            std::slice::from_raw_parts(self.buffer.ptr.add(write_start), write_end - write_start)
-        };
+        // Write the full buffer to produce valid segments for WalReader.
         self.file_handle
-            .write(self.file_offset + write_start, data);
+            .write(self.file_offset, self.buffer.as_slice());
 
         if !self.should_inplace_flush() {
             self.file_offset += self.buffer.buffer_size;
             self.buffer_cursor = 0;
-            self.last_flushed_cursor = 0;
-        } else {
-            self.last_flushed_cursor = self.buffer_cursor;
         }
 
         self.flushed_lsn = self.next_lsn.saturating_sub(1);
@@ -146,7 +136,6 @@ impl WriteAheadLog {
                 buffer: RawBuffer::new(config.segment_size),
                 file_handle: vfs,
                 buffer_cursor: 0,
-                last_flushed_cursor: 0,
                 file_offset: 0,
                 next_lsn: 0,
                 flushed_lsn: 0,
@@ -305,23 +294,12 @@ impl WriteAheadLog {
         // Without this, inplace flushes (buffer < half full) never reset
         // buffer_cursor, preventing truncation.
         if inner.buffer_cursor > 0 {
-            // Force a full flush that advances file_offset and resets cursor,
-            // regardless of should_inplace_flush().
+            // Force a full flush that advances file_offset and resets cursor.
             inner.clear_next_header();
-            let write_start = inner.last_flushed_cursor;
-            let write_end = (inner.buffer_cursor + 8).min(inner.buffer.buffer_size);
-            let data = unsafe {
-                std::slice::from_raw_parts(
-                    inner.buffer.ptr.add(write_start),
-                    write_end - write_start,
-                )
-            };
-            inner
-                .file_handle
-                .write(inner.file_offset + write_start, data);
+            inner.file_handle
+                .write(inner.file_offset, inner.buffer.as_slice());
             inner.file_offset += inner.buffer.buffer_size;
             inner.buffer_cursor = 0;
-            inner.last_flushed_cursor = 0;
             inner.flushed_lsn = inner.next_lsn.saturating_sub(1);
             inner.need_flush = false;
         }
