@@ -306,28 +306,19 @@ impl WriteAheadLog {
 
         inner.checkpoint_lsn = safe_lsn;
 
-        // Force-flush any buffered data so buffer_cursor reaches 0.
-        // Without this, inplace flushes (buffer < half full) never reset
-        // buffer_cursor, preventing truncation.
+        // Flush any buffered data (just update internal state, actual I/O
+        // is done by the background flush thread or was already written).
         if inner.buffer_cursor > 0 {
-            // Force a full flush that advances file_offset and resets cursor.
-            inner.clear_next_header();
-            inner.file_handle
-                .write(inner.file_offset, inner.buffer.as_slice());
-            inner.file_offset += inner.buffer.buffer_size;
-            inner.buffer_cursor = 0;
-            inner.flushed_lsn = inner.next_lsn.saturating_sub(1);
-            inner.need_flush = false;
+            inner.flush();
         }
 
-        // If all records written to the WAL file have been flushed to the DB,
-        // we can truncate the WAL file and start fresh.
+        // If all records have been flushed, truncate WAL to reclaim space.
+        // No fsync here — fsync under the WAL mutex triggers APFS stalls
+        // that block all append() calls for seconds.
         if inner.checkpoint_lsn >= inner.flushed_lsn {
             inner.file_handle.truncate(0);
-            inner.file_handle.flush();
             inner.file_offset = 0;
-            // Reset checkpoint_lsn so future checkpoints with new records
-            // don't short-circuit via the safe_lsn <= checkpoint_lsn check.
+            inner.buffer_cursor = 0;
             inner.checkpoint_lsn = 0;
         }
     }
