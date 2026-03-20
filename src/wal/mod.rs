@@ -92,30 +92,28 @@ impl WriteAheadLog {
     /// Scan the WAL file for valid entries to replay after a crash.
     /// Returns (key, value, op_type) tuples sorted by LSN.
     /// After recovery, the WAL is reset for fresh use.
-    pub(crate) fn recover(&self) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+    /// Scan the WAL mmap for valid, checksum-verified entries.
+    /// Returns deduplicated entries sorted by key (latest LSN wins).
+    /// Entries with LSN < `min_lsn` are skipped.
+    fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
         use operations::WriteOp;
 
         let mut entries: Vec<(u64, Vec<u8>, Vec<u8>, OpType)> = Vec::new();
         let mut offset = 0usize;
+        let mut skipped_checksum = 0usize;
 
-        // Scan the entire mmap for valid log entries.
-        // The ring buffer may have wrapped, so entries aren't necessarily
-        // in order. We collect all valid entries and sort by LSN.
         while offset + LogHeader::size() < self.capacity {
             let header_bytes = unsafe {
                 std::slice::from_raw_parts(self.mmap_ptr.add(offset), LogHeader::size())
             };
             let header = LogHeader::from_slice(header_bytes);
 
-            // Validity checks: log_len must be reasonable
+            // Structural validity: log_len must be reasonable.
             if header.log_len == 0
                 || header.log_len > self.capacity / 2
                 || header.log_len < LogHeader::size()
                 || offset + header.log_len > self.capacity
             {
-                // Invalid entry — skip to next position.
-                // Could be: zeroed region, corrupt data, or wrap boundary gap.
-                // Try next aligned position.
                 offset += LogHeader::size();
                 continue;
             }
@@ -131,87 +129,21 @@ impl WriteAheadLog {
                 std::slice::from_raw_parts(self.mmap_ptr.add(data_start), data_len)
             };
 
-            // Try to parse as a WriteOp
-            if data_len >= 5 {
-                // Minimum WriteOp size: 2 (key_len) + 2 (val_len) + 1 (op_type)
-                let key_size = u16::from_le_bytes([data[0], data[1]]) as usize;
-                let value_size = u16::from_le_bytes([data[2], data[3]]) as usize;
-
-                if 5 + key_size + value_size == data_len && key_size > 0 {
-                    let op = WriteOp::read_from_buffer(data);
-                    entries.push((
-                        header.lsn,
-                        op.key.to_vec(),
-                        op.value.to_vec(),
-                        op.op_type,
-                    ));
-                }
-            }
-
-            offset += header.log_len;
-        }
-
-        // Sort by LSN to replay in order
-        entries.sort_unstable_by_key(|e| e.0);
-
-        // Deduplicate: for the same key, keep only the latest (highest LSN)
-        let mut deduped: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, OpType)> =
-            std::collections::BTreeMap::new();
-        for (_lsn, key, value, op) in entries {
-            deduped.insert(key, (value, op));
-        }
-
-        // Reset WAL for fresh use
-        unsafe {
-            std::ptr::write_bytes(self.mmap_ptr, 0, self.capacity);
-        }
-        self.cursor.store(0, Ordering::Release);
-        self.safe_cursor.store(0, Ordering::Release);
-        self.next_lsn.store(0, Ordering::Release);
-
-        deduped
-            .into_iter()
-            .map(|(key, (value, op))| (key, value, op))
-            .collect()
-    }
-
-    /// Recover WAL entries with LSN >= min_lsn.
-    /// Used for delta recovery when metadata provides the last checkpoint position.
-    /// Does NOT reset the WAL — caller is responsible for that.
-    pub(crate) fn recover_since(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
-        use operations::WriteOp;
-
-        let mut entries: Vec<(u64, Vec<u8>, Vec<u8>, OpType)> = Vec::new();
-        let mut offset = 0usize;
-
-        while offset + LogHeader::size() < self.capacity {
-            let header_bytes = unsafe {
-                std::slice::from_raw_parts(self.mmap_ptr.add(offset), LogHeader::size())
+            // Checksum verification — skip corrupt entries.
+            let computed = {
+                use std::hash::Hasher;
+                let mut h = rapidhash::fast::RapidHasher::default();
+                h.write(data);
+                h.finish()
             };
-            let header = LogHeader::from_slice(header_bytes);
-
-            if header.log_len == 0
-                || header.log_len > self.capacity / 2
-                || header.log_len < LogHeader::size()
-                || offset + header.log_len > self.capacity
-            {
-                offset += LogHeader::size();
+            if computed != header.checksum {
+                skipped_checksum += 1;
+                offset += header.log_len;
                 continue;
             }
 
-            let data_start = offset + LogHeader::size();
-            let data_len = header.log_len - LogHeader::size();
-
-            if data_start + data_len > self.capacity {
-                break;
-            }
-
-            // Only recover entries newer than the checkpoint.
+            // LSN filter.
             if header.lsn >= min_lsn {
-                let data = unsafe {
-                    std::slice::from_raw_parts(self.mmap_ptr.add(data_start), data_len)
-                };
-
                 if data_len >= 5 {
                     let key_size = u16::from_le_bytes([data[0], data[1]]) as usize;
                     let value_size = u16::from_le_bytes([data[2], data[3]]) as usize;
@@ -231,26 +163,48 @@ impl WriteAheadLog {
             offset += header.log_len;
         }
 
-        entries.sort_unstable_by_key(|e| e.0);
+        if skipped_checksum > 0 {
+            eprintln!("bf-tree: WAL recovery skipped {} corrupt entries", skipped_checksum);
+        }
 
+        // Sort by LSN, deduplicate by key (latest wins).
+        entries.sort_unstable_by_key(|e| e.0);
         let mut deduped: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, OpType)> =
             std::collections::BTreeMap::new();
         for (_lsn, key, value, op) in entries {
             deduped.insert(key, (value, op));
         }
 
-        // Reset WAL for fresh use
+        deduped
+            .into_iter()
+            .map(|(key, (value, op))| (key, value, op))
+            .collect()
+    }
+
+    /// Reset WAL for fresh use (after recovery).
+    fn reset(&self) {
         unsafe {
             std::ptr::write_bytes(self.mmap_ptr, 0, self.capacity);
         }
         self.cursor.store(0, Ordering::Release);
         self.safe_cursor.store(0, Ordering::Release);
         self.next_lsn.store(0, Ordering::Release);
+    }
 
-        deduped
-            .into_iter()
-            .map(|(key, (value, op))| (key, value, op))
-            .collect()
+    /// Scan the WAL for all valid entries and reset for fresh use.
+    /// Used for full recovery (no snapshot available).
+    pub(crate) fn recover(&self) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+        let entries = self.scan_entries(0);
+        self.reset();
+        entries
+    }
+
+    /// Scan the WAL for entries with LSN >= min_lsn and reset for fresh use.
+    /// Used for delta recovery after snapshot restore.
+    pub(crate) fn recover_since(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+        let entries = self.scan_entries(min_lsn);
+        self.reset();
+        entries
     }
 
     /// Lock-free WAL append. Atomically reserves space in the ring buffer.
@@ -296,26 +250,35 @@ impl WriteAheadLog {
         required_bytes: usize,
     ) -> u64 {
         let lsn = self.next_lsn.fetch_add(1, Ordering::Relaxed);
-        let header = LogHeader::new(lsn, 0, required_bytes);
+        let data_len = required_bytes - LogHeader::size();
 
-        // Write header + entry to mmap region (just memcpy).
-        // Use as_ptr() on the MmapMut and offset — MmapMut derefs to &[u8]
-        // but the underlying memory is writable via raw pointers.
         let base_ptr = self.mmap_ptr;
         unsafe {
             let dest = base_ptr.add(pos);
+            let data_dest = dest.add(LogHeader::size());
+
+            // Write entry data first.
+            log_entry.write_to_buffer(std::slice::from_raw_parts_mut(
+                data_dest,
+                data_len,
+            ));
+
+            // Compute checksum over the data.
+            let data_slice = std::slice::from_raw_parts(data_dest, data_len);
+            let checksum = {
+                use std::hash::Hasher;
+                let mut h = rapidhash::fast::RapidHasher::default();
+                h.write(data_slice);
+                h.finish()
+            };
+
+            // Write header with checksum.
+            let header = LogHeader::new(lsn, checksum, required_bytes);
             std::ptr::copy_nonoverlapping(
                 header.as_slice().as_ptr(),
                 dest,
                 LogHeader::size(),
             );
-            log_entry.write_to_buffer(std::slice::from_raw_parts_mut(
-                dest.add(LogHeader::size()),
-                required_bytes - LogHeader::size(),
-            ));
-            // No sentinel write — with concurrent writers, zeroing after
-            // this entry would race with another thread writing there.
-            // The reader uses cursor position to know when to stop.
         }
 
         lsn
@@ -522,15 +485,17 @@ impl<'a> Iterator for WalEntryIter<'a> {
 pub struct LogHeader {
     pub log_len: usize,
     pub lsn: u64,
-    pub page_offset: u64,
+    /// rapidhash checksum of the entry data (after the header).
+    /// Used to detect corruption during recovery.
+    pub checksum: u64,
 }
 
 impl LogHeader {
-    fn new(lsn: u64, page_offset: u64, log_len: usize) -> Self {
+    fn new(lsn: u64, checksum: u64, log_len: usize) -> Self {
         LogHeader {
             log_len,
             lsn,
-            page_offset,
+            checksum,
         }
     }
 
@@ -543,8 +508,8 @@ impl LogHeader {
     fn from_slice(buffer: &[u8]) -> Self {
         let log_len = usize::from_le_bytes(buffer[0..8].try_into().unwrap());
         let lsn = u64::from_le_bytes(buffer[8..16].try_into().unwrap());
-        let page_offset = u64::from_le_bytes(buffer[16..24].try_into().unwrap());
-        Self::new(lsn, page_offset, log_len)
+        let checksum = u64::from_le_bytes(buffer[16..24].try_into().unwrap());
+        Self::new(lsn, checksum, log_len)
     }
 
     const fn size() -> usize {
