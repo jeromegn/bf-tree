@@ -1509,7 +1509,13 @@ pub(crate) fn eviction_callback(
         "starting to merge mini page in eviction call back"
     );
 
-    let mut leaf_entry = tree.mapping_table().get_mut(&pid);
+    // Non-blocking: if the page is locked (e.g., by flush doing disk I/O),
+    // skip this eviction. Blocking here holds the CB lock, which would
+    // block ALL insert threads' alloc_mini_page calls.
+    let mut leaf_entry = match tree.mapping_table().try_get_mut(&pid) {
+        Some(e) => e,
+        None => return Err(TreeError::NeedRestart),
+    };
 
     histogram!(EvictNodeSize, unsafe { &*mini_page }.meta.node_size as u64);
 
