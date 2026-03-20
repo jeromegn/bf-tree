@@ -1154,13 +1154,26 @@ impl BfTree {
     /// 3. Reclaim WAL segments up to safe LSN
     ///
     /// Returns the number of pages flushed.
-    pub fn checkpoint(&self, _max_flush_pages: usize) -> usize {
-        // Without skip_writeback, all data is written to disk by the normal
-        // insert path. WAL can always be safely reclaimed.
+    pub fn checkpoint(&self, max_flush_pages: usize) -> usize {
+        // Flush mem_pages to DB first — records in mem_pages are NOT in the DB
+        // file (they were evicted from CB without merging). Truncating the WAL
+        // without flushing would destroy the only durable copy of those records.
+        let (flushed, _) = self.flush_mem_pages(max_flush_pages);
+
         if let Some(wal) = &self.wal {
-            wal.checkpoint(u64::MAX);
+            // Only safe to truncate WAL if mem_pages is fully drained.
+            // If records remain in mem_pages, the WAL is their backup for
+            // crash recovery — don't truncate it.
+            if let Some(ref mem_pages) = self.mem_pages {
+                if mem_pages.page_count() == 0 {
+                    wal.checkpoint(u64::MAX);
+                }
+            } else {
+                wal.checkpoint(u64::MAX);
+            }
         }
-        0
+
+        flushed
     }
 
     /// Flush WAL buffer to OS page cache (not fsync).
