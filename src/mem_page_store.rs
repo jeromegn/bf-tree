@@ -127,23 +127,22 @@ impl MemPageStore {
         }
     }
 
-    /// Select the `max_pages` pages with the oldest LSNs.
-    /// Returns Vec of (page_offset, pid_id, oldest_lsn) sorted by oldest_lsn.
-    /// Does NOT remove pages from the store — use take_page() after acquiring locks.
+    /// Select up to `max_pages` pages for flushing.
+    /// Takes the first N entries (fast O(N) scan, no sort).
+    /// Does NOT remove pages — use take_batch() after acquiring locks.
     #[allow(dead_code)]
     pub(crate) fn select_oldest(
         &self,
         max_pages: usize,
     ) -> Vec<(usize, u64, u64)> {
-        let mut candidates: Vec<(usize, u64, u64)> = self
-            .pages
+        // Fast bounded scan — O(max_pages) not O(total_pages).
+        // DashMap iter holds one shard read lock at a time, released as
+        // it advances. With small max_pages, locks are held very briefly.
+        self.pages
             .iter()
+            .take(max_pages)
             .map(|entry| (*entry.key(), entry.value().pid_id, entry.value().oldest_lsn))
-            .collect();
-
-        candidates.sort_by_key(|&(_, _, lsn)| lsn);
-        candidates.truncate(max_pages);
-        candidates
+            .collect()
     }
 
     /// Take up to `max_records` from a page. Returns the taken records.
