@@ -825,14 +825,28 @@ impl BfTree {
         let mut evicted = 0;
         let mut retry_cnt = 0;
 
+        // Deferred mem_pages updates — collected during eviction callback,
+        // drained after CB lock is released. Prevents deadlock:
+        // CB lock → DashMap lock → flush contention → stall.
+        let deferred: std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>, OpType, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+
         while evicted < target && retry_cnt < max_retries {
             let n = self
                 .storage
                 .evict_from_buffer(|mini_page_handle: &TombstoneHandle| {
-                    eviction_callback(mini_page_handle, self)
+                    eviction_callback(mini_page_handle, self, &deferred)
                 })?;
             evicted += n as usize;
             retry_cnt += 1;
+
+            // Drain deferred updates to mem_pages (CB lock released)
+            if let Some(ref mem_pages) = self.mem_pages {
+                let mut buf = deferred.lock().unwrap();
+                for (page_offset, key, value, op, pid_id) in buf.drain(..) {
+                    mem_pages.upsert(page_offset, &key, &value, op, 0, pid_id);
+                }
+            }
         }
         info!("stopped evict from circular buffer");
         Ok(evicted)
@@ -1483,6 +1497,7 @@ pub(crate) fn key_value_physical_size(key: &[u8], value: &[u8]) -> usize {
 pub(crate) fn eviction_callback(
     mini_page_handle: &TombstoneHandle,
     tree: &BfTree,
+    deferred: &std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>, OpType, u64)>>,
 ) -> Result<(), TreeError> {
     let mini_page = mini_page_handle.ptr as *mut LeafNode;
     let key_to_this_page = if tree.cache_only {
@@ -1528,9 +1543,13 @@ pub(crate) fn eviction_callback(
                 // then release page lock, THEN upsert to mem_pages.
                 // This prevents deadlock: flush holds DashMap lock → eviction
                 // blocks on DashMap while holding page lock → inserts block.
-                let records = if tree.mem_pages.is_some() {
+                // Copy delta records from mini page, push to deferred buffer.
+                // Do NOT call mem_pages.upsert here — CB lock is held by caller.
+                if tree.mem_pages.is_some() {
                     let mp = unsafe { &*mini_page };
-                    let mut recs = Vec::new();
+                    let page_offset = pid.as_id() as usize;
+                    let pid_id = pid.as_id();
+                    let mut buf = deferred.lock().unwrap();
                     for meta in mp.meta_iter() {
                         let op = meta.op_type();
                         if !op.is_dirty() {
@@ -1538,25 +1557,10 @@ pub(crate) fn eviction_callback(
                         }
                         let key = mp.get_full_key(meta);
                         let value = mp.get_value(meta).to_vec();
-                        recs.push((key, value, op));
-                    }
-                    Some(recs)
-                } else {
-                    None
-                };
-
-                leaf_entry.change_to_base_loc();
-                drop(leaf_entry); // Release page lock FIRST
-
-                // Now upsert to mem_pages without holding page lock
-                if let (Some(records), Some(ref mem_pages)) = (records, &tree.mem_pages) {
-                    let page_offset = pid.as_id() as usize;
-                    for (key, value, op) in &records {
-                        mem_pages.upsert(page_offset, key, value, *op, 0, pid.as_id());
+                        buf.push((page_offset, key, value, op, pid_id));
                     }
                 }
-
-                return Ok(()); // Already dropped leaf_entry
+                leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
                 leaf_entry.change_to_base_loc();
@@ -1572,9 +1576,11 @@ pub(crate) fn eviction_callback(
             }
 
             if tree.wal.is_some() {
-                let records = if tree.mem_pages.is_some() {
+                if tree.mem_pages.is_some() {
                     let mp = unsafe { &*mini_page };
-                    let mut recs = Vec::new();
+                    let page_offset = pid.as_id() as usize;
+                    let pid_id = pid.as_id();
+                    let mut buf = deferred.lock().unwrap();
                     for meta in mp.meta_iter() {
                         let op = meta.op_type();
                         if !op.is_dirty() {
@@ -1582,24 +1588,10 @@ pub(crate) fn eviction_callback(
                         }
                         let key = mp.get_full_key(meta);
                         let value = mp.get_value(meta).to_vec();
-                        recs.push((key, value, op));
-                    }
-                    Some(recs)
-                } else {
-                    None
-                };
-
-                leaf_entry.change_to_base_loc();
-                drop(leaf_entry);
-
-                if let (Some(records), Some(ref mem_pages)) = (records, &tree.mem_pages) {
-                    let page_offset = pid.as_id() as usize;
-                    for (key, value, op) in &records {
-                        mem_pages.upsert(page_offset, key, value, *op, 0, pid.as_id());
+                        buf.push((page_offset, key, value, op, pid_id));
                     }
                 }
-
-                return Ok(());
+                leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.merge_full_page(mini_page_handle);
             }

@@ -234,8 +234,10 @@ impl BfTree {
     ///
     /// Returns the snapshot file path
     pub fn snapshot(&self) -> PathBuf {
+        let deferred: std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>, crate::nodes::leaf_node::OpType, u64)>> =
+            std::sync::Mutex::new(Vec::new());
         let callback = |h| -> Result<TombstoneHandle, TombstoneHandle> {
-            match eviction_callback(&h, self) {
+            match eviction_callback(&h, self, &deferred) {
                 Ok(_) => Ok(h),
                 Err(_e) => Err(h),
             }
