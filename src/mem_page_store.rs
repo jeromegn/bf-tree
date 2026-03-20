@@ -116,6 +116,17 @@ impl MemPageStore {
         result
     }
 
+    /// Remove a specific key from a page in mem_pages.
+    /// Called when a key is written to CB, making the CB version authoritative.
+    pub(crate) fn remove_key(&self, page_offset: usize, key: &[u8]) {
+        if let Some(mut entry) = self.pages.get_mut(&page_offset) {
+            if let Some((value, _, _)) = entry.records.remove(key) {
+                let bytes = key.len() + value.len();
+                self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Remove a specific page (e.g., after merge-on-transition).
     #[allow(dead_code)]
     pub(crate) fn remove_page(&self, page_offset: usize) {
@@ -232,6 +243,46 @@ impl MemPageStore {
             Some(records)
         } else {
             None
+        }
+    }
+
+    /// Redistribute records from `old_page` to `new_page` based on a split key.
+    /// Records with keys >= split_key are moved to new_page.
+    /// Called after a page split to keep mem_pages consistent with the tree structure.
+    pub(crate) fn redistribute(&self, old_page_offset: usize, new_page_offset: usize, new_pid_id: u64, split_key: &[u8]) {
+        let mut entry = match self.pages.get_mut(&old_page_offset) {
+            Some(e) => e,
+            None => return, // No records for this page
+        };
+
+        // Collect keys that should move to the new page.
+        let keys_to_move: Vec<Vec<u8>> = entry.records
+            .range::<Vec<u8>, _>(split_key.to_vec()..)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        if keys_to_move.is_empty() {
+            return;
+        }
+
+        // Extract records to move.
+        let mut to_move = Vec::with_capacity(keys_to_move.len());
+        let mut bytes_moved = 0usize;
+        for key in &keys_to_move {
+            if let Some((value, op, wal_pos)) = entry.records.remove(key) {
+                bytes_moved += key.len() + value.len();
+                to_move.push((key.clone(), value, op, wal_pos));
+            }
+        }
+        drop(entry);
+
+        if bytes_moved > 0 {
+            self.total_bytes.fetch_sub(bytes_moved, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        // Insert into the new page.
+        for (key, value, op, wal_pos) in to_move {
+            self.upsert(new_page_offset, &key, &value, op, wal_pos, new_pid_id);
         }
     }
 

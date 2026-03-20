@@ -674,6 +674,16 @@ impl BfTree {
                 let leaf_node = x_page.load_base_page_mut();
                 let split_key = leaf_node.split(sibling, false);
 
+                // Redistribute mem_pages entries after split.
+                if let Some(ref mem_pages) = self.mem_pages {
+                    mem_pages.redistribute(
+                        cur_page_id.as_id() as usize,
+                        sibling_id.as_id() as usize,
+                        sibling_id.as_id(),
+                        &split_key,
+                    );
+                }
+
                 let mut new_root_builder = InnerNodeBuilder::new();
                 new_root_builder
                     .set_disk_offset(self.storage.alloc_disk_offset(INNER_NODE_SIZE))
@@ -887,24 +897,12 @@ impl BfTree {
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                // After insert, if the page location changed (Mini→different Mini
-                // or Base→Mini), a merge happened and the base page on disk is
-                // up-to-date. Remove stale mem_pages entries for this page.
+                // Remove this key from mem_pages — the CB now has the
+                // authoritative version. Without this, a stale mem_pages entry
+                // could override the CB version during reads.
                 if has_wal {
-                    let loc_after = leaf_entry.get_page_location();
-                    let merged = match (&loc_before, loc_after) {
-                        // Mini page pointer changed → merge + new mini page
-                        (PageLocation::Mini(before), PageLocation::Mini(after)) => {
-                            *before != *after
-                        }
-                        // Was Base, now Mini → loaded from disk + created mini page
-                        (PageLocation::Base(_), PageLocation::Mini(_)) => true,
-                        _ => false,
-                    };
-                    if merged {
-                        if let Some(ref mem_pages) = self.mem_pages {
-                            mem_pages.remove_page(pid.as_id() as usize);
-                        }
+                    if let Some(ref mem_pages) = self.mem_pages {
+                        mem_pages.remove_key(pid.as_id() as usize, write_op.key);
                     }
                 }
                 // leaf_entry drops here — page lock released.
@@ -1495,12 +1493,39 @@ impl BfTree {
         );
         match out {
             ReadResult::Mini(r) | ReadResult::Full(r) => {
+                // When WAL is enabled, the CB page may have been loaded from a
+                // stale base page. mem_pages may have records from a more recent
+                // eviction cycle. Always check mem_pages and let it override:
+                // - CB NotFound + mem_pages Found → return Found (evicted record)
+                // - CB Found + mem_pages Deleted → return Deleted (evicted delete)
+                // - CB Found + mem_pages Found → return mem_pages (more recent eviction)
+                // - No mem_pages entry → use CB result (CB is authoritative)
+                let r = if self.wal.is_some() {
+                    if let Some(ref mem_pages) = self.mem_pages {
+                        if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                            match mem_result {
+                                MemPageResult::Found(value) => {
+                                    let len = value.len();
+                                    out_buffer[..len].copy_from_slice(&value);
+                                    LeafReadResult::Found(len as u32)
+                                }
+                                MemPageResult::Deleted => LeafReadResult::Deleted,
+                            }
+                        } else {
+                            r
+                        }
+                    } else {
+                        r
+                    }
+                } else {
+                    r
+                };
+
                 if leaf.cache_page_about_to_evict(&self.storage) {
                     let mut x_leaf = match leaf.try_upgrade() {
                         Ok(v) => v,
                         Err(_) => return Ok(r),
                     };
-                    // we don't care about the result here, because we are in read path, we don't want to block.
                     _ = x_leaf.move_cache_page_to_tail(&self.storage);
                 }
 
@@ -1757,9 +1782,24 @@ pub(crate) fn eviction_callback(
             }
 
             if tree.wal.is_some() {
-                // Full pages are complete base page copies — all their records
-                // are already on disk. No need to copy to mem_pages.
-                // (Unlike Mini pages which have delta records not yet on disk.)
+                // Full pages start as base page copies (all Cache/clean),
+                // but new inserts can add dirty records. Copy dirty records
+                // to mem_pages, same as the Mini page path.
+                if tree.mem_pages.is_some() {
+                    let mp = unsafe { &*mini_page };
+                    let page_offset = pid.as_id() as usize;
+                    let pid_id = pid.as_id();
+                    let mut buf = deferred.lock().unwrap();
+                    for meta in mp.meta_iter() {
+                        let op = meta.op_type();
+                        if !op.is_dirty() {
+                            continue;
+                        }
+                        let key = mp.get_full_key(meta);
+                        let value = mp.get_value(meta).to_vec();
+                        buf.push((page_offset, key, value, op, pid_id));
+                    }
+                }
                 leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.merge_full_page(mini_page_handle);

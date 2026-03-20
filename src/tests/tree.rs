@@ -50,7 +50,7 @@ fn tree_insert_read_delete_scan(
                         }
                         _ => {
                             if !tree.cache_only {
-                                panic!("Missing key");
+                                panic!("Missing key {:?} (len={}), read returned {:?}, op #{}", k, k.len(), rt, current_idx);
                             }
                         }
                     },
@@ -271,24 +271,19 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "pre-existing bug: is_dirty filter gap causes missing keys after eviction with WAL enabled"]
+#[ignore = "Phantom keys: stale Cache records in CB loaded from base page override mem_pages deletes — needs generation tracking"]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
-    // Known issue: after eviction from CB to mem_pages, some records are not
-    // found via the read path. The is_dirty() filter in the eviction callback
-    // skips records that appear "clean" but haven't been merged to the base page.
+    // Uses file-backed storage (not memory VFS) to match production behavior.
     use crate::config::WalConfig;
     use std::sync::Arc;
 
     let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("test_proptest.db");
     let wal_path = temp_dir.path().join("test_wal_proptest.wal");
 
-    let mut config = BfTreeConfig::default();
-    config.cb_size_byte(64 * 1024);
-    config.cb_min_record_size = 32;
-    config.cb_max_record_size = 1952;
-    config.leaf_page_size = 4096;
-    config.cache_only = false;
+    let mut config = BfTreeConfig::new(db_path, 64 * 1024);
+    config.cb_min_record_size(32);
 
     let mut wal_config = WalConfig::new(wal_path);
     wal_config.segment_size(64 * 1024 * 1024);
