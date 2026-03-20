@@ -834,7 +834,7 @@ impl BfTree {
             // Reads to dropped pages fall back to base page on disk.
             if let Some(ref mem_pages) = self.mem_pages {
                 let mut buf = deferred.lock().unwrap();
-                if mem_pages.total_bytes() < 2 * 1024 * 1024 * 1024 {
+                if mem_pages.total_bytes() < self.config.mem_pages_max_bytes {
                     for (page_offset, key, value, op, pid_id) in buf.drain(..) {
                         mem_pages.upsert(page_offset, &key, &value, op, 0, pid_id);
                     }

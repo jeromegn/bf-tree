@@ -51,6 +51,7 @@ pub struct Config {
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool,
     pub(crate) evict_target_size: usize,
+    pub(crate) mem_pages_max_bytes: usize,
 }
 
 impl Clone for Config {
@@ -74,6 +75,7 @@ impl Clone for Config {
             write_load_full_page: self.write_load_full_page,
             cache_only: self.cache_only,
             evict_target_size: self.evict_target_size,
+            mem_pages_max_bytes: self.mem_pages_max_bytes,
         }
     }
 }
@@ -142,6 +144,7 @@ impl Default for Config {
             write_load_full_page: true,
             cache_only: false,
             evict_target_size: 1024,
+            mem_pages_max_bytes: 2 * 1024 * 1024 * 1024, // 2GB default
         }
     }
 }
@@ -204,6 +207,7 @@ impl Config {
             write_load_full_page: config_file.write_load_full_page,
             cache_only: config_file.cache_only,
             evict_target_size: 1024,
+            mem_pages_max_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
 
@@ -294,6 +298,14 @@ impl Config {
     /// Default: false
     pub fn cache_only(&mut self, cache_only: bool) -> &mut Self {
         self.cache_only = cache_only;
+        self
+    }
+
+    /// Maximum bytes for mem_pages (eviction delta store). Default: 2GB.
+    /// When exceeded, eviction drops records instead of adding to mem_pages.
+    /// Those records are still in the WAL for crash recovery.
+    pub fn mem_pages_max_bytes(&mut self, bytes: usize) -> &mut Self {
+        self.mem_pages_max_bytes = bytes;
         self
     }
 
