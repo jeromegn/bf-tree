@@ -161,6 +161,12 @@ impl WriteAheadLog {
     /// No-op with mmap — no background thread to stop.
     pub(crate) fn stop_background_job(&self) {}
 
+    /// Returns true if the WAL cursor is past the checkpoint threshold
+    /// (75% of capacity) and should be checkpointed soon.
+    pub(crate) fn needs_checkpoint(&self) -> bool {
+        self.cursor.load(Ordering::Relaxed) > self.capacity * 3 / 4
+    }
+
     /// Checkpoint: reset the WAL cursor to reuse space.
     /// Only call when all WAL records have been materialized to the DB.
     /// Does NOT truncate the file — mmap stays valid.

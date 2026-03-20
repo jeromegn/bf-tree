@@ -861,6 +861,17 @@ impl BfTree {
                 }
             }
         }
+        // Opportunistic flush: if mem_pages has accumulated data,
+        // flush a small batch to disk. This keeps mem_pages bounded
+        // without needing a background thread.
+        if let Some(ref mem_pages) = self.mem_pages {
+            if mem_pages.total_bytes() > 1024 * 1024 {
+                // Flush a small batch — enough to make progress without
+                // blocking the insert path for too long.
+                self.flush_mem_pages(8);
+            }
+        }
+
         info!("stopped evict from circular buffer");
         Ok(evicted)
     }
@@ -920,13 +931,17 @@ impl BfTree {
         info!(key_len = key.len(), value_len = value.len(), "insert");
 
         // WAL append ONCE before the retry loop — not under page lock.
-        // This avoids: page lock → WAL mutex → WAL flush stalls → all inserts block.
-        // No duplicates on retry (unlike appending inside write_inner).
         if let Some(wal) = &self.wal {
             let t_wal = std::time::Instant::now();
             wal.append(&WriteOp::make_insert(key, value));
             self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            // Auto-checkpoint when WAL is >75% full.
+            // Flushes mem_pages to DB first, then resets WAL cursor.
+            if wal.needs_checkpoint() {
+                self.checkpoint(64);
+            }
         }
 
         loop {
