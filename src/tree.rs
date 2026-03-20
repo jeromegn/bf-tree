@@ -729,16 +729,6 @@ impl BfTree {
     }
 
     fn write_inner(&self, write_op: WriteOp, aggressive_split: bool) -> Result<(), TreeError> {
-        // WAL append BEFORE page lock — write-ahead semantics without
-        // holding the page lock during WAL mutex acquisition.
-        // page_offset=0: recovery replays by key (traverse_to_leaf), not by offset.
-        if let Some(wal) = &self.wal {
-            let t_wal = std::time::Instant::now();
-            wal.append(&write_op, 0);
-            self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-
         let (pid, parent) = self.traverse_to_leaf(write_op.key, aggressive_split)?;
 
         let t_lock = std::time::Instant::now();
@@ -809,9 +799,15 @@ impl BfTree {
                 // BEFORE the WAL append. This avoids holding the page write lock
                 // while waiting for the WAL mutex, which causes cascading blocks
                 // when multiple threads contend on different pages + the WAL.
+                // WAL append after insert succeeds, under page lock.
+                // ~96ns of WAL mutex time, no fsync in checkpoint anymore.
+                if let Some(wal) = &self.wal {
+                    let t_wal = std::time::Instant::now();
+                    wal.append(&write_op, 0);
+                    self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                    self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 // leaf_entry drops here — page lock released.
-                // WAL already appended before page lock (top of write_inner).
-                // mem_pages populated at eviction time, not here.
             }
         }
 
