@@ -76,13 +76,29 @@ impl WriteAheadLogInner {
         }
 
         self.clear_next_header();
-        // Write the full buffer to produce valid segments for WalReader.
-        self.file_handle
-            .write(self.file_offset, self.buffer.as_slice());
 
         if !self.should_inplace_flush() {
+            // Buffer is >= half full — write the FULL buffer (complete segment).
+            // WalReader expects complete segments at each file_offset.
+            self.file_handle
+                .write(self.file_offset, self.buffer.as_slice());
             self.file_offset += self.buffer.buffer_size;
             self.buffer_cursor = 0;
+        } else {
+            // Buffer is < half full — write only up to cursor + sentinel.
+            // This reduces write amp vs writing the full 64MB buffer.
+            let write_end = (self.buffer_cursor + 8).min(self.buffer.buffer_size);
+            let data = &self.buffer.as_slice()[..write_end];
+            self.file_handle.write(self.file_offset, data);
+            // Ensure file is at least segment-sized at this offset so
+            // WalReader can read_exact a full segment. The sentinel (zero
+            // header at buffer_cursor) tells the reader to stop parsing.
+            if write_end < self.buffer.buffer_size {
+                // Extend file to full segment size by writing a zero byte
+                // at the end of the segment.
+                let end_offset = self.file_offset + self.buffer.buffer_size - 1;
+                self.file_handle.write(end_offset, &[0u8]);
+            }
         }
 
         self.flushed_lsn = self.next_lsn.saturating_sub(1);
