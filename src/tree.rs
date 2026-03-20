@@ -799,15 +799,8 @@ impl BfTree {
                 // BEFORE the WAL append. This avoids holding the page write lock
                 // while waiting for the WAL mutex, which causes cascading blocks
                 // when multiple threads contend on different pages + the WAL.
-                // WAL append after insert succeeds, under page lock.
-                // ~96ns of WAL mutex time, no fsync in checkpoint anymore.
-                if let Some(wal) = &self.wal {
-                    let t_wal = std::time::Instant::now();
-                    wal.append(&write_op, 0);
-                    self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
                 // leaf_entry drops here — page lock released.
+                // WAL append done in insert() before the retry loop.
             }
         }
 
@@ -901,6 +894,16 @@ impl BfTree {
 
         counter!(Insert);
         info!(key_len = key.len(), value_len = value.len(), "insert");
+
+        // WAL append ONCE before the retry loop — not under page lock.
+        // This avoids: page lock → WAL mutex → WAL flush stalls → all inserts block.
+        // No duplicates on retry (unlike appending inside write_inner).
+        if let Some(wal) = &self.wal {
+            let t_wal = std::time::Instant::now();
+            wal.append(&WriteOp::make_insert(key, value), 0);
+            self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
         loop {
             let result = self.write_inner(WriteOp::make_insert(key, value), aggressive_split);
