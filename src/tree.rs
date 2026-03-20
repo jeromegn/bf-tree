@@ -829,11 +829,17 @@ impl BfTree {
             evicted += n as usize;
             retry_cnt += 1;
 
-            // Drain deferred updates to mem_pages (CB lock released)
+            // Drain deferred updates to mem_pages (CB lock released).
+            // Cap at 2GB — beyond that, drop records (WAL has them for recovery).
+            // Reads to dropped pages fall back to base page on disk.
             if let Some(ref mem_pages) = self.mem_pages {
                 let mut buf = deferred.lock().unwrap();
-                for (page_offset, key, value, op, pid_id) in buf.drain(..) {
-                    mem_pages.upsert(page_offset, &key, &value, op, 0, pid_id);
+                if mem_pages.total_bytes() < 2 * 1024 * 1024 * 1024 {
+                    for (page_offset, key, value, op, pid_id) in buf.drain(..) {
+                        mem_pages.upsert(page_offset, &key, &value, op, 0, pid_id);
+                    }
+                } else {
+                    buf.clear(); // Drop records — WAL has them
                 }
             }
         }
