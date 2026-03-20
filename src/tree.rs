@@ -924,7 +924,7 @@ impl BfTree {
         // No duplicates on retry (unlike appending inside write_inner).
         if let Some(wal) = &self.wal {
             let t_wal = std::time::Instant::now();
-            wal.append(&WriteOp::make_insert(key, value), 0);
+            wal.append(&WriteOp::make_insert(key, value));
             self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }

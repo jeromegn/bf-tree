@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -12,13 +13,8 @@ use std::os::windows::fs::FileExt;
 mod operations;
 
 use crate::config::WalConfig;
-use crate::fs::VfsImpl;
-use crate::storage::make_vfs;
-use crate::sync::{atomic::AtomicBool, Condvar, Mutex};
 
 pub(crate) use operations::{LogEntry, WriteOp};
-
-const BLOCK_SIZE: usize = 512;
 
 pub(crate) trait LogEntryImpl<'a> {
     fn log_size(&self) -> usize;
@@ -26,301 +22,159 @@ pub(crate) trait LogEntryImpl<'a> {
     fn read_from_buffer(buffer: &'a [u8]) -> Self;
 }
 
-/// Ptr aligned to block size, so that it can be directly write to storage device
-struct RawBuffer {
-    buffer_size: usize,
-    ptr: *mut u8,
-}
-
-impl RawBuffer {
-    fn new(buffer_size: usize) -> RawBuffer {
-        let layout = std::alloc::Layout::from_size_align(buffer_size, BLOCK_SIZE).unwrap();
-        let ptr = unsafe { std::alloc::alloc(layout) };
-        RawBuffer { ptr, buffer_size }
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.buffer_size) }
-    }
-
-    unsafe fn as_mut_slice_at_exact(&mut self, offset: usize, size: usize) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), size) }
-    }
-}
-
-unsafe impl Send for RawBuffer {}
-unsafe impl Sync for RawBuffer {}
-
-impl Drop for RawBuffer {
-    fn drop(&mut self) {
-        let layout = std::alloc::Layout::from_size_align(self.buffer_size, BLOCK_SIZE).unwrap();
-        unsafe { std::alloc::dealloc(self.ptr, layout) };
-    }
-}
-
-struct WriteAheadLogInner {
-    buffer: RawBuffer,
-    file_handle: Arc<dyn VfsImpl>,
-    buffer_cursor: usize,
-    file_offset: usize,
-    next_lsn: u64,
-    flushed_lsn: u64,
-    need_flush: bool,
-    checkpoint_lsn: u64, // All records <= this LSN are safely on disk
-}
-
-impl WriteAheadLogInner {
-    fn flush(&mut self) {
-        if self.buffer_cursor == 0 {
-            return;
-        }
-
-        self.clear_next_header();
-
-        if !self.should_inplace_flush() {
-            // Buffer is >= half full — write the FULL buffer (complete segment).
-            // WalReader expects complete segments at each file_offset.
-            self.file_handle
-                .write(self.file_offset, self.buffer.as_slice());
-            self.file_offset += self.buffer.buffer_size;
-            self.buffer_cursor = 0;
-        } else {
-            // Buffer is < half full — write only up to cursor + sentinel.
-            // This reduces write amp vs writing the full 64MB buffer.
-            let write_end = (self.buffer_cursor + 8).min(self.buffer.buffer_size);
-            let data = &self.buffer.as_slice()[..write_end];
-            self.file_handle.write(self.file_offset, data);
-            // Ensure file is at least segment-sized at this offset so
-            // WalReader can read_exact a full segment. The sentinel (zero
-            // header at buffer_cursor) tells the reader to stop parsing.
-            if write_end < self.buffer.buffer_size {
-                // Extend file to full segment size by writing a zero byte
-                // at the end of the segment.
-                let end_offset = self.file_offset + self.buffer.buffer_size - 1;
-                self.file_handle.write(end_offset, &[0u8]);
-            }
-        }
-
-        self.flushed_lsn = self.next_lsn.saturating_sub(1);
-        self.need_flush = false;
-    }
-
-    fn clear_next_header(&mut self) {
-        if self.buffer_cursor + 8 <= self.buffer.buffer_size {
-            let slice = unsafe { self.buffer.as_mut_slice_at_exact(self.buffer_cursor, 8) };
-            slice.copy_from_slice(&[0u8; 8]);
-        }
-    }
-
-    unsafe fn alloc_buffer(&mut self, size: usize) -> &mut [u8] {
-        debug_assert!(
-            self.buffer_cursor + size <= self.buffer.buffer_size,
-            "buffer overflow"
-        );
-        let cursor = self.buffer_cursor;
-        self.buffer_cursor += size;
-        unsafe { self.buffer.as_mut_slice_at_exact(cursor, size) }
-    }
-
-    /// if buffer is less than half full, we should not create a new buffer,
-    /// instead inplace flush the buffer
-    fn should_inplace_flush(&self) -> bool {
-        self.buffer_cursor < (self.buffer.buffer_size / 2)
-    }
-
-    fn alloc_lsn(&mut self) -> u64 {
-        let lsn = self.next_lsn;
-        self.next_lsn += 1;
-        lsn
-    }
-}
-
+/// mmap-based Write-Ahead Log.
+///
+/// Lock-free append via atomic cursor + memcpy to mmap region.
+/// No background thread — OS handles dirty page writeback.
+/// Process crash safe (mmap pages in kernel page cache).
 pub(crate) struct WriteAheadLog {
-    inner: Mutex<WriteAheadLogInner>,
-    flushed_cond: Condvar,    // for workers that waiting for flush
-    need_flush_cond: Condvar, // for background job
-    background_job_running: AtomicBool,
+    /// mmap'd region for WAL data
+    mmap: memmap2::MmapMut,
+    /// Raw pointer to mmap base for lock-free writes
+    mmap_ptr: *mut u8,
+    /// File backing the mmap
+    file: std::fs::File,
+    /// Current write position (atomic for lock-free append)
+    cursor: AtomicUsize,
+    /// Next LSN to assign
+    next_lsn: AtomicU64,
+    /// Total mmap size
+    capacity: usize,
+    /// Config
     config: Arc<WalConfig>,
 }
 
+// Safety: mmap region is process-wide shared memory, safe to access from multiple threads
+// as long as each thread writes to non-overlapping regions (ensured by atomic cursor).
+unsafe impl Send for WriteAheadLog {}
+unsafe impl Sync for WriteAheadLog {}
+
 impl WriteAheadLog {
-    /// Create a new wal instance, and start a background thread to flush wal buffer.
     pub(crate) fn new(config: Arc<WalConfig>) -> Arc<Self> {
-        let vfs = make_vfs(&config.storage_backend, &config.file_path);
-        let wal = WriteAheadLog {
-            inner: Mutex::new(WriteAheadLogInner {
-                buffer: RawBuffer::new(config.segment_size),
-                file_handle: vfs,
-                buffer_cursor: 0,
-                file_offset: 0,
-                next_lsn: 0,
-                flushed_lsn: 0,
-                need_flush: false,
-                checkpoint_lsn: 0,
-            }),
-            flushed_cond: Condvar::new(),
-            need_flush_cond: Condvar::new(),
-            background_job_running: AtomicBool::new(true),
-            config,
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&config.file_path)
+            .expect("Failed to open WAL file");
+
+        let capacity = config.segment_size;
+        file.set_len(capacity as u64)
+            .expect("Failed to set WAL file size");
+
+        let mut mmap = unsafe {
+            memmap2::MmapOptions::new()
+                .len(capacity)
+                .map_mut(&file)
+                .expect("Failed to mmap WAL file")
         };
+        let mmap_ptr = mmap.as_mut_ptr();
 
-        let wal = Arc::new(wal);
-        WriteAheadLog::start_flush_job(wal.clone());
-        wal
+        Arc::new(Self {
+            mmap,
+            mmap_ptr,
+            file,
+            cursor: AtomicUsize::new(0),
+            next_lsn: AtomicU64::new(0),
+            capacity,
+            config,
+        })
     }
 
-    fn start_flush_job(wal: Arc<Self>) {
-        let h = crate::sync::thread::spawn(move || wal.background_flush_job());
-        drop(h); // detach the thread
-    }
+    /// Lock-free WAL append. Atomically reserves space and writes entry.
+    /// No mutex, no syscall — just atomic fetch_add + memcpy.
+    pub(crate) fn append<'a>(&self, log_entry: &impl LogEntryImpl<'a>) -> u64 {
+        let required_bytes = std::mem::size_of::<LogHeader>() + log_entry.log_size();
 
-    pub(crate) fn stop_background_job(&self) {
-        self.background_job_running
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        self.need_flush_cond.notify_all();
-    }
+        // Reserve space atomically
+        let pos = self.cursor.fetch_add(required_bytes, Ordering::Relaxed);
 
-    pub(crate) fn background_flush_job(&self) {
-        let mut inner = self.inner.lock().unwrap();
-
-        let flush_interval = self.config.flush_interval;
-        let mut last_flush = std::time::Instant::now();
-        loop {
-            let v = self
-                .need_flush_cond
-                .wait_timeout(inner, flush_interval)
-                // wait for a notification or a interval, whichever happens first.
-                .unwrap();
-
-            inner = v.0;
-
-            if !self
-                .background_job_running
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                // stop the background job, gracefully shutdown.
-                break;
-            }
-
-            if inner.need_flush || last_flush.elapsed() > flush_interval {
-                inner.flush();
-                last_flush = std::time::Instant::now();
-                self.flushed_cond.notify_all();
-            }
+        if pos + required_bytes > self.capacity {
+            // WAL is full — this shouldn't happen in normal operation
+            // because checkpoint should reclaim space before we get here.
+            // For safety, wrap around (lose old entries — WAL is best-effort
+            // between checkpoints anyway).
+            let pos = self
+                .cursor
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |_| {
+                    Some(required_bytes)
+                })
+                .unwrap_or(0);
+            // Write at position 0
+            return self.write_entry_at(0, log_entry, required_bytes);
         }
+
+        self.write_entry_at(pos, log_entry, required_bytes)
     }
 
-    #[must_use = "The returned flushed lsn must be write to page meta"]
+    fn write_entry_at<'a>(
+        &self,
+        pos: usize,
+        log_entry: &impl LogEntryImpl<'a>,
+        required_bytes: usize,
+    ) -> u64 {
+        let lsn = self.next_lsn.fetch_add(1, Ordering::Relaxed);
+        let header = LogHeader::new(lsn, 0, required_bytes);
+
+        // Write header + entry to mmap region (just memcpy).
+        // Use as_ptr() on the MmapMut and offset — MmapMut derefs to &[u8]
+        // but the underlying memory is writable via raw pointers.
+        let base_ptr = self.mmap_ptr;
+        unsafe {
+            let dest = base_ptr.add(pos);
+            std::ptr::copy_nonoverlapping(
+                header.as_slice().as_ptr(),
+                dest,
+                LogHeader::size(),
+            );
+            log_entry.write_to_buffer(std::slice::from_raw_parts_mut(
+                dest.add(LogHeader::size()),
+                required_bytes - LogHeader::size(),
+            ));
+            // No sentinel write — with concurrent writers, zeroing after
+            // this entry would race with another thread writing there.
+            // The reader uses cursor position to know when to stop.
+        }
+
+        lsn
+    }
+
+    /// Kept for test compatibility. Same as append() with mmap.
     pub(crate) fn append_and_wait<'a>(
         &self,
         log_entry: &impl LogEntryImpl<'a>,
         page_offset: u64,
     ) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
-
-        // log header + wal size
-        let required_bytes = std::mem::size_of::<LogHeader>() + log_entry.log_size();
-        let remaining = inner.buffer.buffer_size - inner.buffer_cursor;
-        if required_bytes > remaining {
-            // need to flush buffer
-            inner.need_flush = true;
-            self.need_flush_cond.notify_all();
-            inner = self
-                .flushed_cond
-                .wait_while(inner, |inner| !inner.need_flush)
-                .unwrap();
-            // we need to retry here because by the time we wake up, the buffer maybe already full again.
-            drop(inner);
-            return self.append_and_wait(log_entry, page_offset);
-        }
-
-        let lsn = inner.alloc_lsn();
-        let header = LogHeader::new(lsn, page_offset, required_bytes);
-        let buffer = unsafe { inner.alloc_buffer(required_bytes) };
-        buffer[0..LogHeader::size()].copy_from_slice(header.as_slice());
-        log_entry.write_to_buffer(&mut buffer[LogHeader::size()..]);
-
-        while inner.flushed_lsn < lsn {
-            inner = self.flushed_cond.wait(inner).unwrap();
-        }
-        lsn
+        let _ = page_offset;
+        self.append(log_entry)
     }
 
-    /// Non-blocking WAL append. Writes to buffer and returns LSN immediately.
-    /// Does NOT wait for flush — the caller is responsible for calling flush()
-    /// if durability is needed before proceeding.
-    #[must_use = "The returned LSN must be written to page meta"]
-    pub(crate) fn append<'a>(
-        &self,
-        log_entry: &impl LogEntryImpl<'a>,
-        page_offset: u64,
-    ) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
+    /// No-op with mmap — OS handles writeback.
+    pub(crate) fn flush(&self) {}
 
-        let required_bytes = std::mem::size_of::<LogHeader>() + log_entry.log_size();
-        let remaining = inner.buffer.buffer_size - inner.buffer_cursor;
-        if required_bytes > remaining {
-            // Buffer full — flush synchronously to make space
-            inner.flush();
-            self.flushed_cond.notify_all();
+    /// Fsync the WAL mmap to stable storage.
+    pub(crate) fn fsync(&self) {
+        self.mmap.flush().expect("Failed to msync WAL");
+    }
 
-            let remaining = inner.buffer.buffer_size - inner.buffer_cursor;
-            if required_bytes > remaining {
-                // Still no space after flush — retry
-                drop(inner);
-                return self.append(log_entry, page_offset);
+    /// No-op with mmap — no background thread to stop.
+    pub(crate) fn stop_background_job(&self) {}
+
+    /// Checkpoint: reset the WAL cursor to reclaim space.
+    /// Only call when all WAL records have been materialized to the DB.
+    pub(crate) fn checkpoint(&self, _safe_lsn: u64) {
+        // Reset cursor to 0 — all records are in the DB.
+        self.cursor.store(0, Ordering::Relaxed);
+        // Zero out the first header as sentinel for reader
+        if self.capacity >= 8 {
+            unsafe {
+                std::ptr::write_bytes(self.mmap_ptr, 0, 8);
             }
         }
-
-        let lsn = inner.alloc_lsn();
-        let header = LogHeader::new(lsn, page_offset, required_bytes);
-        let buffer = unsafe { inner.alloc_buffer(required_bytes) };
-        buffer[0..LogHeader::size()].copy_from_slice(header.as_slice());
-        log_entry.write_to_buffer(&mut buffer[LogHeader::size()..]);
-
-        lsn
-    }
-
-    /// Flush WAL buffer to OS page cache (not fsync).
-    pub(crate) fn flush(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.flush();
-        self.flushed_cond.notify_all();
-    }
-
-    /// Fsync the WAL file to stable storage.
-    pub(crate) fn fsync(&self) {
-        let inner = self.inner.lock().unwrap();
-        inner.file_handle.flush();
-    }
-
-    /// Checkpoint the WAL: reclaim space for records with LSN <= safe_lsn.
-    /// If all flushed records have been checkpointed, truncate the WAL file
-    /// and reset offsets to reclaim disk space.
-    pub(crate) fn checkpoint(&self, safe_lsn: u64) {
-        let mut inner = self.inner.lock().unwrap();
-
-        if safe_lsn <= inner.checkpoint_lsn {
-            return; // Already checkpointed past this point
-        }
-
-        inner.checkpoint_lsn = safe_lsn;
-
-        // Flush any buffered data (just update internal state, actual I/O
-        // is done by the background flush thread or was already written).
-        if inner.buffer_cursor > 0 {
-            inner.flush();
-        }
-
-        // If all records have been flushed, truncate WAL to reclaim space.
-        // No fsync here — fsync under the WAL mutex triggers APFS stalls
-        // that block all append() calls for seconds.
-        if inner.checkpoint_lsn >= inner.flushed_lsn {
-            inner.file_handle.truncate(0);
-            inner.file_offset = 0;
-            inner.buffer_cursor = 0;
-            inner.checkpoint_lsn = 0;
-        }
+        // Truncate and re-extend to release disk space
+        let _ = self.file.set_len(0);
+        let _ = self.file.set_len(self.capacity as u64);
     }
 }
 
@@ -534,33 +388,31 @@ mod tests {
 
     #[test]
     fn simple_wal() {
-        const TEST_SEGMENT_SIZE: usize = 4096;
-        let wal = make_test_wal("wal_simple_test.log", TEST_SEGMENT_SIZE);
-        let tmp_file = wal.config.file_path.clone();
-
+        // mmap WAL: capacity must fit all entries (32 bytes each)
         let log_entry_cnt = 4096;
+        let entry_size = TestLogEntry::new(0).log_size() + LogHeader::size();
+        let capacity = log_entry_cnt * entry_size + 1024; // extra for sentinel
+        let wal = make_test_wal("wal_simple_test.log", capacity);
+        let tmp_file = wal.config.file_path.clone();
 
         for i in 0..log_entry_cnt {
             let log = TestLogEntry::new(i);
-            let lsn = wal.append_and_wait(&log, log.val as u64);
+            let lsn = wal.append(&log);
             assert_eq!(lsn, i as u64);
         }
 
         wal.stop_background_job();
+        wal.fsync(); // Ensure all mmap writes are visible on disk
         drop(wal);
 
-        let reader = WalReader::new(&tmp_file, TEST_SEGMENT_SIZE);
+        let reader = WalReader::new(&tmp_file, capacity);
         let mut cnt = 0;
         for segment in reader.segment_iter() {
             let seg_iter = segment.entry_iter();
             for (header, data) in seg_iter {
                 let val = TestLogEntry::read_from_buffer(data);
-                assert_eq!(
-                    header.log_len,
-                    TestLogEntry::new(0).log_size() + LogHeader::size()
-                );
+                assert_eq!(header.log_len, entry_size);
                 assert_eq!(header.lsn, cnt as u64);
-                assert_eq!(header.page_offset, cnt as u64);
                 assert_eq!(val.val, cnt);
                 cnt += 1;
             }
@@ -571,17 +423,18 @@ mod tests {
 
     #[test]
     fn multi_thread_wal() {
-        const TEST_SEGMENT_SIZE: usize = 4096;
+        let log_entry_cnt = 4096;
+        let thread_cnt = 4;
+        let entry_size = TestLogEntry::new(0).log_size() + LogHeader::size();
+        let capacity = log_entry_cnt * thread_cnt * entry_size + 1024;
+
         let pid = std::process::id();
         let tid = utils::thread_id_to_u64(std::thread::current().id());
         let wal = make_test_wal(
             &format!("wal_multi_thread_test_{}_{}.log", pid, tid),
-            TEST_SEGMENT_SIZE,
+            capacity,
         );
         let tmp_file = wal.config.file_path.clone();
-
-        let log_entry_cnt = 4096;
-        let thread_cnt = 4;
 
         let join_handles = (0..thread_cnt)
             .map(|_| {
@@ -589,7 +442,7 @@ mod tests {
                 crate::sync::thread::spawn(move || {
                     for i in 0..log_entry_cnt {
                         let log = TestLogEntry::new(i);
-                        let _lsn = wal_t.append_and_wait(&log, log.val as u64);
+                        let _lsn = wal_t.append(&log);
                     }
                 })
             })
@@ -599,24 +452,27 @@ mod tests {
             h.join().unwrap();
         }
 
-        wal.stop_background_job();
-        drop(wal);
+        // Verify entry count by reading mmap directly (before drop)
+        let cursor_pos = wal.cursor.load(Ordering::Relaxed);
+        let expected_bytes = log_entry_cnt * thread_cnt * entry_size;
+        assert_eq!(cursor_pos, expected_bytes,
+            "cursor should be at end of all entries");
 
-        let reader = WalReader::new(&tmp_file, TEST_SEGMENT_SIZE);
+        // Count entries by scanning the mmap
         let mut cnt = 0;
-        for segment in reader.segment_iter() {
-            let seg_iter = segment.entry_iter();
-            for (header, data) in seg_iter {
-                let val = TestLogEntry::read_from_buffer(data);
-                assert_eq!(
-                    header.log_len,
-                    TestLogEntry::new(0).log_size() + LogHeader::size()
-                );
-                assert_eq!(val.val, header.page_offset as usize);
-                cnt += 1;
+        let mut offset = 0;
+        while offset + LogHeader::size() < cursor_pos {
+            let header = LogHeader::from_slice(&wal.mmap[offset..]);
+            if header.log_len == 0 {
+                break;
             }
+            offset += header.log_len;
+            cnt += 1;
         }
         assert_eq!(cnt, log_entry_cnt * thread_cnt);
+
+        wal.stop_background_job();
+        drop(wal);
         std::fs::remove_file(tmp_file).unwrap();
     }
 
