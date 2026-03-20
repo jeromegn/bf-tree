@@ -780,6 +780,9 @@ impl BfTree {
             _ => {
                 let has_wal = self.wal.is_some();
 
+                // Track page location before insert to detect merges.
+                let loc_before = leaf_entry.get_page_location().clone();
+
                 leaf_entry.insert(
                     write_op.key,
                     write_op.value,
@@ -795,12 +798,27 @@ impl BfTree {
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                // Capture disk_offset while we hold the page lock, then release it
-                // BEFORE the WAL append. This avoids holding the page write lock
-                // while waiting for the WAL mutex, which causes cascading blocks
-                // when multiple threads contend on different pages + the WAL.
+                // After insert, if the page location changed (Mini→different Mini
+                // or Base→Mini), a merge happened and the base page on disk is
+                // up-to-date. Remove stale mem_pages entries for this page.
+                if has_wal {
+                    let loc_after = leaf_entry.get_page_location();
+                    let merged = match (&loc_before, loc_after) {
+                        // Mini page pointer changed → merge + new mini page
+                        (PageLocation::Mini(before), PageLocation::Mini(after)) => {
+                            *before != *after
+                        }
+                        // Was Base, now Mini → loaded from disk + created mini page
+                        (PageLocation::Base(_), PageLocation::Mini(_)) => true,
+                        _ => false,
+                    };
+                    if merged {
+                        if let Some(ref mem_pages) = self.mem_pages {
+                            mem_pages.remove_page(pid.as_id() as usize);
+                        }
+                    }
+                }
                 // leaf_entry drops here — page lock released.
-                // WAL append done in insert() before the retry loop.
             }
         }
 
