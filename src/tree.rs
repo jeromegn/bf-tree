@@ -161,6 +161,9 @@ impl Default for BfTree {
     }
 }
 
+/// ID_MASK from PageID — used to extract raw page ID from stored values.
+const ID_MASK_CONST: u64 = 0x4000_0000_0000_0000;
+
 impl BfTree {
     pub(crate) const ROOT_IS_LEAF_MASK: u64 = 0x8000_0000_0000_0000; // This is quite error-prone, make sure the mask is not conflicting with the page id definition.
 
@@ -368,6 +371,33 @@ impl BfTree {
             None => None,
         };
         let write_load_full = config.write_load_full_page;
+
+        // Try to open from existing snapshot in the DB file (fast restart).
+        // snapshot() writes a page directory + inner nodes to the DB file during persist().
+        if config.file_path.exists() && !config.cache_only && config.storage_backend != StorageBackend::Memory {
+            if let Ok(tree) = Self::new_from_snapshot_with_wal(config.clone(), wal.clone(), None) {
+                // Replay WAL entries that arrived after the snapshot.
+                if let Some(ref wal) = tree.wal {
+                    let recovery_entries = wal.recover();
+                    if !recovery_entries.is_empty() {
+                        let count = recovery_entries.len();
+                        for (key, value, op_type) in recovery_entries {
+                            match op_type {
+                                crate::nodes::leaf_node::OpType::Insert | crate::nodes::leaf_node::OpType::Cache => {
+                                    tree.insert_no_wal(&key, &value);
+                                }
+                                crate::nodes::leaf_node::OpType::Delete | crate::nodes::leaf_node::OpType::Phantom => {
+                                    tree.delete(&key);
+                                }
+                            }
+                        }
+                        eprintln!("bf-tree: fast restart — {} WAL entries replayed", count);
+                    }
+                }
+                return Ok(tree);
+            }
+        }
+
         let config = Arc::new(config);
 
         // In cache-only mode, the initial root page is a full mini-page
@@ -417,6 +447,7 @@ impl BfTree {
             });
         }
 
+        // No snapshot — create fresh tree and do full WAL recovery.
         let leaf_storage = LeafStorage::new(config.clone(), buffer_ptr);
         let (root_id, root_lock) = leaf_storage.mapping_table().alloc_base_page_mapping();
         drop(root_lock);
@@ -424,11 +455,19 @@ impl BfTree {
 
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
         let mem_pages = if wal.is_some() {
-            Some(MemPageStore::new())
+            Some(crate::mem_page_store::MemPageStore::new())
         } else {
             None
         };
-        Ok(Self {
+
+        // Recover WAL entries from a previous crash, if any.
+        let recovery_entries = if let Some(ref wal) = wal {
+            wal.recover()
+        } else {
+            Vec::new()
+        };
+
+        let tree = Self {
             root_page_id: AtomicU64::new(root_id),
             storage: leaf_storage,
             wal,
@@ -446,11 +485,46 @@ impl BfTree {
             wal_metrics: WalMetrics::new(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
-        })
+        };
+
+        // Full WAL replay (no snapshot available).
+        if !recovery_entries.is_empty() {
+            let count = recovery_entries.len();
+            for (key, value, op_type) in recovery_entries {
+                match op_type {
+                    crate::nodes::leaf_node::OpType::Insert | crate::nodes::leaf_node::OpType::Cache => {
+                        tree.insert_no_wal(&key, &value);
+                    }
+                    crate::nodes::leaf_node::OpType::Delete | crate::nodes::leaf_node::OpType::Phantom => {
+                        tree.delete(&key);
+                    }
+                }
+            }
+            // Evict CB → mem_pages → flush to disk, leaving CB empty for hot data.
+            loop {
+                match tree.evict_from_circular_buffer() {
+                    Ok(n) if n > 0 => continue,
+                    _ => break,
+                }
+            }
+            tree.flush_mem_pages(usize::MAX);
+            tree.persist();
+            eprintln!("bf-tree: full WAL recovery — {} entries replayed", count);
+        }
+
+        Ok(tree)
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Returns (used_bytes, capacity, total_bytes_written) of the WAL ring buffer, or None if no WAL.
+    /// `total_bytes_written` is the monotonic cursor position — total bytes appended
+    /// over the lifetime of the WAL. Use this for honest write amplification accounting
+    /// since mmap writeback isn't captured by OS per-process I/O stats.
+    pub fn wal_usage(&self) -> Option<(usize, usize, usize)> {
+        self.wal.as_ref().map(|wal| (wal.used_bytes(), wal.capacity(), wal.cursor_pos()))
     }
 
     /// Get the buffer metrics of the circular buffer.
@@ -458,6 +532,21 @@ impl BfTree {
     /// use it wisely.
     pub fn get_buffer_metrics(&self) -> CircularBufferMetrics {
         self.storage.get_buffer_metrics()
+    }
+
+    /// Count leaf pages and inner nodes in the tree (diagnostic).
+    /// WARNING: traverses the entire tree — do not call on the hot path.
+    pub fn tree_stats(&self) -> (usize, usize) {
+        let mut leaf_count = 0usize;
+        let mut inner_count = 0usize;
+        let visitor = BfsVisitor::new_all_nodes(self);
+        for node_info in visitor {
+            match node_info {
+                NodeInfo::Leaf { .. } => leaf_count += 1,
+                NodeInfo::Inner { .. } => inner_count += 1,
+            }
+        }
+        (leaf_count, inner_count)
     }
 
     /// returns the root page id and whether it is a leaf node.
@@ -853,25 +942,21 @@ impl BfTree {
             if let Some(ref mem_pages) = self.mem_pages {
                 let mut buf = deferred.lock().unwrap();
                 if mem_pages.total_bytes() < self.config.mem_pages_max_bytes {
+                    // Tag with current WAL cursor — upper bound on where these
+                    // records' WAL entries live. The actual entries are at earlier
+                    // positions. safe_cursor uses min(all tags) which is conservative:
+                    // we won't reclaim WAL past the oldest unflushed entry's tag.
+                    let wal_pos = self.wal.as_ref()
+                        .map(|w| w.cursor_pos() as u64)
+                        .unwrap_or(0);
                     for (page_offset, key, value, op, pid_id) in buf.drain(..) {
-                        mem_pages.upsert(page_offset, &key, &value, op, 0, pid_id);
+                        mem_pages.upsert(page_offset, &key, &value, op, wal_pos, pid_id);
                     }
                 } else {
                     buf.clear(); // Drop records — WAL has them
                 }
             }
         }
-        // Opportunistic flush: if mem_pages has accumulated data,
-        // flush a small batch to disk. This keeps mem_pages bounded
-        // without needing a background thread.
-        if let Some(ref mem_pages) = self.mem_pages {
-            if mem_pages.total_bytes() > 1024 * 1024 {
-                // Flush a small batch — enough to make progress without
-                // blocking the insert path for too long.
-                self.flush_mem_pages(8);
-            }
-        }
-
         info!("stopped evict from circular buffer");
         Ok(evicted)
     }
@@ -933,17 +1018,31 @@ impl BfTree {
         // WAL append ONCE before the retry loop — not under page lock.
         if let Some(wal) = &self.wal {
             let t_wal = std::time::Instant::now();
-            wal.append(&WriteOp::make_insert(key, value));
+            let (_lsn, _wal_pos) = wal.append(&WriteOp::make_insert(key, value));
             self.wal_metrics.wal_append_ns.fetch_add(t_wal.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             self.wal_metrics.wal_appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-            // Auto-checkpoint when WAL is >75% full.
-            // Flushes mem_pages to DB first, then resets WAL cursor.
-            if wal.needs_checkpoint() {
-                self.checkpoint(64);
-            }
         }
 
+        self.insert_inner(key, value, &backoff, aggressive_split)
+    }
+
+    /// Insert without WAL append. Used during WAL recovery to avoid
+    /// re-logging entries that are already being replayed from the WAL.
+    fn insert_no_wal(&self, key: &[u8], value: &[u8]) -> LeafInsertResult {
+        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN
+            || key.is_empty()
+            || value.len() > MAX_VALUE_LEN
+            || key.len() + value.len() > self.config.cb_max_record_size
+            || key.len() + value.len() < self.config.cb_min_record_size
+        {
+            return LeafInsertResult::InvalidKV("Invalid key/value during recovery".to_string());
+        }
+
+        let backoff = Backoff::new();
+        self.insert_inner(key, value, &backoff, false)
+    }
+
+    fn insert_inner(&self, key: &[u8], value: &[u8], backoff: &Backoff, mut aggressive_split: bool) -> LeafInsertResult {
         loop {
             let result = self.write_inner(WriteOp::make_insert(key, value), aggressive_split);
             match result {
@@ -1162,30 +1261,33 @@ impl BfTree {
         (flushed_count, max_lsn)
     }
 
-    /// Checkpoint: flush pending mem_store pages to disk, then reclaim WAL space.
+    /// Checkpoint: flush pending mem_pages to disk, then advance WAL safe_cursor.
     ///
-    /// 1. Flush oldest pages from mem_store to disk
-    /// 2. Compute safe LSN (minimum unflushed LSN remaining in mem_store)
-    /// 3. Reclaim WAL segments up to safe LSN
+    /// 1. Snapshot current WAL cursor position
+    /// 2. Flush oldest pages from mem_pages to disk
+    /// 3. Advance WAL safe_cursor to min WAL position still in mem_pages
+    ///    (or to current cursor if mem_pages is empty)
     ///
     /// Returns the number of pages flushed.
     pub fn checkpoint(&self, max_flush_pages: usize) -> usize {
-        // Flush mem_pages to DB first — records in mem_pages are NOT in the DB
-        // file (they were evicted from CB without merging). Truncating the WAL
-        // without flushing would destroy the only durable copy of those records.
         let (flushed, _) = self.flush_mem_pages(max_flush_pages);
 
         if let Some(wal) = &self.wal {
-            // Only safe to truncate WAL if mem_pages is fully drained.
-            // If records remain in mem_pages, the WAL is their backup for
-            // crash recovery — don't truncate it.
-            if let Some(ref mem_pages) = self.mem_pages {
-                if mem_pages.page_count() == 0 {
-                    wal.checkpoint(u64::MAX);
+            // Advance safe_cursor based on what's left in mem_pages.
+            // min_oldest_lsn() returns the min WAL position of remaining entries.
+            // Everything before that is in the DB and safe to overwrite.
+            let new_safe = if let Some(ref mem_pages) = self.mem_pages {
+                if let Some(min_pos) = mem_pages.min_oldest_lsn() {
+                    min_pos as usize
+                } else {
+                    // mem_pages is empty — all records flushed to DB.
+                    // Safe up to current cursor.
+                    wal.cursor_pos()
                 }
             } else {
-                wal.checkpoint(u64::MAX);
-            }
+                wal.cursor_pos()
+            };
+            wal.advance_safe_cursor(new_safe);
         }
 
         flushed
@@ -1203,6 +1305,28 @@ impl BfTree {
         if let Some(wal) = &self.wal {
             wal.fsync();
         }
+    }
+
+    /// Ensure all data is durable on stable storage (survives power loss).
+    ///
+    /// 1. msync the WAL mmap — flushes WAL pages from kernel page cache to disk
+    /// 2. fsync the DB file — flushes flushed base pages to disk
+    ///
+    /// Call this periodically (e.g., every 1-10s) for power-loss durability,
+    /// or after a batch of writes for transactional guarantees.
+    /// Without calling persist(), data is only durable against process crash
+    /// (kernel page cache survives process death but not power loss).
+    pub fn persist(&self) {
+        // WAL first — ensures crash recovery data is on disk before
+        // we consider the DB file state authoritative.
+        if let Some(wal) = &self.wal {
+            wal.fsync();
+        }
+        // Light snapshot: writes page directory + inner nodes to DB file
+        // WITHOUT draining the CB. Hot cached data stays in memory.
+        // On restart, stale base pages are loaded from snapshot and
+        // WAL replay brings them up to date.
+        self.snapshot_light();
     }
 
     /// Trigger CB eviction. Public API for background eviction threads.
@@ -1654,7 +1778,8 @@ pub(crate) fn eviction_callback(
 #[cfg(test)]
 mod tests {
     use crate::error::ConfigError;
-    use crate::BfTree;
+    use crate::sync::Arc;
+    use crate::{BfTree, Config};
 
     #[test]
     fn test_mini_page_size_classes() {
@@ -2529,6 +2654,277 @@ mod tests {
             }
             _ => {
                 panic!("Old record should still be readable after flush split (AC4.5)");
+            }
+        }
+    }
+
+    #[test]
+    fn test_wal_recovery_basic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        // Phase 1: Create tree, insert records, drop (simulate crash)
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024); // 4MB WAL
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            tree.insert(b"key1", b"value1");
+            tree.insert(b"key2", b"value2");
+            tree.insert(b"key3", b"value3");
+
+            // Verify data is readable before "crash"
+            let mut buf = [0u8; 1024];
+            assert!(matches!(tree.read(b"key1", &mut buf), crate::nodes::leaf_node::LeafReadResult::Found(6)));
+            assert_eq!(&buf[..6], b"value1");
+
+            // Don't call persist() — simulate crash with data only in WAL
+            // Drop the tree (WAL file remains on disk)
+        }
+
+        // Phase 2: Re-open tree — should recover from WAL
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            // All three keys should be recovered
+            let mut buf = [0u8; 1024];
+            let result = tree.read(b"key1", &mut buf);
+            assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(6)),
+                "key1 should be recovered from WAL, got {:?}", result);
+            assert_eq!(&buf[..6], b"value1");
+
+            let result = tree.read(b"key2", &mut buf);
+            assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(6)),
+                "key2 should be recovered from WAL, got {:?}", result);
+            assert_eq!(&buf[..6], b"value2");
+
+            let result = tree.read(b"key3", &mut buf);
+            assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(6)),
+                "key3 should be recovered from WAL, got {:?}", result);
+            assert_eq!(&buf[..6], b"value3");
+        }
+    }
+
+    #[test]
+    fn test_wal_recovery_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        // Insert key, then overwrite it
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            tree.insert(b"key1", b"old_value");
+            tree.insert(b"key1", b"new_value");
+        }
+
+        // Recovery should have the latest value
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            let mut buf = [0u8; 1024];
+            let result = tree.read(b"key1", &mut buf);
+            assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(9)),
+                "key1 should have new_value after recovery, got {:?}", result);
+            assert_eq!(&buf[..9], b"new_value");
+        }
+    }
+
+    #[test]
+    fn test_wal_recovery_empty_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        // Create and immediately drop — empty WAL
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let _tree = BfTree::with_config(config, None).unwrap();
+        }
+
+        // Re-open — should work fine with empty WAL
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            let mut buf = [0u8; 1024];
+            let result = tree.read(b"missing", &mut buf);
+            assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::NotFound),
+                "missing key should not be found, got {:?}", result);
+        }
+    }
+
+    #[test]
+    fn test_metadata_fast_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        // Phase 1: Create tree, insert records, persist (writes metadata)
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                let value = format!("value_{:06}", i);
+                tree.insert(key.as_bytes(), value.as_bytes());
+            }
+
+            // Evict everything from CB, flush to disk, persist metadata
+            loop {
+                match tree.evict_from_circular_buffer() {
+                    Ok(n) if n > 0 => continue,
+                    _ => break,
+                }
+            }
+            for _ in 0..100 {
+                tree.checkpoint(256);
+                if tree.mem_pages.as_ref().map(|m| m.page_count()).unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+            tree.persist();
+
+            // Verify all data readable before "restart"
+            let mut buf = [0u8; 1024];
+            let mut found_before = 0;
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                if matches!(tree.read(key.as_bytes(), &mut buf), crate::nodes::leaf_node::LeafReadResult::Found(_)) {
+                    found_before += 1;
+                }
+            }
+            eprintln!("bf-tree: before restart — {}/100 keys found", found_before);
+        }
+
+        // Phase 2: Reopen — should use metadata for fast restart
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            // All keys should be readable
+            let mut buf = [0u8; 1024];
+            let mut found_count = 0;
+            let mut missing = Vec::new();
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                if matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(_)) {
+                    found_count += 1;
+                } else {
+                    missing.push(i);
+                }
+            }
+            eprintln!("bf-tree: after restart — {}/100 keys found, missing: {:?}", found_count, &missing[..missing.len().min(20)]);
+            assert_eq!(found_count, 1000, "Expected all 1000 keys, found {}, missing {:?}", found_count, missing);
+        }
+    }
+
+    #[test]
+    fn test_metadata_restart_with_wal_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        // Phase 1: Create tree, persist initial data
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            // Initial data — persisted
+            for i in 0..500u64 {
+                let key = format!("key_{:06}", i);
+                let value = format!("value_{:06}", i);
+                tree.insert(key.as_bytes(), value.as_bytes());
+            }
+
+            loop {
+                match tree.evict_from_circular_buffer() {
+                    Ok(n) if n > 0 => continue,
+                    _ => break,
+                }
+            }
+            tree.flush_mem_pages(usize::MAX);
+            tree.persist();
+
+            // Additional writes AFTER persist — only in WAL, not in metadata
+            for i in 500..1000u64 {
+                let key = format!("key_{:06}", i);
+                let value = format!("value_{:06}", i);
+                tree.insert(key.as_bytes(), value.as_bytes());
+            }
+            // Don't persist — simulates crash with WAL delta
+        }
+
+        // Phase 2: Reopen — metadata has 500 keys, WAL delta has 500 more
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+
+            // All 1000 keys should be readable
+            let mut buf = [0u8; 1024];
+            for i in 0..1000u64 {
+                let key = format!("key_{:06}", i);
+                let expected_value = format!("value_{:06}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                assert!(matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(_)),
+                    "key_{:06} should be found after metadata+WAL restart, got {:?}", i, result);
+                if let crate::nodes::leaf_node::LeafReadResult::Found(len) = result {
+                    assert_eq!(&buf[..len as usize], expected_value.as_bytes());
+                }
             }
         }
     }

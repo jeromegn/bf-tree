@@ -15,7 +15,7 @@ use super::{node_meta::NodeMeta, FENCE_KEY_CNT};
 ///            mini page can have all.
 #[repr(u8)]
 #[derive(PartialEq, Eq, Debug, Clone, Copy)]
-pub(crate) enum OpType {
+pub enum OpType {
     Insert = 0,
     Delete = 1,
     Cache = 2,   // the clean version of insert.

@@ -25,6 +25,7 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 
+mod metadata;
 mod snapshot;
 mod tree;
 mod utils;
@@ -32,7 +33,7 @@ mod utils;
 pub use config::{Config, StorageBackend, WalConfig};
 pub use error::ConfigError;
 pub use mem_page_store::{MemPageResult, MemPageStore};
-pub use nodes::leaf_node::LeafReadResult;
+pub use nodes::leaf_node::{LeafReadResult, OpType};
 pub use range_scan::{ScanIter, ScanReturnField};
 pub use tree::{BfTree, LeafInsertResult, ScanIterError, WalMetrics};
 pub use wal::WalReader;

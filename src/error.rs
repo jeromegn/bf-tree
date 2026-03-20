@@ -15,4 +15,5 @@ pub enum ConfigError {
     LeafPageSize(String),
     MaxKeyLen(String),
     CircularBufferSize(String),
+    General(String),
 }

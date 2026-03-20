@@ -40,6 +40,15 @@ shuttle = "0.7.1"
 tracing-subscriber = "0.3"
 rstest = "0.19.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "mem_page_store"
+harness = false
+
+[[bench]]
+name = "wal_recovery"
+harness = false
 
 [features]
 shuttle = []

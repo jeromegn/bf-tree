@@ -230,7 +230,207 @@ impl BfTree {
         })
     }
 
+    /// Open from an existing snapshot in the DB file, reusing an existing WAL.
+    /// Returns Err if the DB file doesn't contain a valid snapshot.
+    /// Unlike new_from_snapshot, this does NOT create a new WAL (preserving WAL entries for replay).
+    pub(crate) fn new_from_snapshot_with_wal(
+        bf_tree_config: Config,
+        wal: Option<Arc<WriteAheadLog>>,
+        buffer_ptr: Option<*mut u8>,
+    ) -> Result<Self, ConfigError> {
+        if !bf_tree_config.file_path.exists() {
+            return Err(ConfigError::General("DB file does not exist".to_string()));
+        }
+
+        bf_tree_config.validate()?;
+
+        let reader = std::fs::File::open(bf_tree_config.file_path.clone())
+            .map_err(|e| ConfigError::General(format!("Failed to open DB file: {}", e)))?;
+        let mut metadata = SectorAlignedVector::new_zeroed(4096);
+        #[cfg(unix)]
+        {
+            if reader.read_at(&mut metadata, 0).is_err() {
+                return Err(ConfigError::General("Failed to read snapshot header".to_string()));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if reader.seek_read(&mut metadata, 0).is_err() {
+                return Err(ConfigError::General("Failed to read snapshot header".to_string()));
+            }
+        }
+
+        let bf_meta = unsafe { (metadata.as_ptr() as *const BfTreeMeta).read() };
+        if &bf_meta.magic_begin != BF_TREE_MAGIC_BEGIN || &bf_meta.magic_end != BF_TREE_MAGIC_END {
+            return Err(ConfigError::General("Invalid snapshot magic".to_string()));
+        }
+
+        let config = Arc::new(bf_tree_config);
+        let vfs = make_vfs(&config.storage_backend, &config.file_path);
+        let mut page_buffer = SectorAlignedVector::new_zeroed(INNER_NODE_SIZE);
+
+        // Reconstruct inner nodes.
+        let mut root_page_id = bf_meta.root_id;
+        if root_page_id.is_inner_node_pointer() {
+            let inner_mapping: Vec<(*const InnerNode, usize)> =
+                read_vec_from_offset(bf_meta.inner_offset, bf_meta.inner_size, &vfs);
+            let mut inner_map = HashMap::new();
+            for m in inner_mapping {
+                inner_map.insert(m.0, m.1);
+            }
+            let offset = inner_map.get(&root_page_id.as_inner_node())
+                .ok_or_else(|| ConfigError::General("Root inner node not found in snapshot".to_string()))?;
+            vfs.read(*offset, &mut page_buffer);
+            let root_page = InnerNodeBuilder::new().build_from_slice(&page_buffer);
+            root_page_id = PageID::from_pointer(root_page);
+
+            let mut inner_resolve_queue = VecDeque::from([root_page]);
+            while !inner_resolve_queue.is_empty() {
+                let inner_ptr = inner_resolve_queue.pop_front().unwrap();
+                let mut inner = ReadGuard::try_read(inner_ptr).unwrap().upgrade().unwrap();
+                if inner.as_ref().meta.children_is_leaf() {
+                    continue;
+                }
+                for (idx, c) in inner.as_ref().get_child_iter().enumerate() {
+                    let offset = inner_map.get(&c.as_inner_node()).unwrap();
+                    vfs.read(*offset, &mut page_buffer);
+                    let inner_page = InnerNodeBuilder::new().build_from_slice(&page_buffer);
+                    let inner_id = PageID::from_pointer(inner_page);
+                    inner.as_mut().update_at_pos(idx, inner_id);
+                    inner_resolve_queue.push_back(inner_page);
+                }
+            }
+        }
+
+        // Reconstruct leaf mappings.
+        let leaf_mapping: Vec<(PageID, usize)> =
+            read_vec_from_offset(bf_meta.leaf_offset, bf_meta.leaf_size, &vfs);
+        let leaf_mapping = leaf_mapping.into_iter().map(|(pid, offset)| {
+            (pid, PageLocation::Base(offset))
+        });
+        let pt = PageTable::new_from_mapping(leaf_mapping, vfs.clone(), config.clone());
+        let circular_buffer = CircularBuffer::new(
+            config.cb_size_byte,
+            config.cb_copy_on_access_ratio,
+            config.cb_min_record_size,
+            config.cb_max_record_size,
+            config.leaf_page_size,
+            config.max_fence_len,
+            buffer_ptr,
+            config.cache_only,
+        );
+
+        let storage = LeafStorage::new_inner(config.clone(), pt, circular_buffer, vfs);
+
+        let raw_root_id = if root_page_id.is_id() {
+            root_page_id.raw() | Self::ROOT_IS_LEAF_MASK
+        } else {
+            root_page_id.raw()
+        };
+
+        let size_classes = Self::create_mem_page_size_classes(
+            config.cb_min_record_size,
+            config.cb_max_record_size,
+            config.leaf_page_size,
+            config.max_fence_len,
+            config.cache_only,
+        );
+        let mem_pages = if wal.is_some() {
+            use crate::mem_page_store::MemPageStore;
+            Some(MemPageStore::new())
+        } else {
+            None
+        };
+
+        let page_count = storage.page_table.iter().count();
+        eprintln!("bf-tree: opened from snapshot — {} leaf pages, root=0x{:x}", page_count, raw_root_id);
+
+        Ok(BfTree {
+            storage,
+            root_page_id: AtomicU64::new(raw_root_id),
+            wal,
+            mem_pages,
+            write_load_full_page: true,
+            cache_only: false,
+            mini_page_size_classes: size_classes,
+            config,
+            wal_metrics: crate::tree::WalMetrics::new(),
+            #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
+            metrics_recorder: Some(Arc::new(ThreadLocal::new())),
+        })
+    }
+
+    /// Light snapshot: write page directory + inner nodes WITHOUT draining the CB.
+    /// Pages in CB keep their hot data. Their stale base pages on disk are recorded
+    /// in the snapshot. On restart, WAL replay brings them up to date.
+    ///
+    /// This is safe to call during normal operation — does not block inserts
+    /// (though inner node traversal briefly read-locks each node).
+    pub fn snapshot_light(&self) -> PathBuf {
+        let root_id = self.get_root_page();
+        let mut inner_mapping: Vec<(*const InnerNode, usize)> = Vec::new();
+        let visitor = BfsVisitor::new_inner_only(self);
+        for node in visitor {
+            match node {
+                NodeInfo::Inner { ptr, .. } => {
+                    if let Ok(inner) = ReadGuard::try_read(ptr) {
+                        if inner.as_ref().is_valid_disk_offset() {
+                            let offset = inner.as_ref().disk_offset as usize;
+                            self.storage.vfs.write(offset, inner.as_ref().as_slice());
+                            inner_mapping.push((ptr, offset));
+                        }
+                    }
+                }
+                NodeInfo::Leaf { .. } => {}
+            }
+        }
+        let (inner_offset, inner_size) = serialize_vec_to_disk(&inner_mapping, &self.storage.vfs);
+
+        let mut leaf_mapping = Vec::new();
+        let page_table_iter = self.storage.page_table.iter();
+        for (entry, pid) in page_table_iter {
+            if !pid.is_id() {
+                continue;
+            }
+            if let Ok(guard) = entry.try_read() {
+                let offset = match guard.as_ref() {
+                    PageLocation::Base(offset) => *offset,
+                    PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
+                        // Page is in CB — use its base page disk offset.
+                        // The base page on disk may be stale; WAL has the latest data.
+                        let mini_page = unsafe { &**ptr };
+                        mini_page.next_level.as_offset()
+                    }
+                    PageLocation::Null => continue,
+                };
+                leaf_mapping.push((pid, offset));
+            }
+        }
+
+        let (leaf_offset, leaf_size) = serialize_vec_to_disk(&leaf_mapping, &self.storage.vfs);
+
+        let file_size = (leaf_offset + align_to_sector_size(leaf_size)) as u64;
+
+        let metadata = BfTreeMeta {
+            magic_begin: *BF_TREE_MAGIC_BEGIN,
+            root_id: root_id.0,
+            inner_offset,
+            inner_size,
+            leaf_offset,
+            leaf_size,
+            file_size,
+            magic_end: *BF_TREE_MAGIC_END,
+        };
+
+        self.storage
+            .vfs
+            .write(META_DATA_PAGE_OFFSET, metadata.as_slice());
+        self.storage.vfs.flush();
+        self.config.file_path.clone()
+    }
+
     /// Stop the world and take a snapshot of the current state.
+    /// Drains the CB first — use snapshot_light() to avoid this.
     ///
     /// Returns the snapshot file path
     pub fn snapshot(&self) -> PathBuf {
