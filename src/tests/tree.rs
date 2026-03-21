@@ -58,8 +58,21 @@ fn tree_insert_read_delete_scan(
                     },
                     None => match rt {
                         LeafReadResult::Found(len) => {
-                            panic!("Phantom key {:?} (len={}), got Found({}) with value {:?}, op #{}",
-                                k, k.len(), len, &out_buffer[..len as usize], current_idx);
+                            // Check what mem_pages and find_key return
+                            let (pid, _) = tree.traverse_to_leaf(k, false).unwrap();
+                            let mp_info = tree.mem_pages.as_ref().map(|mp| {
+                                let direct = mp.get(pid.as_id() as usize, k);
+                                let fallback = mp.find_key(k);
+                                format!("page={}, direct={:?}, find_key={:?}",
+                                    pid.as_id(),
+                                    direct.as_ref().map(|r| match r { crate::MemPageResult::Found(v) => format!("Found({})", v.len()), crate::MemPageResult::Deleted => "Deleted".into() }),
+                                    fallback.as_ref().map(|r| match r { crate::MemPageResult::Found(v) => format!("Found({})", v.len()), crate::MemPageResult::Deleted => "Deleted".into() }),
+                                )
+                            });
+                            // Re-read to check consistency
+                            let rt2 = tree.read(k, &mut out_buffer);
+                            panic!("Phantom key {:?} (len={}), got Found({}), re-read={:?}, op #{}, mem_pages=[{}]",
+                                k, k.len(), len, rt2, current_idx, mp_info.unwrap_or("none".into()));
                         }
                         _ => {}
                     },
@@ -274,7 +287,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Split-orphan + find_key interaction: cross-page key lookup may match wrong page after splits"]
+#[ignore = "Delete record lost after eviction — not in mem_pages, not in find_key. Needs eviction callback instrumentation."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.

@@ -898,10 +898,8 @@ impl BfTree {
                 }
 
                 // For deletes with WAL: also record the Delete in mem_pages.
-                // After page splits, the key may route to a different page than
-                // where the original Insert was recorded in mem_pages. The
-                // find_key fallback in the read path needs to find the Delete
-                // to override the stale Insert on the old page.
+                // This ensures find_key can discover the Delete even before
+                // the CB page is evicted, handling split-orphan scenarios.
                 if has_wal && write_op.op_type == OpType::Delete {
                     if let Some(ref mem_pages) = self.mem_pages {
                         let wal_pos = self.wal.as_ref()
@@ -1509,10 +1507,12 @@ impl BfTree {
                 // a Delete may have been written to a different page than where
                 // the Insert lives. Check mem_pages for a more recent Delete
                 // that overrides a stale Found in the CB.
+                // CB result is usually authoritative. But after page splits,
+                // a Delete may have been written to a different page than where
+                // the Insert lives. Check mem_pages for a more recent Delete
+                // that overrides a stale Found in the CB.
                 let r = if self.wal.is_some() && matches!(r, LeafReadResult::Found(_)) {
                     if let Some(ref mem_pages) = self.mem_pages {
-                        // Only check find_key (cross-page scan) — the per-page check
-                        // would return the same page's data which CB already has.
                         if let Some(MemPageResult::Deleted) = mem_pages.find_key(key) {
                             LeafReadResult::Deleted
                         } else {
