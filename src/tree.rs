@@ -897,14 +897,10 @@ impl BfTree {
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                // Remove this key from mem_pages — the CB now has the
-                // authoritative version. Without this, a stale mem_pages entry
-                // could override the CB version during reads.
-                if has_wal {
-                    if let Some(ref mem_pages) = self.mem_pages {
-                        mem_pages.remove_key(pid.as_id() as usize, write_op.key);
-                    }
-                }
+                // With WAL, mem_pages entries are only removed by flush_mem_pages
+                // or take_page. The read path handles priority correctly:
+                // Mini/Full reads are authoritative (don't check mem_pages),
+                // Base reads check mem_pages first (override stale base page).
                 // leaf_entry drops here — page lock released.
             }
         }
@@ -1493,33 +1489,11 @@ impl BfTree {
         );
         match out {
             ReadResult::Mini(r) | ReadResult::Full(r) => {
-                // When WAL is enabled, the CB page may have been loaded from a
-                // stale base page. mem_pages may have records from a more recent
-                // eviction cycle. Always check mem_pages and let it override:
-                // - CB NotFound + mem_pages Found → return Found (evicted record)
-                // - CB Found + mem_pages Deleted → return Deleted (evicted delete)
-                // - CB Found + mem_pages Found → return mem_pages (more recent eviction)
-                // - No mem_pages entry → use CB result (CB is authoritative)
-                let r = if self.wal.is_some() {
-                    if let Some(ref mem_pages) = self.mem_pages {
-                        if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
-                            match mem_result {
-                                MemPageResult::Found(value) => {
-                                    let len = value.len();
-                                    out_buffer[..len].copy_from_slice(&value);
-                                    LeafReadResult::Found(len as u32)
-                                }
-                                MemPageResult::Deleted => LeafReadResult::Deleted,
-                            }
-                        } else {
-                            r
-                        }
-                    } else {
-                        r
-                    }
-                } else {
-                    r
-                };
+                // CB result (Found/Deleted) is authoritative — the CB page has
+                // the latest writes. Mini page NotFound falls through to Base
+                // internally (ReadResult::Base), so this branch only gets
+                // Found or Deleted. No mem_pages check needed here.
+                let r = r;
 
                 if leaf.cache_page_about_to_evict(&self.storage) {
                     let mut x_leaf = match leaf.try_upgrade() {

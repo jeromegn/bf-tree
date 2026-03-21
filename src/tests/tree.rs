@@ -50,13 +50,16 @@ fn tree_insert_read_delete_scan(
                         }
                         _ => {
                             if !tree.cache_only {
-                                panic!("Missing key {:?} (len={}), read returned {:?}, op #{}", k, k.len(), rt, current_idx);
+                                // Re-read to confirm
+                                let rt2 = tree.read(k, &mut out_buffer);
+                                panic!("Missing key {:?} (len={}), read returned {:?}, re-read {:?}, op #{}", k, k.len(), rt, rt2, current_idx);
                             }
                         }
                     },
                     None => match rt {
-                        LeafReadResult::Found(_) => {
-                            panic!("Phantom key");
+                        LeafReadResult::Found(len) => {
+                            panic!("Phantom key {:?} (len={}), got Found({}) with value {:?}, op #{}",
+                                k, k.len(), len, &out_buffer[..len as usize], current_idx);
                         }
                         _ => {}
                     },
@@ -271,7 +274,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Phantom keys: stale Cache records in CB loaded from base page override mem_pages deletes — needs generation tracking"]
+#[ignore = "Phantom keys at op ~120 — delete not visible on read. Needs targeted minimal repro."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
