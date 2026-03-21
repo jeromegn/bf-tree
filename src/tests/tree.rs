@@ -274,7 +274,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "WAL eviction + split interaction: stale base page data after page splits causes Phantom/Missing keys"]
+#[ignore = "WAL append timing affects proptest — passes with WAL append disabled. Needs investigation into WAL cursor interaction with tree operations."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
