@@ -919,7 +919,23 @@ impl BfTree {
                     };
                     if merged {
                         if let Some(ref mem_pages) = self.mem_pages {
-                            mem_pages.remove_page(pid.as_id() as usize);
+                            // Before removing, merge mem_pages entries into the
+                            // new Mini page. With WAL, change_to_base_loc leaves
+                            // base pages stale — mem_pages has newer values that
+                            // must be preserved in the CB page.
+                            if let Some(records) = mem_pages.take_page(pid.as_id() as usize) {
+                                let page_offset = pid.as_id() as usize;
+                                let pid_id = pid.as_id();
+                                if let PageLocation::Mini(ptr) | PageLocation::Full(ptr) = leaf_entry.get_page_location() {
+                                    let cb_page = unsafe { &mut **ptr };
+                                    for (key, value, op_type) in &records {
+                                        if !cb_page.insert(key, value, *op_type, self.config.max_fence_len) {
+                                            // Mini page full — put record back in mem_pages.
+                                            mem_pages.upsert(page_offset, key, value, *op_type, 0, pid_id);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
