@@ -116,51 +116,6 @@ impl MemPageStore {
         result
     }
 
-    /// Search ALL pages for a key, returning the entry with the highest
-    /// WAL position (most recent). Checks all pages because after splits,
-    /// records may be on a different page than where traverse_to_leaf routes.
-    /// O(N) where N = number of pages — only called on read miss.
-    pub fn find_key(&self, key: &[u8]) -> Option<MemPageResult> {
-        let mut best: Option<(u64, MemPageResult)> = None;
-        for entry in self.pages.iter() {
-            if let Some((value, op_type, wal_pos)) = entry.value().records.get(key) {
-                let dominated = match &best {
-                    Some((best_pos, _)) => *wal_pos <= *best_pos,
-                    None => false,
-                };
-                if !dominated {
-                    let result = match op_type {
-                        OpType::Insert | OpType::Cache => MemPageResult::Found(value.clone()),
-                        OpType::Delete | OpType::Phantom => MemPageResult::Deleted,
-                    };
-                    best = Some((*wal_pos, result));
-                }
-            }
-        }
-        best.map(|(_, r)| r)
-    }
-
-    /// Remove a specific key from a page in mem_pages.
-    pub(crate) fn remove_key(&self, page_offset: usize, key: &[u8]) {
-        if let Some(mut entry) = self.pages.get_mut(&page_offset) {
-            if let Some((value, _, _)) = entry.records.remove(key) {
-                let bytes = key.len() + value.len();
-                self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Remove a key from ALL pages. Used when a Delete is merged to the
-    /// base page to clear any stale Inserts from prior eviction cycles.
-    pub(crate) fn remove_key_all_pages(&self, key: &[u8]) {
-        for mut entry in self.pages.iter_mut() {
-            if let Some((value, _, _)) = entry.value_mut().records.remove(key) {
-                let bytes = key.len() + value.len();
-                self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            }
-        }
-    }
-
     /// Remove a specific page (e.g., after merge-on-transition).
     #[allow(dead_code)]
     pub(crate) fn remove_page(&self, page_offset: usize) {
@@ -277,46 +232,6 @@ impl MemPageStore {
             Some(records)
         } else {
             None
-        }
-    }
-
-    /// Redistribute records from `old_page` to `new_page` based on a split key.
-    /// Records with keys >= split_key are moved to new_page.
-    /// Called after a page split to keep mem_pages consistent with the tree structure.
-    pub(crate) fn redistribute(&self, old_page_offset: usize, new_page_offset: usize, new_pid_id: u64, split_key: &[u8]) {
-        let mut entry = match self.pages.get_mut(&old_page_offset) {
-            Some(e) => e,
-            None => return, // No records for this page
-        };
-
-        // Collect keys that should move to the new page.
-        let keys_to_move: Vec<Vec<u8>> = entry.records
-            .range::<Vec<u8>, _>(split_key.to_vec()..)
-            .map(|(k, _)| k.clone())
-            .collect();
-
-        if keys_to_move.is_empty() {
-            return;
-        }
-
-        // Extract records to move.
-        let mut to_move = Vec::with_capacity(keys_to_move.len());
-        let mut bytes_moved = 0usize;
-        for key in &keys_to_move {
-            if let Some((value, op, wal_pos)) = entry.records.remove(key) {
-                bytes_moved += key.len() + value.len();
-                to_move.push((key.clone(), value, op, wal_pos));
-            }
-        }
-        drop(entry);
-
-        if bytes_moved > 0 {
-            self.total_bytes.fetch_sub(bytes_moved, std::sync::atomic::Ordering::Relaxed);
-        }
-
-        // Insert into the new page.
-        for (key, value, op, wal_pos) in to_move {
-            self.upsert(new_page_offset, &key, &value, op, wal_pos, new_pid_id);
         }
     }
 
