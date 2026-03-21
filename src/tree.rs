@@ -930,7 +930,7 @@ impl BfTree {
                                     let cb_page = unsafe { &mut **ptr };
                                     for (key, value, op_type) in &records {
                                         if !cb_page.insert(key, value, *op_type, self.config.max_fence_len) {
-                                            // Mini page full — put record back in mem_pages.
+                                            // Mini page full — put back in mem_pages.
                                             mem_pages.upsert(page_offset, key, value, *op_type, 0, pid_id);
                                         }
                                     }

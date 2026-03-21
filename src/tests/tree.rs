@@ -314,7 +314,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Self-clean removes newer mem_pages value when Mini page is too full to absorb it. Needs Mini page consolidation before merge."]
+#[ignore = "mem_pages entry lost when Mini page too full for larger replacement value during self-clean merge"]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
