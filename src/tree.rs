@@ -931,23 +931,6 @@ impl BfTree {
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                if false {
-                    // Write-path Delete tracking disabled — merge-based eviction
-                    // keeps base pages up-to-date.
-                    if let Some(ref mem_pages) = self.mem_pages {
-                        let wal_pos = self.wal.as_ref()
-                            .map(|w| w.cursor_pos() as u64)
-                            .unwrap_or(0);
-                        mem_pages.upsert(
-                            pid.as_id() as usize,
-                            write_op.key,
-                            write_op.value,
-                            write_op.op_type,
-                            wal_pos,
-                            pid.as_id(),
-                        );
-                    }
-                }
                 // leaf_entry drops here — page lock released.
             }
         }
@@ -1765,15 +1748,12 @@ pub(crate) fn eviction_callback(
             } else if tree.wal.is_some() {
                 // With WAL: merge mini page into base page (same as non-WAL).
                 // This keeps base pages up-to-date, preventing stale data
-                // from surviving page splits. The merge does pread+pwrite
-                // but uses try_get_mut (non-blocking) so it doesn't stall
-                // insert threads.
+                // from surviving page splits.
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
                 leaf_entry.change_to_base_loc();
             } else {
                 leaf_entry.try_merge_mini_page(mini_page_handle, parent, &tree.storage)?;
                 leaf_entry.change_to_base_loc();
-                // we don't need to dealloc the old_mini_page here because we are in eviction callback.
             }
 
             Ok(())

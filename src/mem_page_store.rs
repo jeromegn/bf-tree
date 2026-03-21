@@ -141,10 +141,20 @@ impl MemPageStore {
     }
 
     /// Remove a specific key from a page in mem_pages.
-    /// Called when a key is written to CB, making the CB version authoritative.
     pub(crate) fn remove_key(&self, page_offset: usize, key: &[u8]) {
         if let Some(mut entry) = self.pages.get_mut(&page_offset) {
             if let Some((value, _, _)) = entry.records.remove(key) {
+                let bytes = key.len() + value.len();
+                self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Remove a key from ALL pages. Used when a Delete is merged to the
+    /// base page to clear any stale Inserts from prior eviction cycles.
+    pub(crate) fn remove_key_all_pages(&self, key: &[u8]) {
+        for mut entry in self.pages.iter_mut() {
+            if let Some((value, _, _)) = entry.value_mut().records.remove(key) {
                 let bytes = key.len() + value.len();
                 self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
             }
