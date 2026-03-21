@@ -116,6 +116,42 @@ impl MemPageStore {
         result
     }
 
+    /// Redistribute records from old_page to new_page based on a split key.
+    /// Records with keys >= split_key are moved to new_page.
+    pub(crate) fn redistribute(&self, old_page_offset: usize, new_page_offset: usize, new_pid_id: u64, split_key: &[u8]) {
+        let mut entry = match self.pages.get_mut(&old_page_offset) {
+            Some(e) => e,
+            None => return,
+        };
+
+        let keys_to_move: Vec<Vec<u8>> = entry.records
+            .range::<Vec<u8>, _>(split_key.to_vec()..)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        if keys_to_move.is_empty() {
+            return;
+        }
+
+        let mut to_move = Vec::with_capacity(keys_to_move.len());
+        let mut bytes_moved = 0usize;
+        for key in &keys_to_move {
+            if let Some((value, op, wal_pos)) = entry.records.remove(key) {
+                bytes_moved += key.len() + value.len();
+                to_move.push((key.clone(), value, op, wal_pos));
+            }
+        }
+        drop(entry);
+
+        if bytes_moved > 0 {
+            self.total_bytes.fetch_sub(bytes_moved, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        for (key, value, op, wal_pos) in to_move {
+            self.upsert(new_page_offset, &key, &value, op, wal_pos, new_pid_id);
+        }
+    }
+
     /// Remove a specific page (e.g., after merge-on-transition).
     #[allow(dead_code)]
     pub(crate) fn remove_page(&self, page_offset: usize) {

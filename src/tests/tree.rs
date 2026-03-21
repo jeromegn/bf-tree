@@ -71,7 +71,21 @@ fn tree_insert_read_delete_scan(
                 match model.get(k) {
                     Some(model_v) => match rt {
                         LeafReadResult::Found(v) => {
-                            assert_eq!(model_v.len(), v as usize);
+                            if model_v.len() != v as usize {
+                                // Check what mem_pages has
+                                let mp_info = tree.mem_pages.as_ref().map(|mp| {
+                                    let (pid, _) = tree.traverse_to_leaf(k, false).unwrap();
+                                    let direct = mp.get(pid.as_id() as usize, k);
+                                    format!("page={}, direct={:?}",
+                                        pid.as_id(),
+                                        direct.as_ref().map(|r| match r {
+                                            crate::MemPageResult::Found(v) => format!("Found({})", v.len()),
+                                            crate::MemPageResult::Deleted => "Deleted".into(),
+                                        }))
+                                });
+                                panic!("Value length mismatch for key {:?} at op #{}: model={}, tree={}, mem_pages=[{}]",
+                                    k, current_idx, model_v.len(), v, mp_info.unwrap_or("none".into()));
+                            }
                             assert_eq!(&out_buffer[0..model_v.len()], model_v);
                         }
                         _ => {
@@ -300,7 +314,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Stale value after page split — self-cleaning removes mem_pages entry, new value on different page. Tombstones handle deletes; stale values need separate fix."]
+#[ignore = "Root leaf direct base page write creates stale values after splits. Needs root leaf to use Mini pages (requires parent refactor)."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.

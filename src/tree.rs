@@ -681,6 +681,17 @@ impl BfTree {
                 let leaf_node = x_page.load_base_page_mut();
                 let split_key = leaf_node.split(sibling, false);
 
+                // Redistribute mem_pages entries to the sibling page so
+                // reads that route to the sibling find the correct values.
+                if let Some(ref mem_pages) = self.mem_pages {
+                    mem_pages.redistribute(
+                        cur_page_id.as_id() as usize,
+                        sibling_id.as_id() as usize,
+                        sibling_id.as_id(),
+                        &split_key,
+                    );
+                }
+
                 let mut new_root_builder = InnerNodeBuilder::new();
                 new_root_builder
                     .set_disk_offset(self.storage.alloc_disk_offset(INNER_NODE_SIZE))
@@ -900,11 +911,9 @@ impl BfTree {
                 if has_wal {
                     let loc_after = leaf_entry.get_page_location();
                     let merged = match (&loc_before, loc_after) {
-                        // Mini page pointer changed → merge + new mini page
                         (PageLocation::Mini(before), PageLocation::Mini(after)) => {
                             *before != *after
                         }
-                        // Was Base, now Mini → loaded from disk + created mini page
                         (PageLocation::Base(_), PageLocation::Mini(_)) => true,
                         _ => false,
                     };
