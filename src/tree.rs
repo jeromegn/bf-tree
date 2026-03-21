@@ -448,6 +448,7 @@ impl BfTree {
         }
 
         // No snapshot — create fresh tree and do full WAL recovery.
+        // Full WAL recovery if WAL has entries.
         let leaf_storage = LeafStorage::new(config.clone(), buffer_ptr);
         let (root_id, root_lock) = leaf_storage.mapping_table().alloc_base_page_mapping();
         drop(root_lock);
