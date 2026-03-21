@@ -116,6 +116,27 @@ impl MemPageStore {
         result
     }
 
+    /// Search ALL pages for a key, returning the entry with the highest
+    /// WAL position (most recent). Used as fallback when per-page lookup
+    /// misses due to page splits moving records to different page IDs.
+    /// O(N) where N = number of pages — only called on Base page read miss.
+    pub fn find_key(&self, key: &[u8]) -> Option<MemPageResult> {
+        let mut best: Option<(u64, MemPageResult)> = None;
+        for entry in self.pages.iter() {
+            if let Some((value, op_type, wal_pos)) = entry.value().records.get(key) {
+                let result = match op_type {
+                    OpType::Insert | OpType::Cache => MemPageResult::Found(value.clone()),
+                    OpType::Delete | OpType::Phantom => MemPageResult::Deleted,
+                };
+                match &best {
+                    Some((best_pos, _)) if *wal_pos <= *best_pos => {}
+                    _ => { best = Some((*wal_pos, result)); }
+                }
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
     /// Remove a specific key from a page in mem_pages.
     /// Called when a key is written to CB, making the CB version authoritative.
     pub(crate) fn remove_key(&self, page_offset: usize, key: &[u8]) {

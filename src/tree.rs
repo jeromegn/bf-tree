@@ -897,10 +897,26 @@ impl BfTree {
                     _ = leaf_entry.move_cache_page_to_tail(&self.storage);
                 }
 
-                // With WAL, mem_pages entries are only removed by flush_mem_pages
-                // or take_page. The read path handles priority correctly:
-                // Mini/Full reads are authoritative (don't check mem_pages),
-                // Base reads check mem_pages first (override stale base page).
+                // For deletes with WAL: also record the Delete in mem_pages.
+                // After page splits, the key may route to a different page than
+                // where the original Insert was recorded in mem_pages. The
+                // find_key fallback in the read path needs to find the Delete
+                // to override the stale Insert on the old page.
+                if has_wal && write_op.op_type == OpType::Delete {
+                    if let Some(ref mem_pages) = self.mem_pages {
+                        let wal_pos = self.wal.as_ref()
+                            .map(|w| w.cursor_pos() as u64)
+                            .unwrap_or(0);
+                        mem_pages.upsert(
+                            pid.as_id() as usize,
+                            write_op.key,
+                            write_op.value,
+                            write_op.op_type,
+                            wal_pos,
+                            pid.as_id(),
+                        );
+                    }
+                }
                 // leaf_entry drops here — page lock released.
             }
         }
@@ -1489,11 +1505,25 @@ impl BfTree {
         );
         match out {
             ReadResult::Mini(r) | ReadResult::Full(r) => {
-                // CB result (Found/Deleted) is authoritative — the CB page has
-                // the latest writes. Mini page NotFound falls through to Base
-                // internally (ReadResult::Base), so this branch only gets
-                // Found or Deleted. No mem_pages check needed here.
-                let r = r;
+                // CB result is usually authoritative. But after page splits,
+                // a Delete may have been written to a different page than where
+                // the Insert lives. Check mem_pages for a more recent Delete
+                // that overrides a stale Found in the CB.
+                let r = if self.wal.is_some() && matches!(r, LeafReadResult::Found(_)) {
+                    if let Some(ref mem_pages) = self.mem_pages {
+                        // Only check find_key (cross-page scan) — the per-page check
+                        // would return the same page's data which CB already has.
+                        if let Some(MemPageResult::Deleted) = mem_pages.find_key(key) {
+                            LeafReadResult::Deleted
+                        } else {
+                            r
+                        }
+                    } else {
+                        r
+                    }
+                } else {
+                    r
+                };
 
                 if leaf.cache_page_about_to_evict(&self.storage) {
                     let mut x_leaf = match leaf.try_upgrade() {
@@ -1515,10 +1545,12 @@ impl BfTree {
                 }
 
                 // Check mem_pages for delta records from evicted mini pages.
-                // These records are not on the base page on disk — they were
-                // in a CB mini page that was evicted without merging.
+                // First check the expected page, then fallback to scanning
+                // all pages (handles split-orphaned records).
                 if let Some(ref mem_pages) = self.mem_pages {
-                    if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                    let direct = mem_pages.get(node.as_id() as usize, key);
+                    let mem_result = direct.or_else(|| mem_pages.find_key(key));
+                    if let Some(mem_result) = mem_result {
                         return Ok(match mem_result {
                             MemPageResult::Found(value) => {
                                 let len = value.len();
