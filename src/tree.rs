@@ -672,9 +672,42 @@ impl BfTree {
                 let sibling = sibling_entry.load_base_page_mut();
 
                 let leaf_node = x_page.load_base_page_mut();
+
+                // Before splitting, merge pending mem_pages records into the
+                // base page. This ensures Deletes are applied before the split
+                // copies records to the sibling.
+                //
+                // Two sources of records:
+                // 1. Same-page records (evicted from this page's Mini pages)
+                // 2. Cross-page Deletes (evicted from a different page before
+                //    a prior split moved the key here)
+                if let Some(ref mem_pages) = self.mem_pages {
+                    // Same-page merge
+                    if let Some(records) = mem_pages.take_page(cur_page_id.as_id() as usize) {
+                        for (key, value, op_type) in &records {
+                            if !leaf_node.insert(key, value, *op_type, self.config.max_fence_len) {
+                                leaf_node.consolidate_inner(OpType::Insert, None, true, false, None);
+                                leaf_node.insert(key, value, *op_type, self.config.max_fence_len);
+                            }
+                        }
+                    }
+                    // Cross-page Deletes: for each key in the base page, check
+                    // if mem_pages has a Delete on any page. Apply it.
+                    let keys_in_page: Vec<Vec<u8>> = leaf_node.meta_iter()
+                        .map(|meta| leaf_node.get_full_key(meta))
+                        .collect();
+                    for key in &keys_in_page {
+                        if let Some(MemPageResult::Deleted) = mem_pages.find_key(key) {
+                            leaf_node.insert(key, &[], OpType::Delete, self.config.max_fence_len);
+                        }
+                    }
+                    // Consolidate to remove deleted records before split
+                    leaf_node.consolidate_inner(OpType::Insert, None, true, false, None);
+                }
+
                 let split_key = leaf_node.split(sibling, false);
 
-                // Redistribute mem_pages entries after split.
+                // Redistribute any remaining mem_pages entries after split.
                 if let Some(ref mem_pages) = self.mem_pages {
                     mem_pages.redistribute(
                         cur_page_id.as_id() as usize,

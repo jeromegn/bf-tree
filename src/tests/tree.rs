@@ -58,21 +58,8 @@ fn tree_insert_read_delete_scan(
                     },
                     None => match rt {
                         LeafReadResult::Found(len) => {
-                            // Check what mem_pages and find_key return
-                            let (pid, _) = tree.traverse_to_leaf(k, false).unwrap();
-                            let mp_info = tree.mem_pages.as_ref().map(|mp| {
-                                let direct = mp.get(pid.as_id() as usize, k);
-                                let fallback = mp.find_key(k);
-                                format!("page={}, direct={:?}, find_key={:?}",
-                                    pid.as_id(),
-                                    direct.as_ref().map(|r| match r { crate::MemPageResult::Found(v) => format!("Found({})", v.len()), crate::MemPageResult::Deleted => "Deleted".into() }),
-                                    fallback.as_ref().map(|r| match r { crate::MemPageResult::Found(v) => format!("Found({})", v.len()), crate::MemPageResult::Deleted => "Deleted".into() }),
-                                )
-                            });
-                            // Re-read to check consistency
-                            let rt2 = tree.read(k, &mut out_buffer);
-                            panic!("Phantom key {:?} (len={}), got Found({}), re-read={:?}, op #{}, mem_pages=[{}]",
-                                k, k.len(), len, rt2, current_idx, mp_info.unwrap_or("none".into()));
+                            panic!("Phantom key {:?} (len={}), got Found({}), op #{}",
+                                k, k.len(), len, current_idx);
                         }
                         _ => {}
                     },
@@ -287,7 +274,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Base page has stale Insert after WAL eviction — split copies stale data to sibling. Needs split-time mem_pages reconciliation."]
+#[ignore = "Tree returns Found for never-inserted key — write_inner called for key by internal tree operations (page load/merge). Core b-tree issue, not WAL-specific."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
