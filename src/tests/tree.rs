@@ -274,7 +274,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Tree returns Found for never-inserted key — write_inner called for key by internal tree operations (page load/merge). Core b-tree issue, not WAL-specific."]
+#[ignore = "WAL-specific: stale base page data survives splits. Non-WAL path merges correctly. Needs systematic minimal repro."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
