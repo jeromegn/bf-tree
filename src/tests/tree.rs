@@ -287,7 +287,7 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Delete record lost after eviction — not in mem_pages, not in find_key. Needs eviction callback instrumentation."]
+#[ignore = "Base page has stale Insert after WAL eviction — split copies stale data to sibling. Needs split-time mem_pages reconciliation."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
