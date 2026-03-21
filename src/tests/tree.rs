@@ -30,6 +30,20 @@ fn tree_insert_read_delete_scan(
 
     let mut current_idx = 0;
 
+    // Dump first N ops for debugging when DUMP_OPS env var is set
+    #[cfg(test)]
+    if std::env::var("DUMP_OPS").is_ok() {
+        for (idx, (k, v, op)) in input.iter().enumerate() {
+            if idx > 90 { break; }
+            let op_str = match op {
+                TreeOp::Insert => "I",
+                TreeOp::Delete => "D",
+                TreeOp::Read => "R",
+            };
+            eprintln!("OP#{}: {} key={:?} val_len={}", idx, op_str, k, v.len());
+        }
+    }
+
     for (k, v, op) in input.iter() {
         match op {
             TreeOp::Insert => {
@@ -50,7 +64,6 @@ fn tree_insert_read_delete_scan(
                         }
                         _ => {
                             if !tree.cache_only {
-                                // Re-read to confirm
                                 let rt2 = tree.read(k, &mut out_buffer);
                                 panic!("Missing key {:?} (len={}), read returned {:?}, re-read {:?}, op #{}", k, k.len(), rt, rt2, current_idx);
                             }
@@ -76,6 +89,7 @@ fn leaf_insert_read_inner(len_range: Range<usize>, bf_tree_config: &BfTreeConfig
         cases: 1,
         max_local_rejects: 1,
         max_global_rejects: 1,
+        max_shrink_iters: 0,
         source_file: Some("src/tests/tree.rs"),
         verbose: 0,
         ..Config::default()
@@ -274,7 +288,6 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "WAL append causes deterministic Phantom — same key/op every run. Merge eviction correct, all deterministic tests pass. Proptest seed may generate inherently problematic sequence with WAL enabled."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
