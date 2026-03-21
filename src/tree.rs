@@ -1788,8 +1788,6 @@ pub(crate) fn eviction_callback(
                 // then release page lock, THEN upsert to mem_pages.
                 // This prevents deadlock: flush holds DashMap lock → eviction
                 // blocks on DashMap while holding page lock → inserts block.
-                // Copy delta records from mini page, push to deferred buffer.
-                // Do NOT call mem_pages.upsert here — CB lock is held by caller.
                 if tree.mem_pages.is_some() {
                     let mp = unsafe { &*mini_page };
                     let page_offset = pid.as_id() as usize;

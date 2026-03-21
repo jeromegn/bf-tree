@@ -117,20 +117,23 @@ impl MemPageStore {
     }
 
     /// Search ALL pages for a key, returning the entry with the highest
-    /// WAL position (most recent). Used as fallback when per-page lookup
-    /// misses due to page splits moving records to different page IDs.
-    /// O(N) where N = number of pages — only called on Base page read miss.
+    /// WAL position (most recent). Checks all pages because after splits,
+    /// records may be on a different page than where traverse_to_leaf routes.
+    /// O(N) where N = number of pages — only called on read miss.
     pub fn find_key(&self, key: &[u8]) -> Option<MemPageResult> {
         let mut best: Option<(u64, MemPageResult)> = None;
         for entry in self.pages.iter() {
             if let Some((value, op_type, wal_pos)) = entry.value().records.get(key) {
-                let result = match op_type {
-                    OpType::Insert | OpType::Cache => MemPageResult::Found(value.clone()),
-                    OpType::Delete | OpType::Phantom => MemPageResult::Deleted,
+                let dominated = match &best {
+                    Some((best_pos, _)) => *wal_pos <= *best_pos,
+                    None => false,
                 };
-                match &best {
-                    Some((best_pos, _)) if *wal_pos <= *best_pos => {}
-                    _ => { best = Some((*wal_pos, result)); }
+                if !dominated {
+                    let result = match op_type {
+                        OpType::Insert | OpType::Cache => MemPageResult::Found(value.clone()),
+                        OpType::Delete | OpType::Phantom => MemPageResult::Deleted,
+                    };
+                    best = Some((*wal_pos, result));
                 }
             }
         }

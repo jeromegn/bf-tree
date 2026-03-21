@@ -755,6 +755,8 @@ impl<'a> LeafEntryXLocked<'a> {
                             // Whole page cache is different from mini page because it is a gap cache, rather than record cache.
                             // it caches the entire gap.
                             let base_offset = mini_page.next_level;
+
+
                             self.merge_mini_page_and_dealloc(
                                 mini_page,
                                 storage,
