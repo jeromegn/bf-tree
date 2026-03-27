@@ -627,6 +627,7 @@ mod tests {
         let generation = PackedSealedGeneration::from_fragments(1, vec![(0, 100, fragment)]);
         match generation.get(0, b"k0").expect("k0") {
             MemPageResult::Found(value) => assert_eq!(value, b"new"),
+            MemPageResult::WalRef { .. } => panic!("expected inline value"),
             MemPageResult::Deleted => panic!("expected value"),
         }
         assert!(matches!(

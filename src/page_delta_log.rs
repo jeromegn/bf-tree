@@ -1,14 +1,16 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 
 use crate::{
-    mem_page_store::{MemPageResult, PageFragment, PageRecords},
+    mem_page_store::{MemPageResult, PageFragment, PageFragmentPrune, PageRecords},
     nodes::leaf_node::OpType,
+    wal::WriteAheadLog,
 };
 
 #[derive(Clone, Copy)]
@@ -34,7 +36,37 @@ struct PageDeltaChain {
     flush_inflight: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PageDeltaAppendStats {
+    pruned_bytes: usize,
+    pruned_records: usize,
+    wal_backed_value_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageDeltaLogStatsSnapshot {
+    pub(crate) total_bytes: usize,
+    pub(crate) total_pages: usize,
+    pub(crate) total_fragments: usize,
+    pub(crate) stacked_pages: usize,
+    pub(crate) max_fragments_per_page: usize,
+    pub(crate) max_page_bytes: usize,
+    pub(crate) max_page_fragments: usize,
+    pub(crate) resident_key_bytes: usize,
+    pub(crate) resident_value_bytes: usize,
+    pub(crate) wal_backed_value_bytes: usize,
+    pub(crate) wal_backed_fragments: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageDeltaLogPruneWindow {
+    pub(crate) pruned_bytes: u64,
+    pub(crate) pruned_records: u64,
+}
+
 impl PageDeltaChain {
+    const INLINE_FRAGMENT_WINDOW: usize = 2;
+
     fn new(pid_id: u64, fragment: PageFragment) -> Self {
         let buffered_bytes = fragment.buffered_bytes();
         let min_wal_pos = fragment.min_wal_pos();
@@ -50,14 +82,37 @@ impl PageDeltaChain {
         }
     }
 
-    fn append(&mut self, pid_id: u64, fragment: PageFragment) {
+    fn append(
+        &mut self,
+        pid_id: u64,
+        fragment: PageFragment,
+        wal: Option<&WriteAheadLog>,
+    ) -> PageDeltaAppendStats {
         self.pid_id = pid_id;
+        let old_resident_bytes = self.buffered_bytes;
+        let shadowed_keys = fragment.key_set();
+        let incoming_bytes = fragment.buffered_bytes();
         self.buffered_bytes = self
             .buffered_bytes
-            .saturating_add(fragment.buffered_bytes());
-        self.min_wal_pos = self.min_wal_pos.min(fragment.min_wal_pos());
+            .saturating_add(incoming_bytes);
         self.fragments.push_back(fragment);
+        let mut pruned = PageFragmentPrune::default();
+        if !shadowed_keys.is_empty() {
+            pruned = self.prune_shadowed_from_older_fragments(&shadowed_keys);
+        }
+        self.wal_back_older_fragments(wal);
+        self.recompute_buffered_bytes();
+        self.recompute_min_wal_pos();
         self.version = self.version.wrapping_add(1);
+        let wal_backed_value_bytes = old_resident_bytes
+            .saturating_add(incoming_bytes)
+            .saturating_sub(pruned.removed_bytes)
+            .saturating_sub(self.buffered_bytes);
+        PageDeltaAppendStats {
+            pruned_bytes: pruned.removed_bytes,
+            pruned_records: pruned.removed_records,
+            wal_backed_value_bytes,
+        }
     }
 
     fn replace_with_records(&mut self, pid_id: u64, records: PageRecords) {
@@ -82,10 +137,10 @@ impl PageDeltaChain {
         None
     }
 
-    fn snapshot_page(&self) -> PageRecords {
+    fn snapshot_page(&self, wal: Option<&WriteAheadLog>) -> PageRecords {
         let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
         for fragment in &self.fragments {
-            for (key, value, op_type, wal_pos) in fragment.clone().into_page_records() {
+            for (key, value, op_type, wal_pos) in fragment.materialize_records(wal) {
                 merged.insert(key, (value, op_type, wal_pos));
             }
         }
@@ -98,6 +153,71 @@ impl PageDeltaChain {
     fn is_empty(&self) -> bool {
         self.fragments.is_empty()
     }
+
+    fn recompute_min_wal_pos(&mut self) {
+        self.min_wal_pos = self
+            .fragments
+            .iter()
+            .map(PageFragment::min_wal_pos)
+            .min()
+            .unwrap_or(u64::MAX);
+    }
+
+    fn recompute_buffered_bytes(&mut self) {
+        self.buffered_bytes = self
+            .fragments
+            .iter()
+            .map(PageFragment::buffered_bytes)
+            .sum();
+    }
+
+    fn prune_shadowed_from_older_fragments(
+        &mut self,
+        shadowed_keys: &HashSet<Vec<u8>>,
+    ) -> PageFragmentPrune {
+        if self.fragments.len() <= 1 || shadowed_keys.is_empty() {
+            return PageFragmentPrune::default();
+        }
+
+        let newest_index = self.fragments.len() - 1;
+        let mut pruned = PageFragmentPrune::default();
+        for (idx, fragment) in self.fragments.iter_mut().enumerate() {
+            if idx == newest_index {
+                continue;
+            }
+            let fragment_pruned = fragment.prune_shadowed(shadowed_keys);
+            pruned.removed_bytes = pruned
+                .removed_bytes
+                .saturating_add(fragment_pruned.removed_bytes);
+            pruned.removed_records = pruned
+                .removed_records
+                .saturating_add(fragment_pruned.removed_records);
+        }
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_sub(pruned.removed_bytes);
+        self.fragments.retain(|fragment| !fragment.is_empty());
+        pruned
+    }
+
+    fn wal_back_older_fragments(&mut self, wal: Option<&WriteAheadLog>) {
+        let Some(wal) = wal else {
+            return;
+        };
+        if self.fragments.len() <= Self::INLINE_FRAGMENT_WINDOW {
+            return;
+        }
+        let inline_start = self
+            .fragments
+            .len()
+            .saturating_sub(Self::INLINE_FRAGMENT_WINDOW);
+        for (idx, fragment) in self.fragments.iter_mut().enumerate() {
+            if idx >= inline_start {
+                continue;
+            }
+            fragment.ensure_values_wal_backed(wal);
+        }
+    }
 }
 
 pub(crate) struct PageDeltaLog {
@@ -105,6 +225,9 @@ pub(crate) struct PageDeltaLog {
     oldest_index: Mutex<BinaryHeap<Reverse<OldestIndexEntry>>>,
     total_bytes: AtomicUsize,
     total_pages: AtomicUsize,
+    pruned_bytes: AtomicU64,
+    pruned_records: AtomicU64,
+    wal: Option<Arc<WriteAheadLog>>,
 }
 
 impl PageDeltaLog {
@@ -114,7 +237,16 @@ impl PageDeltaLog {
             oldest_index: Mutex::new(BinaryHeap::new()),
             total_bytes: AtomicUsize::new(0),
             total_pages: AtomicUsize::new(0),
+            pruned_bytes: AtomicU64::new(0),
+            pruned_records: AtomicU64::new(0),
+            wal: None,
         }
+    }
+
+    pub(crate) fn new_with_wal(wal: Arc<WriteAheadLog>) -> Self {
+        let mut log = Self::new();
+        log.wal = Some(wal);
+        log
     }
 
     pub(crate) fn total_bytes(&self) -> usize {
@@ -130,39 +262,101 @@ impl PageDeltaLog {
             .map(|candidate| candidate.min_wal_pos)
     }
 
+    pub(crate) fn stats_snapshot(&self) -> PageDeltaLogStatsSnapshot {
+        let mut snapshot = PageDeltaLogStatsSnapshot {
+            total_bytes: self.total_bytes(),
+            total_pages: self.page_count(),
+            ..Default::default()
+        };
+        for entry in self.pages.iter() {
+            let chain = entry.value();
+            let fragment_count = chain.fragments.len();
+            snapshot.total_fragments = snapshot.total_fragments.saturating_add(fragment_count);
+            if fragment_count > 1 {
+                snapshot.stacked_pages = snapshot.stacked_pages.saturating_add(1);
+            }
+            if fragment_count > snapshot.max_fragments_per_page {
+                snapshot.max_fragments_per_page = fragment_count;
+            }
+            if chain.buffered_bytes > snapshot.max_page_bytes {
+                snapshot.max_page_bytes = chain.buffered_bytes;
+                snapshot.max_page_fragments = fragment_count;
+            } else if chain.buffered_bytes == snapshot.max_page_bytes
+                && fragment_count > snapshot.max_page_fragments
+            {
+                snapshot.max_page_fragments = fragment_count;
+            }
+            for fragment in &chain.fragments {
+                snapshot.resident_key_bytes = snapshot
+                    .resident_key_bytes
+                    .saturating_add(fragment.key_bytes());
+                snapshot.resident_value_bytes = snapshot
+                    .resident_value_bytes
+                    .saturating_add(fragment.resident_value_bytes());
+                snapshot.wal_backed_value_bytes = snapshot
+                    .wal_backed_value_bytes
+                    .saturating_add(fragment.wal_backed_value_bytes());
+                if fragment.has_wal_backed_values() {
+                    snapshot.wal_backed_fragments =
+                        snapshot.wal_backed_fragments.saturating_add(1);
+                }
+            }
+        }
+        snapshot
+    }
+
+    pub(crate) fn take_prune_window(&self) -> PageDeltaLogPruneWindow {
+        PageDeltaLogPruneWindow {
+            pruned_bytes: self.pruned_bytes.swap(0, Ordering::Relaxed),
+            pruned_records: self.pruned_records.swap(0, Ordering::Relaxed),
+        }
+    }
+
     pub(crate) fn append_fragment(&self, page_offset: usize, pid_id: u64, fragment: PageFragment) {
         if fragment.is_empty() {
             return;
         }
 
         let bytes = fragment.buffered_bytes();
-        let mut enqueue_oldest = None;
-        match self.pages.entry(page_offset) {
+        let enqueue_oldest = match self.pages.entry(page_offset) {
             Entry::Occupied(mut entry) => {
                 let chain = entry.get_mut();
-                let old_min_wal = chain.min_wal_pos;
-                chain.append(pid_id, fragment);
-                if chain.min_wal_pos != old_min_wal {
-                    enqueue_oldest = Some(OldestIndexEntry {
-                        min_wal_pos: chain.min_wal_pos,
-                        page_offset,
-                        version: chain.version,
-                    });
-                }
+                let append_stats = chain.append(pid_id, fragment, self.wal.as_deref());
+                let enqueue_oldest = Some(OldestIndexEntry {
+                    min_wal_pos: chain.min_wal_pos,
+                    page_offset,
+                    version: chain.version,
+                });
                 self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                let removed_resident_bytes = append_stats
+                    .pruned_bytes
+                    .saturating_add(append_stats.wal_backed_value_bytes);
+                if removed_resident_bytes != 0 {
+                    self.total_bytes
+                        .fetch_sub(removed_resident_bytes, Ordering::Relaxed);
+                }
+                if append_stats.pruned_bytes != 0 {
+                    self.pruned_bytes
+                        .fetch_add(append_stats.pruned_bytes as u64, Ordering::Relaxed);
+                }
+                if append_stats.pruned_records != 0 {
+                    self.pruned_records
+                        .fetch_add(append_stats.pruned_records as u64, Ordering::Relaxed);
+                }
+                enqueue_oldest
             }
             Entry::Vacant(entry) => {
                 let min_wal_pos = fragment.min_wal_pos();
                 entry.insert(PageDeltaChain::new(pid_id, fragment));
                 self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
                 self.total_pages.fetch_add(1, Ordering::Relaxed);
-                enqueue_oldest = Some(OldestIndexEntry {
+                Some(OldestIndexEntry {
                     min_wal_pos,
                     page_offset,
                     version: 0,
-                });
+                })
             }
-        }
+        };
         if let Some(oldest_entry) = enqueue_oldest {
             self.push_oldest_index(oldest_entry);
         }
@@ -186,7 +380,9 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn snapshot_page(&self, page_offset: usize) -> Option<PageRecords> {
-        self.pages.get(&page_offset).map(|page| page.snapshot_page())
+        self.pages
+            .get(&page_offset)
+            .map(|page| page.snapshot_page(self.wal.as_deref()))
     }
 
     pub(crate) fn try_acquire_page(&self, page_offset: usize) -> bool {
@@ -208,7 +404,12 @@ impl PageDeltaLog {
         if !page.flush_inflight.load(Ordering::Acquire) {
             return None;
         }
-        Some((page.pid_id, page.version, page.min_wal_pos, page.snapshot_page()))
+        Some((
+            page.pid_id,
+            page.version,
+            page.min_wal_pos,
+            page.snapshot_page(self.wal.as_deref()),
+        ))
     }
 
     pub(crate) fn finish_flush(
@@ -231,7 +432,10 @@ impl PageDeltaLog {
                 return;
             }
             if !remaining.is_empty() {
-                let merged = Self::merge_records_prefer_newer(remaining, entry.snapshot_page());
+                let merged = Self::merge_records_prefer_newer(
+                    remaining,
+                    entry.snapshot_page(self.wal.as_deref()),
+                );
                 let old_bytes = entry.buffered_bytes;
                 let current_pid_id = entry.pid_id;
                 entry.replace_with_records(current_pid_id, merged);
@@ -330,7 +534,7 @@ impl PageDeltaLog {
             return false;
         };
         let pid_id = entry.pid_id;
-        let mut records = entry.snapshot_page();
+        let mut records = entry.snapshot_page(self.wal.as_deref());
         let before = records.len();
         records.retain(|(existing_key, _, _, _)| existing_key.as_slice() != key);
         if records.len() == before {
@@ -507,10 +711,14 @@ impl PageDeltaLog {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use std::collections::BTreeMap;
 
     use super::PageDeltaLog;
+    use crate::config::WalConfig;
     use crate::nodes::leaf_node::OpType;
+    use crate::wal::WriteAheadLog;
 
     #[test]
     fn page_delta_log_get_prefers_newest_fragment() {
@@ -533,6 +741,89 @@ mod tests {
             }
             _ => panic!("expected found value"),
         }
+    }
+
+    #[test]
+    fn page_delta_log_can_read_older_values_from_wal_backed_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WriteAheadLog::new(
+            Arc::new(WalConfig::new(dir.path().join("wal"))),
+            None,
+        );
+        let log = PageDeltaLog::new_with_wal(wal);
+        log.append_page_records(
+            7,
+            7,
+            vec![
+                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
+                (b"b".to_vec(), b"old-b".to_vec(), OpType::Insert, 11),
+            ],
+        );
+        log.append_page_records(
+            7,
+            7,
+            vec![(b"c".to_vec(), b"new-c".to_vec(), OpType::Insert, 20)],
+        );
+        log.append_page_records(
+            7,
+            7,
+            vec![(b"d".to_vec(), b"new-d".to_vec(), OpType::Insert, 30)],
+        );
+
+        let stats = log.stats_snapshot();
+        assert!(stats.wal_backed_fragments >= 1);
+        assert!(stats.wal_backed_value_bytes >= b"old-a".len() + b"old-b".len());
+
+        match log.get(7, b"a").expect("a should still be readable") {
+            crate::mem_page_store::MemPageResult::WalRef { .. } => {}
+            other => panic!("expected WAL-backed lookup, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        let page = log.snapshot_page(7).expect("page should materialize");
+        let mut by_key = BTreeMap::new();
+        for (key, value, _, wal_pos) in page {
+            by_key.insert(key, (value, wal_pos));
+        }
+        assert_eq!(by_key.get(b"a".as_slice()).unwrap().0, b"old-a".to_vec());
+        assert_eq!(by_key.get(b"b".as_slice()).unwrap().0, b"old-b".to_vec());
+        assert_eq!(by_key.get(b"c".as_slice()).unwrap().0, b"new-c".to_vec());
+        assert_eq!(by_key.get(b"d".as_slice()).unwrap().0, b"new-d".to_vec());
+    }
+
+    #[test]
+    fn page_delta_log_prunes_shadowed_keys_from_older_fragments() {
+        let log = PageDeltaLog::new();
+        log.append_page_records(
+            13,
+            13,
+            vec![
+                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
+                (b"b".to_vec(), b"keep-b".to_vec(), OpType::Insert, 11),
+            ],
+        );
+        let bytes_after_first = log.total_bytes();
+
+        log.append_page_records(
+            13,
+            13,
+            vec![(b"a".to_vec(), b"new-a".to_vec(), OpType::Insert, 20)],
+        );
+
+        let page = log.snapshot_page(13).expect("page should exist");
+        let mut by_key = BTreeMap::new();
+        for (key, value, _, wal_pos) in page {
+            by_key.insert(key, (value, wal_pos));
+        }
+
+        assert_eq!(by_key.len(), 2);
+        assert_eq!(by_key.get(b"a".as_slice()).unwrap().0, b"new-a".to_vec());
+        assert_eq!(by_key.get(b"b".as_slice()).unwrap().0, b"keep-b".to_vec());
+        assert_eq!(by_key.get(b"a".as_slice()).unwrap().1, 20);
+        assert_eq!(by_key.get(b"b".as_slice()).unwrap().1, 11);
+
+        let expected_bytes = b"a".len() + b"new-a".len() + b"b".len() + b"keep-b".len();
+        assert_eq!(log.total_bytes(), expected_bytes);
+        assert_eq!(bytes_after_first, expected_bytes);
     }
 
     #[test]

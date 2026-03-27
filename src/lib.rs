@@ -42,7 +42,11 @@ pub use error::ConfigError;
 pub use mem_page_store::{MemPageResult, MemPageStore};
 pub use nodes::leaf_node::{LeafReadResult, OpType};
 pub use range_scan::{ScanIter, ScanReturnField};
-pub use tree::{BfTree, LeafInsertResult, ScanIterError, WalMetrics};
+pub use tree::{
+    BfTree, LeafInsertResult, PageDeltaLogPruneStats, PageDeltaLogStats, PointReadHitStats,
+    ScanIterError,
+    WalMetrics,
+};
 pub use wal::WalReader;
 
 #[macro_export]

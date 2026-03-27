@@ -89,6 +89,8 @@ fn tree_insert_read_delete_scan(
                                                 match r {
                                                     crate::MemPageResult::Found(v) =>
                                                         format!("Found({})", v.len()),
+                                                    crate::MemPageResult::WalRef { value_len, .. } =>
+                                                        format!("WalRef({})", value_len),
                                                     crate::MemPageResult::Deleted =>
                                                         "Deleted".into(),
                                                 }
@@ -101,6 +103,8 @@ fn tree_insert_read_delete_scan(
                                         direct.as_ref().map(|r| match r {
                                             crate::MemPageResult::Found(v) =>
                                                 format!("Found({})", v.len()),
+                                            crate::MemPageResult::WalRef { value_len, .. } =>
+                                                format!("WalRef({})", value_len),
                                             crate::MemPageResult::Deleted => "Deleted".into(),
                                         }),
                                         if found.is_empty() {
@@ -634,6 +638,8 @@ fn test_wal_delete_with_large_values() {
                                                 match r {
                                                     crate::MemPageResult::Found(v) =>
                                                         format!("Found({})", v.len()),
+                                                    crate::MemPageResult::WalRef { value_len, .. } =>
+                                                        format!("WalRef({})", value_len),
                                                     crate::MemPageResult::Deleted =>
                                                         "Deleted".to_string(),
                                                 }

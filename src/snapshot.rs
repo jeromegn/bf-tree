@@ -257,6 +257,7 @@ impl BfTree {
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             tombstones: dashmap::DashSet::new(),
             tombstones_maybe_present: AtomicBool::new(false),
+            point_read_hit_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -429,6 +430,7 @@ impl BfTree {
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             tombstones: dashmap::DashSet::new(),
             tombstones_maybe_present: AtomicBool::new(false),
+            point_read_hit_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })

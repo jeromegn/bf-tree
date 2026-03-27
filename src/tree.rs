@@ -32,7 +32,7 @@ use crate::{
         InnerNode, InnerNodeBuilder, LeafNode, PageID, CACHE_LINE_SIZE, DISK_PAGE_SIZE,
         INNER_NODE_SIZE, MAX_KEY_LEN, MAX_LEAF_PAGE_SIZE, MAX_VALUE_LEN,
     },
-    page_delta_log::PageDeltaLog,
+    page_delta_log::{PageDeltaLog, PageDeltaLogPruneWindow, PageDeltaLogStatsSnapshot},
     point_overlay::{PointOverlayEntry, PointOverlayStore},
     range_scan::{ScanIter, ScanIterMut, ScanReturnField},
     sealed_overlay::{SealedOverlayStore, SealedWalRefCandidate},
@@ -347,7 +347,7 @@ impl WalMetrics {
         let evictions = self
             .cb_full_evictions
             .swap(0, std::sync::atomic::Ordering::Relaxed);
-        let eviction_ns = self
+        let _eviction_ns = self
             .cb_full_eviction_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let evict_call_ns = self
@@ -514,7 +514,7 @@ impl WalMetrics {
         };
         let slowest = if slowest_write_total_ns > 0 {
             format!(
-                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} mem={:.1}MB/{} wal_live={:.0}MB flags={}]",
+                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} deferred={:.1}MB/{} wal_live={:.0}MB flags={}]",
                 us(slowest_write_total_ns),
                 us(slowest_write_traverse_ns),
                 us(slowest_write_leaf_ns),
@@ -531,9 +531,28 @@ impl WalMetrics {
         } else {
             "none".to_string()
         };
+        let evict_drop_info = if evict_dropped_records > 0 {
+            format!(" drop={}", evict_dropped_records)
+        } else {
+            String::new()
+        };
+        let deferred_wait_info = if deferred_pressure_wait_loops > 0 {
+            format!(" waits={}", deferred_pressure_wait_loops)
+        } else {
+            String::new()
+        };
+        let pressure_flush_info = if inline_pressure_flush_calls > 0 || inline_pressure_flush_pages > 0
+        {
+            format!(
+                " pressure_flush={}/{}",
+                inline_pressure_flush_calls, inline_pressure_flush_pages
+            )
+        } else {
+            String::new()
+        };
 
         format!(
-            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/bk={:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) mp_upserts={} avg_upsert={:.1}us evict(cb={} avg/call={:.2}/{:.2}ms buf/def/lookup/copy={:.2}/{:.2}/{:.2}/{:.2}ms attempts/zero={}/{} pages={}/{}MB dirty/drop={}/{}) deferred(batch/pages/recs/waits)={}/{}/{}/{} pressure_flush(calls/pages)={}/{} flush(p/r/rq)={}/{}/{} ckpt={} avg_ckpt={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
+            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/bk={:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
             inserts_done,
             appends,
             us(avg(write_total_ns, inserts_done)),
@@ -546,7 +565,6 @@ impl WalMetrics {
             upserts,
             us(avg(upsert_ns, upserts)),
             evictions,
-            ms(avg(eviction_ns, evictions)),
             ms(avg(evict_call_ns, evicts_done)),
             ms(avg(evict_buffer_ns, evicts_done)),
             ms(avg(evict_deferred_ns, evicts_done)),
@@ -557,13 +575,12 @@ impl WalMetrics {
             evict_pages,
             mib(evict_bytes),
             evict_dirty_records,
-            evict_dropped_records,
+            evict_drop_info,
             deferred_drain_batches,
             deferred_drain_pages,
             evict_deferred_upserts,
-            deferred_pressure_wait_loops,
-            inline_pressure_flush_calls,
-            inline_pressure_flush_pages,
+            deferred_wait_info,
+            pressure_flush_info,
             flush_pages,
             flush_records,
             flush_requeued_records,
@@ -734,6 +751,104 @@ impl Drop for ForegroundCheckpointAssistGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PageDeltaLogStats {
+    pub total_bytes: usize,
+    pub total_pages: usize,
+    pub total_fragments: usize,
+    pub stacked_pages: usize,
+    pub max_fragments_per_page: usize,
+    pub max_page_bytes: usize,
+    pub max_page_fragments: usize,
+    pub resident_key_bytes: usize,
+    pub resident_value_bytes: usize,
+    pub wal_backed_value_bytes: usize,
+    pub wal_backed_fragments: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PageDeltaLogPruneStats {
+    pub pruned_bytes: u64,
+    pub pruned_records: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PointReadHitStats {
+    pub point_overlay: u64,
+    pub sealed_overlay: u64,
+    pub page_delta_inline: u64,
+    pub page_delta_wal: u64,
+    pub cb: u64,
+    pub base: u64,
+}
+
+impl PointReadHitStats {
+    pub fn total(&self) -> u64 {
+        self.point_overlay
+            .saturating_add(self.sealed_overlay)
+            .saturating_add(self.page_delta_inline)
+            .saturating_add(self.page_delta_wal)
+            .saturating_add(self.cb)
+            .saturating_add(self.base)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PointReadHitCounters {
+    point_overlay: AtomicU64,
+    sealed_overlay: AtomicU64,
+    page_delta_inline: AtomicU64,
+    page_delta_wal: AtomicU64,
+    cb: AtomicU64,
+    base: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PointReadHitSource {
+    PointOverlay,
+    SealedOverlay,
+    PageDeltaInline,
+    PageDeltaWal,
+    Cb,
+    Base,
+}
+
+impl PointReadHitCounters {
+    fn record(&self, source: PointReadHitSource) {
+        match source {
+            PointReadHitSource::PointOverlay => {
+                self.point_overlay.fetch_add(1, Ordering::Relaxed);
+            }
+            PointReadHitSource::SealedOverlay => {
+                self.sealed_overlay.fetch_add(1, Ordering::Relaxed);
+            }
+            PointReadHitSource::PageDeltaInline => {
+                self.page_delta_inline.fetch_add(1, Ordering::Relaxed);
+            }
+            PointReadHitSource::PageDeltaWal => {
+                self.page_delta_wal.fetch_add(1, Ordering::Relaxed);
+            }
+            PointReadHitSource::Cb => {
+                self.cb.fetch_add(1, Ordering::Relaxed);
+            }
+            PointReadHitSource::Base => {
+                self.base.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn take(&self) -> PointReadHitStats {
+        PointReadHitStats {
+            point_overlay: self.point_overlay.swap(0, Ordering::Relaxed),
+            sealed_overlay: self.sealed_overlay.swap(0, Ordering::Relaxed),
+            page_delta_inline: self.page_delta_inline.swap(0, Ordering::Relaxed),
+            page_delta_wal: self.page_delta_wal.swap(0, Ordering::Relaxed),
+            cb: self.cb.swap(0, Ordering::Relaxed),
+            base: self.base.swap(0, Ordering::Relaxed),
+        }
+    }
+}
+
 /// The bf-tree instance
 pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
@@ -760,6 +875,7 @@ pub struct BfTree {
     /// from being returned. Cleared on re-insert (key is alive again).
     pub(crate) tombstones: dashmap::DashSet<Vec<u8>>,
     pub(crate) tombstones_maybe_present: AtomicBool,
+    pub(crate) point_read_hit_counters: PointReadHitCounters,
     #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
     pub metrics_recorder: Option<Arc<ThreadLocal<UnsafeCell<TlsRecorder>>>>, // Per-tree metrics recorder under "metrics-rt-debug" feature
 }
@@ -1271,6 +1387,7 @@ impl BfTree {
                 foreground_checkpoint_assist_active: AtomicBool::new(false),
                 tombstones: dashmap::DashSet::new(),
                 tombstones_maybe_present: AtomicBool::new(false),
+                point_read_hit_counters: PointReadHitCounters::default(),
                 #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
                 metrics_recorder: Some(Arc::new(ThreadLocal::new())),
             });
@@ -1290,7 +1407,9 @@ impl BfTree {
             None
         };
         let page_delta_log = if use_page_delta_log {
-            Some(PageDeltaLog::new())
+            Some(PageDeltaLog::new_with_wal(
+                wal.as_ref().expect("page mode WAL must exist").clone(),
+            ))
         } else {
             None
         };
@@ -1343,6 +1462,7 @@ impl BfTree {
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             tombstones: dashmap::DashSet::new(),
             tombstones_maybe_present: AtomicBool::new(false),
+            point_read_hit_counters: PointReadHitCounters::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         };
@@ -1424,6 +1544,67 @@ impl BfTree {
                 sealed_pages: 0,
                 sealed_generations: 0,
             })
+        }
+    }
+
+    pub fn page_delta_log_stats(&self) -> Option<PageDeltaLogStats> {
+        self.page_delta_log
+            .as_ref()
+            .map(|page_delta_log| match page_delta_log.stats_snapshot() {
+                PageDeltaLogStatsSnapshot {
+                    total_bytes,
+                    total_pages,
+                    total_fragments,
+                    stacked_pages,
+                    max_fragments_per_page,
+                    max_page_bytes,
+                    max_page_fragments,
+                    resident_key_bytes,
+                    resident_value_bytes,
+                    wal_backed_value_bytes,
+                    wal_backed_fragments,
+                } => PageDeltaLogStats {
+                    total_bytes,
+                    total_pages,
+                    total_fragments,
+                    stacked_pages,
+                    max_fragments_per_page,
+                    max_page_bytes,
+                    max_page_fragments,
+                    resident_key_bytes,
+                    resident_value_bytes,
+                    wal_backed_value_bytes,
+                    wal_backed_fragments,
+                },
+            })
+    }
+
+    pub fn page_delta_log_prune_stats_and_reset(&self) -> Option<PageDeltaLogPruneStats> {
+        self.page_delta_log
+            .as_ref()
+            .map(|page_delta_log| match page_delta_log.take_prune_window() {
+                PageDeltaLogPruneWindow {
+                    pruned_bytes,
+                    pruned_records,
+                } => PageDeltaLogPruneStats {
+                    pruned_bytes,
+                    pruned_records,
+                },
+            })
+    }
+
+    pub fn point_read_hit_stats_and_reset(&self) -> PointReadHitStats {
+        self.point_read_hit_counters.take()
+    }
+
+    fn record_point_read_hit(&self, source: PointReadHitSource) {
+        self.point_read_hit_counters.record(source);
+    }
+
+    fn point_read_hit_source_from_mem_result(mem_result: &MemPageResult) -> PointReadHitSource {
+        match mem_result {
+            MemPageResult::Found(_) | MemPageResult::Deleted => PointReadHitSource::PageDeltaInline,
+            MemPageResult::WalRef { .. } => PointReadHitSource::PageDeltaWal,
         }
     }
 
@@ -5699,6 +5880,35 @@ impl BfTree {
         ))
     }
 
+    fn page_delta_read_result(
+        &self,
+        mem_result: MemPageResult,
+        out_buffer: &mut [u8],
+    ) -> LeafReadResult {
+        match mem_result {
+            MemPageResult::Found(value) => {
+                let len = value.len();
+                out_buffer[..len].copy_from_slice(&value);
+                LeafReadResult::Found(len as u32)
+            }
+            MemPageResult::WalRef {
+                wal_pos,
+                value_offset,
+                value_len,
+            } => {
+                let wal = self
+                    .wal
+                    .as_ref()
+                    .expect("wal-backed page-delta read requires WAL");
+                let len = wal
+                    .read_page_delta_value_blob_at(wal_pos, value_offset, value_len, out_buffer)
+                    .expect("failed to read page-delta value blob from WAL");
+                LeafReadResult::Found(len as u32)
+            }
+            MemPageResult::Deleted => LeafReadResult::Deleted,
+        }
+    }
+
     fn read_inner(
         &self,
         key: &[u8],
@@ -5706,10 +5916,12 @@ impl BfTree {
         aggressive_split: bool,
     ) -> Result<LeafReadResult, TreeError> {
         if let Some(result) = self.point_overlay_read(key, out_buffer) {
+            self.record_point_read_hit(PointReadHitSource::PointOverlay);
             return Ok(result);
         }
 
         if let Some(result) = self.sealed_overlay_hashed_read(key, out_buffer) {
+            self.record_point_read_hit(PointReadHitSource::SealedOverlay);
             return Ok(result);
         }
 
@@ -5730,14 +5942,10 @@ impl BfTree {
 
             if let Some(ref page_delta_log) = self.page_delta_log {
                 if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
-                    let read_result = match mem_result {
-                        MemPageResult::Found(value) => {
-                            let len = value.len();
-                            out_buffer[..len].copy_from_slice(&value);
-                            LeafReadResult::Found(len as u32)
-                        }
-                        MemPageResult::Deleted => LeafReadResult::Deleted,
-                    };
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    let read_result = self.page_delta_read_result(mem_result, out_buffer);
                     self.maybe_compact_page_delta_on_read(page_delta_log, node.as_id() as usize);
                     return Ok(read_result);
                 }
@@ -5745,28 +5953,20 @@ impl BfTree {
 
             if let Some(ref mem_pages) = self.mem_pages {
                 if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
-                    return Ok(match mem_result {
-                        MemPageResult::Found(value) => {
-                            let len = value.len();
-                            out_buffer[..len].copy_from_slice(&value);
-                            LeafReadResult::Found(len as u32)
-                        }
-                        MemPageResult::Deleted => LeafReadResult::Deleted,
-                    });
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    return Ok(self.page_delta_read_result(mem_result, out_buffer));
                 }
             }
         }
 
         if let Some(ref sealed_overlay) = self.sealed_overlay {
             if let Some(overlay_result) = sealed_overlay.get(node.as_id() as usize, key) {
-                return Ok(match overlay_result {
-                    MemPageResult::Found(value) => {
-                        let len = value.len();
-                        out_buffer[..len].copy_from_slice(&value);
-                        LeafReadResult::Found(len as u32)
-                    }
-                    MemPageResult::Deleted => LeafReadResult::Deleted,
-                });
+                self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                    &overlay_result,
+                ));
+                return Ok(self.page_delta_read_result(overlay_result, out_buffer));
             }
         }
 
@@ -5796,12 +5996,16 @@ impl BfTree {
                 if leaf.cache_page_about_to_evict(&self.storage) {
                     let mut x_leaf = match leaf.try_upgrade() {
                         Ok(v) => v,
-                        Err(_) => return Ok(r),
+                        Err(_) => {
+                            self.record_point_read_hit(PointReadHitSource::Cb);
+                            return Ok(r);
+                        }
                     };
                     // we don't care about the result here, because we are in read path, we don't want to block.
                     _ = x_leaf.move_cache_page_to_tail(&self.storage);
                 }
 
+                self.record_point_read_hit(PointReadHitSource::Cb);
                 Ok(r)
             }
 
@@ -5828,14 +6032,10 @@ impl BfTree {
                 // Check mem_pages for delta records from evicted mini pages.
                 if let Some(ref page_delta_log) = self.page_delta_log {
                     if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
-                        let read_result = match mem_result {
-                            MemPageResult::Found(value) => {
-                                let len = value.len();
-                                out_buffer[..len].copy_from_slice(&value);
-                                LeafReadResult::Found(len as u32)
-                            }
-                            MemPageResult::Deleted => LeafReadResult::Deleted,
-                        };
+                        self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                            &mem_result,
+                        ));
+                        let read_result = self.page_delta_read_result(mem_result, out_buffer);
                         self.maybe_compact_page_delta_on_read(
                             page_delta_log,
                             node.as_id() as usize,
@@ -5846,23 +6046,23 @@ impl BfTree {
 
                 if let Some(ref mem_pages) = self.mem_pages {
                     if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
-                        return Ok(match mem_result {
-                            MemPageResult::Found(value) => {
-                                let len = value.len();
-                                out_buffer[..len].copy_from_slice(&value);
-                                LeafReadResult::Found(len as u32)
-                            }
-                            MemPageResult::Deleted => LeafReadResult::Deleted,
-                        });
+                        self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                            &mem_result,
+                        ));
+                        return Ok(self.page_delta_read_result(mem_result, out_buffer));
                     }
                 }
 
                 let v = match r {
                     LeafReadResult::Found(v) => v,
-                    _ => return Ok(r),
+                    _ => {
+                        self.record_point_read_hit(PointReadHitSource::Base);
+                        return Ok(r);
+                    }
                 };
 
                 if parent.is_none() || !self.should_promote_read() {
+                    self.record_point_read_hit(PointReadHitSource::Base);
                     return Ok(r);
                 }
 
@@ -5896,11 +6096,13 @@ impl BfTree {
                     match out {
                         Ok(_) => {
                             counter!(ReadPromotionOk);
+                            self.record_point_read_hit(PointReadHitSource::Base);
                             Ok(r)
                         }
                         Err(TreeError::Locked) => {
                             // We are doing this very optimistically, if contention happens, we just abort and return.
                             counter!(ReadPromotionFailed);
+                            self.record_point_read_hit(PointReadHitSource::Base);
                             Ok(r)
                         }
                         Err(TreeError::CircularBufferFull) => {
@@ -5915,12 +6117,18 @@ impl BfTree {
                     }
                 } else {
                     match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
-                        Ok(_) | Err(TreeError::Locked) => Ok(r),
+                        Ok(_) | Err(TreeError::Locked) => {
+                            self.record_point_read_hit(PointReadHitSource::Base);
+                            Ok(r)
+                        }
                         Err(e) => Err(e),
                     }
                 }
             }
-            ReadResult::None => Ok(LeafReadResult::NotFound),
+            ReadResult::None => {
+                self.record_point_read_hit(PointReadHitSource::Base);
+                Ok(LeafReadResult::NotFound)
+            }
         }
     }
 

@@ -23,6 +23,8 @@ pub(crate) use operations::{LogEntry, WriteOp};
 const NO_LIVE_POS: u64 = 0;
 const MIN_SEGMENT_FILE_SIZE: usize = 1024 * 1024;
 const MAX_SEGMENT_FILE_SIZE: usize = 16 * 1024 * 1024;
+const PAGE_DELTA_VALUE_BLOB_TAG: u8 = 0xFF;
+const PAGE_DELTA_VALUE_BLOB_HEADER_LEN: usize = 9;
 
 pub(crate) trait LogEntryImpl<'a> {
     fn log_size(&self) -> usize;
@@ -514,6 +516,52 @@ impl WriteAheadLog {
         read_entry_from_segment_file(&segment_path, segment_id, offset, segment_len)
     }
 
+    pub(crate) fn read_page_delta_value_blob_at(
+        &self,
+        wal_pos: u64,
+        value_offset: usize,
+        value_len: usize,
+        out_buffer: &mut [u8],
+    ) -> std::io::Result<usize> {
+        let segment_id = wal_segment_id(wal_pos);
+        let offset = wal_offset(wal_pos);
+
+        let (segment_path, segment_len) = {
+            let state = self.state.lock().unwrap();
+            let meta = state.segments.get(&segment_id).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "WAL segment {} not found for wal_pos {}",
+                        segment_id, wal_pos
+                    ),
+                )
+            })?;
+
+            if segment_id == state.active_id {
+                return read_page_delta_value_from_segment_slice(
+                    &state.active_mmap,
+                    offset,
+                    state.active_len,
+                    value_offset,
+                    value_len,
+                    out_buffer,
+                );
+            } else {
+                (meta.path.clone(), meta.len)
+            }
+        };
+
+        read_page_delta_value_from_segment_file(
+            &segment_path,
+            offset,
+            segment_len,
+            value_offset,
+            value_len,
+            out_buffer,
+        )
+    }
+
     pub(crate) fn set_oldest_live_pos(&self, pos: Option<u64>) {
         self.oldest_live_pos
             .store(pos.unwrap_or(NO_LIVE_POS), Ordering::Release);
@@ -845,6 +893,113 @@ fn read_entry_from_data(
     let value = data[key_end..value_end].to_vec();
     let next_wal_pos = encode_wal_pos(segment_id, offset + LogHeader::size() + data.len());
     Ok((key, value, op_type, next_wal_pos))
+}
+
+fn read_page_delta_value_from_segment_slice(
+    segment_data: &[u8],
+    offset: usize,
+    segment_len: usize,
+    value_offset: usize,
+    value_len: usize,
+    out_buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    if offset + LogHeader::size() + PAGE_DELTA_VALUE_BLOB_HEADER_LEN > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL page-delta blob extends past segment end",
+        ));
+    }
+
+    let data_start = offset + LogHeader::size();
+    let header = &segment_data[data_start..data_start + PAGE_DELTA_VALUE_BLOB_HEADER_LEN];
+    let key_len = u16::from_le_bytes(header[0..2].try_into().unwrap());
+    let value_len_field = u16::from_le_bytes(header[2..4].try_into().unwrap());
+    let tag = header[4];
+    let blob_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+
+    if key_len != 0 || value_len_field != 0 || tag != PAGE_DELTA_VALUE_BLOB_TAG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WAL entry is not a page-delta value blob",
+        ));
+    }
+
+    let blob_start = data_start + PAGE_DELTA_VALUE_BLOB_HEADER_LEN;
+    let blob_end = blob_start + blob_len;
+    if blob_end > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL page-delta blob payload extends past segment end",
+        ));
+    }
+    if value_offset + value_len > blob_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WAL page-delta blob read exceeds payload length",
+        ));
+    }
+    if out_buffer.len() < value_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output buffer too small for page-delta blob value",
+        ));
+    }
+
+    let value_start = blob_start + value_offset;
+    let value_end = value_start + value_len;
+    out_buffer[..value_len].copy_from_slice(&segment_data[value_start..value_end]);
+    Ok(value_len)
+}
+
+fn read_page_delta_value_from_segment_file(
+    segment_path: &Path,
+    offset: usize,
+    segment_len: usize,
+    value_offset: usize,
+    value_len: usize,
+    out_buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    if offset + LogHeader::size() + PAGE_DELTA_VALUE_BLOB_HEADER_LEN > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL page-delta blob extends past segment end",
+        ));
+    }
+
+    let mut file = std::fs::OpenOptions::new().read(true).open(segment_path)?;
+    file.seek(SeekFrom::Start((offset + LogHeader::size()) as u64))?;
+    let mut header = [0u8; PAGE_DELTA_VALUE_BLOB_HEADER_LEN];
+    file.read_exact(&mut header)?;
+
+    let key_len = u16::from_le_bytes(header[0..2].try_into().unwrap());
+    let value_len_field = u16::from_le_bytes(header[2..4].try_into().unwrap());
+    let tag = header[4];
+    let blob_len = u32::from_le_bytes(header[5..9].try_into().unwrap()) as usize;
+
+    if key_len != 0 || value_len_field != 0 || tag != PAGE_DELTA_VALUE_BLOB_TAG {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WAL entry is not a page-delta value blob",
+        ));
+    }
+    if value_offset + value_len > blob_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "WAL page-delta blob read exceeds payload length",
+        ));
+    }
+    if out_buffer.len() < value_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "output buffer too small for page-delta blob value",
+        ));
+    }
+
+    file.seek(SeekFrom::Start(
+        (offset + LogHeader::size() + PAGE_DELTA_VALUE_BLOB_HEADER_LEN + value_offset) as u64,
+    ))?;
+    file.read_exact(&mut out_buffer[..value_len])?;
+    Ok(value_len)
 }
 
 fn decode_op_type(value: u8) -> std::io::Result<OpType> {
