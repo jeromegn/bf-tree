@@ -26,7 +26,9 @@ use crate::{
     mem_page_store::{
         MemPageFlushCandidate, MemPageGenerationStats, MemPageResult, MemPageStore, PageFragment,
     },
-    mini_page_op::{upgrade_to_full_page, LeafEntryXLocked, LeafOperations, ReadResult},
+    mini_page_op::{
+        upgrade_to_full_page, LeafEntryXLocked, LeafInsertPathTiming, LeafOperations, ReadResult,
+    },
     nodes::{
         leaf_node::{LeafKVMeta, LeafReadResult, MiniPageNextLevel, OpType},
         InnerNode, InnerNodeBuilder, LeafNode, PageID, CACHE_LINE_SIZE, DISK_PAGE_SIZE,
@@ -45,7 +47,11 @@ use crate::{
     wal::{WriteAheadLog, WriteOp},
     Config, StorageBackend,
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::OnceLock,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 type DeferredEvictPage = (usize, u64, PageFragment);
 
@@ -56,6 +62,10 @@ const DRAIN_SEVERE_RSS_BYTES: usize = 5 * 1024 * 1024 * 1024;
 const DRAIN_ESCALATE_WAL_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const DRAIN_SEVERE_WAL_BYTES: usize = 6 * 1024 * 1024 * 1024;
 const ACTIVE_REPLAY_RECORD_BUDGET: usize = 128;
+const ALLOCATOR_COLLECT_RSS_BYTES: usize = 1536 * 1024 * 1024;
+const ALLOCATOR_COLLECT_PAGE_BACKLOG: usize = 128 * 1024;
+const ALLOCATOR_COLLECT_MIN_INTERVAL_MS: u64 = 1_000;
+const MI_OPTION_PURGE_DELAY: i32 = 14;
 
 fn current_process_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "macos")]
@@ -90,6 +100,80 @@ fn current_process_rss_bytes() -> Option<usize> {
 
     #[allow(unreachable_code)]
     None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy)]
+struct MimallocFns {
+    collect: unsafe extern "C" fn(bool),
+    option_set: Option<unsafe extern "C" fn(i32, libc::c_long)>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn mimalloc_fns() -> Option<MimallocFns> {
+    static MIMALLOC_FNS: OnceLock<Option<MimallocFns>> = OnceLock::new();
+    *MIMALLOC_FNS.get_or_init(|| unsafe {
+        let collect_sym = libc::dlsym(libc::RTLD_DEFAULT, c"mi_collect".as_ptr());
+        if collect_sym.is_null() {
+            return None;
+        }
+        let option_set_sym = libc::dlsym(libc::RTLD_DEFAULT, c"mi_option_set".as_ptr());
+        Some(MimallocFns {
+            collect: std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(bool)>(
+                collect_sym,
+            ),
+            option_set: (!option_set_sym.is_null()).then_some(std::mem::transmute::<
+                *mut libc::c_void,
+                unsafe extern "C" fn(i32, libc::c_long),
+            >(option_set_sym)),
+        })
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn mimalloc_fns() -> Option<()> {
+    None
+}
+
+fn maybe_collect_allocator_for_rss(backlog_pages: usize, backlog_bytes: usize) {
+    let rss_bytes = current_process_rss_bytes().unwrap_or(0);
+    if rss_bytes < ALLOCATOR_COLLECT_RSS_BYTES || backlog_pages < ALLOCATOR_COLLECT_PAGE_BACKLOG {
+        return;
+    }
+    if backlog_bytes.saturating_mul(8) > rss_bytes {
+        return;
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    static LAST_ALLOCATOR_COLLECT_MS: AtomicU64 = AtomicU64::new(0);
+    let last_ms = LAST_ALLOCATOR_COLLECT_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last_ms) < ALLOCATOR_COLLECT_MIN_INTERVAL_MS {
+        return;
+    }
+    if LAST_ALLOCATOR_COLLECT_MS
+        .compare_exchange(last_ms, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if let Some(fns) = mimalloc_fns() {
+        static PURGE_DELAY_CONFIGURED: AtomicBool = AtomicBool::new(false);
+        if !PURGE_DELAY_CONFIGURED.swap(true, Ordering::AcqRel) {
+            if let Some(option_set) = fns.option_set {
+                unsafe {
+                    option_set(MI_OPTION_PURGE_DELAY, 0);
+                }
+            }
+        }
+        unsafe {
+            (fns.collect)(false);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,8 +262,20 @@ pub struct WalMetrics {
     pub write_traverse_max_ns: AtomicU64,
     pub write_leaf_ns: AtomicU64,
     pub write_leaf_max_ns: AtomicU64,
+    pub write_leaf_insert_ns: AtomicU64,
+    pub write_leaf_cleanup_ns: AtomicU64,
+    pub write_leaf_insert_root_base_ns: AtomicU64,
+    pub write_leaf_insert_base_to_cache_ns: AtomicU64,
+    pub write_leaf_insert_cache_direct_ns: AtomicU64,
+    pub write_leaf_insert_cache_upgrade_ns: AtomicU64,
+    pub write_leaf_insert_cache_merge_ns: AtomicU64,
+    pub write_leaf_replay_ns: AtomicU64,
+    pub write_leaf_replay_take_ns: AtomicU64,
+    pub write_leaf_replay_apply_ns: AtomicU64,
     pub write_evict_ns: AtomicU64,
     pub write_evict_max_ns: AtomicU64,
+    pub write_gap_ns: AtomicU64,
+    pub write_gap_max_ns: AtomicU64,
     pub write_backoff_ns: AtomicU64,
     pub write_backoff_max_ns: AtomicU64,
     pub write_with_wal_wait_count: AtomicU64,
@@ -206,6 +302,7 @@ pub struct WalMetrics {
     pub slowest_write_traverse_ns: AtomicU64,
     pub slowest_write_leaf_ns: AtomicU64,
     pub slowest_write_evict_ns: AtomicU64,
+    pub slowest_write_gap_ns: AtomicU64,
     pub slowest_write_backoff_ns: AtomicU64,
     pub slowest_write_wal_wait_ns: AtomicU64,
     pub slowest_write_page_lock_wait_ns: AtomicU64,
@@ -288,8 +385,20 @@ impl WalMetrics {
             write_traverse_max_ns: AtomicU64::new(0),
             write_leaf_ns: AtomicU64::new(0),
             write_leaf_max_ns: AtomicU64::new(0),
+            write_leaf_insert_ns: AtomicU64::new(0),
+            write_leaf_cleanup_ns: AtomicU64::new(0),
+            write_leaf_insert_root_base_ns: AtomicU64::new(0),
+            write_leaf_insert_base_to_cache_ns: AtomicU64::new(0),
+            write_leaf_insert_cache_direct_ns: AtomicU64::new(0),
+            write_leaf_insert_cache_upgrade_ns: AtomicU64::new(0),
+            write_leaf_insert_cache_merge_ns: AtomicU64::new(0),
+            write_leaf_replay_ns: AtomicU64::new(0),
+            write_leaf_replay_take_ns: AtomicU64::new(0),
+            write_leaf_replay_apply_ns: AtomicU64::new(0),
             write_evict_ns: AtomicU64::new(0),
             write_evict_max_ns: AtomicU64::new(0),
+            write_gap_ns: AtomicU64::new(0),
+            write_gap_max_ns: AtomicU64::new(0),
             write_backoff_ns: AtomicU64::new(0),
             write_backoff_max_ns: AtomicU64::new(0),
             write_with_wal_wait_count: AtomicU64::new(0),
@@ -316,6 +425,7 @@ impl WalMetrics {
             slowest_write_traverse_ns: AtomicU64::new(0),
             slowest_write_leaf_ns: AtomicU64::new(0),
             slowest_write_evict_ns: AtomicU64::new(0),
+            slowest_write_gap_ns: AtomicU64::new(0),
             slowest_write_backoff_ns: AtomicU64::new(0),
             slowest_write_wal_wait_ns: AtomicU64::new(0),
             slowest_write_page_lock_wait_ns: AtomicU64::new(0),
@@ -434,8 +544,41 @@ impl WalMetrics {
         let write_leaf_ns = self
             .write_leaf_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_ns = self
+            .write_leaf_insert_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_cleanup_ns = self
+            .write_leaf_cleanup_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_root_base_ns = self
+            .write_leaf_insert_root_base_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_base_to_cache_ns = self
+            .write_leaf_insert_base_to_cache_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_cache_direct_ns = self
+            .write_leaf_insert_cache_direct_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_cache_upgrade_ns = self
+            .write_leaf_insert_cache_upgrade_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_insert_cache_merge_ns = self
+            .write_leaf_insert_cache_merge_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_replay_ns = self
+            .write_leaf_replay_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_replay_take_ns = self
+            .write_leaf_replay_take_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_leaf_replay_apply_ns = self
+            .write_leaf_replay_apply_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
         let write_evict_ns = self
             .write_evict_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_gap_ns = self
+            .write_gap_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let write_backoff_ns = self
             .write_backoff_ns
@@ -457,6 +600,9 @@ impl WalMetrics {
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let slowest_write_evict_ns = self
             .slowest_write_evict_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let slowest_write_gap_ns = self
+            .slowest_write_gap_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let slowest_write_backoff_ns = self
             .slowest_write_backoff_ns
@@ -514,11 +660,12 @@ impl WalMetrics {
         };
         let slowest = if slowest_write_total_ns > 0 {
             format!(
-                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} deferred={:.1}MB/{} wal_live={:.0}MB flags={}]",
+                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} gap={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} deferred={:.1}MB/{} wal_live={:.0}MB flags={}]",
                 us(slowest_write_total_ns),
                 us(slowest_write_traverse_ns),
                 us(slowest_write_leaf_ns),
                 us(slowest_write_evict_ns),
+                us(slowest_write_gap_ns),
                 us(slowest_write_backoff_ns),
                 us(slowest_write_wal_wait_ns),
                 us(slowest_write_page_lock_wait_ns),
@@ -552,14 +699,25 @@ impl WalMetrics {
         };
 
         format!(
-            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/bk={:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
+            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/gap/bk={:.1}/{:.1}/{:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
             inserts_done,
             appends,
             us(avg(write_total_ns, inserts_done)),
             us(write_total_max_ns),
             us(avg(write_leaf_ns, inserts_done)),
             us(avg(write_evict_ns, inserts_done)),
+            us(avg(write_gap_ns, inserts_done)),
             us(avg(write_backoff_ns, inserts_done)),
+            us(avg(write_leaf_insert_ns, inserts_done)),
+            us(avg(write_leaf_cleanup_ns, inserts_done)),
+            us(avg(write_leaf_replay_ns, inserts_done)),
+            us(avg(write_leaf_replay_take_ns, inserts_done)),
+            us(avg(write_leaf_replay_apply_ns, inserts_done)),
+            us(avg(write_leaf_insert_root_base_ns, inserts_done)),
+            us(avg(write_leaf_insert_base_to_cache_ns, inserts_done)),
+            us(avg(write_leaf_insert_cache_direct_ns, inserts_done)),
+            us(avg(write_leaf_insert_cache_upgrade_ns, inserts_done)),
+            us(avg(write_leaf_insert_cache_merge_ns, inserts_done)),
             us(avg(append_ns, appends)),
             us(append_max_ns),
             upserts,
@@ -609,6 +767,12 @@ struct WritePathTiming {
     traverse_ns: u64,
     leaf_ns: u64,
     leaf_insert_ns: u64,
+    leaf_cleanup_ns: u64,
+    leaf_insert_root_base_ns: u64,
+    leaf_insert_base_to_cache_ns: u64,
+    leaf_insert_cache_direct_ns: u64,
+    leaf_insert_cache_upgrade_ns: u64,
+    leaf_insert_cache_merge_ns: u64,
     leaf_replay_ns: u64,
     leaf_replay_take_ns: u64,
     leaf_replay_apply_ns: u64,
@@ -2257,8 +2421,62 @@ impl BfTree {
             .write_leaf_ns
             .fetch_add(timing.leaf_ns, std::sync::atomic::Ordering::Relaxed);
         self.wal_metrics
+            .write_leaf_insert_ns
+            .fetch_add(timing.leaf_insert_ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics
+            .write_leaf_cleanup_ns
+            .fetch_add(timing.leaf_cleanup_ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics
+            .write_leaf_insert_root_base_ns
+            .fetch_add(
+                timing.leaf_insert_root_base_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_insert_base_to_cache_ns
+            .fetch_add(
+                timing.leaf_insert_base_to_cache_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_insert_cache_direct_ns
+            .fetch_add(
+                timing.leaf_insert_cache_direct_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_insert_cache_upgrade_ns
+            .fetch_add(
+                timing.leaf_insert_cache_upgrade_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_insert_cache_merge_ns
+            .fetch_add(
+                timing.leaf_insert_cache_merge_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_replay_ns
+            .fetch_add(timing.leaf_replay_ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics
+            .write_leaf_replay_take_ns
+            .fetch_add(
+                timing.leaf_replay_take_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
+            .write_leaf_replay_apply_ns
+            .fetch_add(
+                timing.leaf_replay_apply_ns,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        self.wal_metrics
             .write_evict_ns
             .fetch_add(timing.evict_ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics
+            .write_gap_ns
+            .fetch_add(timing.attempt_gap_ns, std::sync::atomic::Ordering::Relaxed);
         self.wal_metrics
             .write_backoff_ns
             .fetch_add(timing.backoff_ns, std::sync::atomic::Ordering::Relaxed);
@@ -2399,6 +2617,9 @@ impl BfTree {
                             .slowest_write_evict_ns
                             .store(timing.evict_ns, std::sync::atomic::Ordering::Relaxed);
                         self.wal_metrics
+                            .slowest_write_gap_ns
+                            .store(timing.attempt_gap_ns, std::sync::atomic::Ordering::Relaxed);
+                        self.wal_metrics
                             .slowest_write_backoff_ns
                             .store(timing.backoff_ns, std::sync::atomic::Ordering::Relaxed);
                         self.wal_metrics
@@ -2434,6 +2655,7 @@ impl BfTree {
         update_metric_max(&self.wal_metrics.write_traverse_max_ns, timing.traverse_ns);
         update_metric_max(&self.wal_metrics.write_leaf_max_ns, timing.leaf_ns);
         update_metric_max(&self.wal_metrics.write_evict_max_ns, timing.evict_ns);
+        update_metric_max(&self.wal_metrics.write_gap_max_ns, timing.attempt_gap_ns);
         update_metric_max(&self.wal_metrics.write_backoff_max_ns, timing.backoff_ns);
         self.wal_metrics
             .insert_completed
@@ -2476,7 +2698,7 @@ impl BfTree {
             .saturating_sub(timing.evict_pressure_flush_ns)
             .saturating_sub(timing.evict_pressure_wait_ns);
         eprintln!(
-            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} wal_append={:.1}us wal_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
+            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} wal_append={:.1}us wal_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
             to_us(total_ns),
             to_us(threshold_ns),
             key_len,
@@ -2493,9 +2715,15 @@ impl BfTree {
             to_us(timing.traverse_ns),
             to_us(timing.leaf_ns),
             to_us(timing.leaf_insert_ns),
+            to_us(timing.leaf_cleanup_ns),
             to_us(timing.leaf_replay_ns),
             to_us(timing.leaf_replay_take_ns),
             to_us(timing.leaf_replay_apply_ns),
+            to_us(timing.leaf_insert_root_base_ns),
+            to_us(timing.leaf_insert_base_to_cache_ns),
+            to_us(timing.leaf_insert_cache_direct_ns),
+            to_us(timing.leaf_insert_cache_upgrade_ns),
+            to_us(timing.leaf_insert_cache_merge_ns),
             to_us(timing.evict_ns),
             to_us(timing.evict_buffer_ns),
             to_us(timing.evict_deferred_ns),
@@ -3213,8 +3441,8 @@ impl BfTree {
                 // Track page location before insert to detect merges.
                 let loc_before = leaf_entry.get_page_location().clone();
                 let t_leaf_insert = std::time::Instant::now();
-
-                leaf_entry.insert(
+                let mut leaf_insert_path = LeafInsertPathTiming::default();
+                let leaf_insert_result = leaf_entry.insert(
                     write_op.key,
                     write_op.value,
                     parent,
@@ -3227,12 +3455,31 @@ impl BfTree {
                     &self.write_load_full_page,
                     &self.cache_only,
                     &self.mini_page_size_classes,
+                    Some(&mut leaf_insert_path),
                     Some(&self.wal_metrics),
-                )?;
+                );
                 timing.leaf_insert_ns = timing
                     .leaf_insert_ns
                     .saturating_add(t_leaf_insert.elapsed().as_nanos() as u64);
+                timing.leaf_insert_root_base_ns = timing
+                    .leaf_insert_root_base_ns
+                    .saturating_add(leaf_insert_path.root_base_ns);
+                timing.leaf_insert_base_to_cache_ns = timing
+                    .leaf_insert_base_to_cache_ns
+                    .saturating_add(leaf_insert_path.base_to_cache_ns);
+                timing.leaf_insert_cache_direct_ns = timing
+                    .leaf_insert_cache_direct_ns
+                    .saturating_add(leaf_insert_path.cache_direct_ns);
+                timing.leaf_insert_cache_upgrade_ns = timing
+                    .leaf_insert_cache_upgrade_ns
+                    .saturating_add(leaf_insert_path.cache_upgrade_ns);
+                timing.leaf_insert_cache_merge_ns = timing
+                    .leaf_insert_cache_merge_ns
+                    .saturating_add(leaf_insert_path.cache_merge_ns);
+                leaf_insert_result?;
 
+                let t_leaf_cleanup = std::time::Instant::now();
+                let mut merged = false;
                 if has_wal {
                     if let Some(ref mem_pages) = self.mem_pages {
                         let _ = mem_pages.remove_key(pid.as_id() as usize, write_op.key);
@@ -3243,25 +3490,28 @@ impl BfTree {
                     if let Some(ref sealed_overlay) = self.sealed_overlay {
                         let _ = sealed_overlay.remove_key(pid.as_id() as usize, write_op.key);
                     }
-                }
-
-                if self.wal.is_none() && leaf_entry.cache_page_about_to_evict(&self.storage) {
-                    _ = leaf_entry.move_cache_page_to_tail(&self.storage);
-                }
-
-                // After insert, if the page location changed (Mini→different Mini
-                // or Base→Mini), a merge happened and the base page on disk is
-                // up-to-date. Remove stale mem_pages entries for this page.
-                if has_wal {
                     let loc_after = leaf_entry.get_page_location();
-                    let merged = match (&loc_before, loc_after) {
+                    merged = match (&loc_before, loc_after) {
                         (PageLocation::Mini(before), PageLocation::Mini(after)) => {
                             *before != *after
                         }
                         (PageLocation::Base(_), PageLocation::Mini(_)) => true,
                         _ => false,
                     };
-                    if merged && !defer_mem_page_replay {
+                }
+
+                if self.wal.is_none() && leaf_entry.cache_page_about_to_evict(&self.storage) {
+                    _ = leaf_entry.move_cache_page_to_tail(&self.storage);
+                }
+                timing.leaf_cleanup_ns = timing
+                    .leaf_cleanup_ns
+                    .saturating_add(t_leaf_cleanup.elapsed().as_nanos() as u64);
+
+                // After insert, if the page location changed (Mini→different Mini
+                // or Base→Mini), a merge happened and the base page on disk is
+                // up-to-date. Remove stale mem_pages entries for this page.
+                if has_wal && merged {
+                    if !defer_mem_page_replay {
                         if let Some(ref mem_pages) = self.mem_pages {
                             let t_replay = std::time::Instant::now();
                             // Merge only the active mem_pages entries into the
@@ -5181,6 +5431,10 @@ impl BfTree {
             }
         }
 
+        if total_flushed > 0 {
+            maybe_collect_allocator_for_rss(backlog_pages, backlog_bytes);
+        }
+
         (total_flushed, passes_ran)
     }
 
@@ -6090,6 +6344,7 @@ impl BfTree {
                         &self.write_load_full_page,
                         &self.cache_only,
                         &self.mini_page_size_classes,
+                        None,
                         None,
                     );
 

@@ -5,8 +5,10 @@ use std::{cell::UnsafeCell, mem::MaybeUninit};
 
 use crate::sync::{Mutex, MutexGuard};
 
-// we support at most 128 batches, which is 128M pages.
-const MAX_BATCHES: usize = 128;
+// Keep batch allocations modest so the page table grows with the actual leaf count
+// instead of precommitting very large slabs. We preserve roughly the old maximum
+// page capacity by allowing more lazy-initialized batches.
+const MAX_BATCHES: usize = 1024;
 
 struct RecordBatch<T> {
     data: Vec<MaybeUninit<T>>,
@@ -73,7 +75,7 @@ impl<T> Drop for MappingTable<T> {
     }
 }
 
-const DEFAULT_RECORD_PER_BATCH: usize = 1024 * 1024;
+const DEFAULT_RECORD_PER_BATCH: usize = 128 * 1024;
 
 impl<T> MappingTable<T> {
     pub fn new(record_per_batch: usize) -> Self {

@@ -34,6 +34,15 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct LeafInsertPathTiming {
+    pub(crate) root_base_ns: u64,
+    pub(crate) base_to_cache_ns: u64,
+    pub(crate) cache_direct_ns: u64,
+    pub(crate) cache_upgrade_ns: u64,
+    pub(crate) cache_merge_ns: u64,
+}
+
 struct TmpBuffer {
     is_dirty: bool,
     size: usize, // Equals to leaf base page size
@@ -494,11 +503,13 @@ impl<'a> LeafEntryXLocked<'a> {
         write_load_full_page: &bool,
         cache_only: &bool,
         mini_page_size_classes: &[usize],
+        mut leaf_timing: Option<&mut LeafInsertPathTiming>,
         restart_metrics: Option<&WalMetrics>,
     ) -> Result<(), TreeError> {
         let page_loc = self.raw_guard.deref().clone();
         match page_loc {
             PageLocation::Base(offset) => {
+                let t_branch = std::time::Instant::now();
                 if *cache_only {
                     panic!("Insertion to a base page detected in cache-only mode");
                 }
@@ -513,6 +524,11 @@ impl<'a> LeafEntryXLocked<'a> {
                     );
                     if !success {
                         self.load_base_page_mut().set_split_flag();
+                        if let Some(timing) = leaf_timing.as_mut() {
+                            timing.root_base_ns = timing
+                                .root_base_ns
+                                .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                        }
                         if let Some(metrics) = restart_metrics {
                             metrics
                                 .write_root_base_split_restarts
@@ -520,6 +536,11 @@ impl<'a> LeafEntryXLocked<'a> {
                         }
                         return Err(TreeError::NeedRestart);
                     } else {
+                        if let Some(timing) = leaf_timing.as_mut() {
+                            timing.root_base_ns = timing
+                                .root_base_ns
+                                .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                        }
                         return Ok(());
                     }
                 }
@@ -553,9 +574,15 @@ impl<'a> LeafEntryXLocked<'a> {
                     base_id = self.pid.raw(),
                     "finished creating mini page for base"
                 );
+                if let Some(timing) = leaf_timing.as_mut() {
+                    timing.base_to_cache_ns = timing
+                        .base_to_cache_ns
+                        .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                }
                 Ok(())
             }
             PageLocation::Full(ptr) => {
+                let t_branch = std::time::Instant::now();
                 if *cache_only {
                     panic!("Insertion to a full page detected in cache-only mode");
                 }
@@ -565,10 +592,20 @@ impl<'a> LeafEntryXLocked<'a> {
                 let insert_success =
                     mini_page.insert(key, value, op_type, storage.config.max_fence_len);
                 if insert_success {
+                    if let Some(timing) = leaf_timing.as_mut() {
+                        timing.cache_direct_ns = timing
+                            .cache_direct_ns
+                            .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                    }
                     return Ok(());
                 }
 
                 self.merge_full_page_and_dealloc(mini_page, storage)?;
+                if let Some(timing) = leaf_timing.as_mut() {
+                    timing.cache_merge_ns = timing
+                        .cache_merge_ns
+                        .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                }
 
                 counter!(InsertMergeFullPage);
                 if let Some(metrics) = restart_metrics {
@@ -581,6 +618,7 @@ impl<'a> LeafEntryXLocked<'a> {
             }
 
             PageLocation::Mini(ptr) => {
+                let t_branch = std::time::Instant::now();
                 // Root leaf node does not have a corresponding mini-page
                 // In cache-only mode, root leaf page is a mini-page
                 // Unlike other leaf nodes, root leaf node's split is done through
@@ -604,6 +642,11 @@ impl<'a> LeafEntryXLocked<'a> {
                             }
                             return Err(TreeError::NeedRestart);
                         } else {
+                            if let Some(timing) = leaf_timing.as_mut() {
+                                timing.cache_direct_ns = timing
+                                    .cache_direct_ns
+                                    .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                            }
                             return Ok(());
                         }
                     }
@@ -620,6 +663,11 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 if insert_success {
                     counter!(InsertToMiniPageSuccess);
+                    if let Some(timing) = leaf_timing.as_mut() {
+                        timing.cache_direct_ns = timing
+                            .cache_direct_ns
+                            .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                    }
                     return Ok(());
                 }
 
@@ -663,6 +711,11 @@ impl<'a> LeafEntryXLocked<'a> {
 
                         counter!(InsertMiniPageUpgraded);
                         assert!(rt);
+                        if let Some(timing) = leaf_timing.as_mut() {
+                            timing.cache_upgrade_ns = timing
+                                .cache_upgrade_ns
+                                .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                        }
                         Ok(())
                     }
                     None => {
@@ -692,6 +745,11 @@ impl<'a> LeafEntryXLocked<'a> {
 
                             if insert_success {
                                 counter!(InsertToMiniPageSuccess);
+                                if let Some(timing) = leaf_timing.as_mut() {
+                                    timing.cache_direct_ns = timing
+                                        .cache_direct_ns
+                                        .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                                }
                                 return Ok(());
                             }
 
@@ -773,6 +831,13 @@ impl<'a> LeafEntryXLocked<'a> {
                                         debug_assert!(
                                             sibling_page.meta.meta_count_with_fence() > 0
                                         );
+                                        if let Some(timing) = leaf_timing.as_mut() {
+                                            timing.cache_merge_ns = timing
+                                                .cache_merge_ns
+                                                .saturating_add(
+                                                    t_branch.elapsed().as_nanos() as u64,
+                                                );
+                                        }
                                         return Ok(());
                                     }
                                     _ => {
@@ -829,6 +894,11 @@ impl<'a> LeafEntryXLocked<'a> {
                                     counter!(UpgradeToFullPage);
                                 }
                             }
+                        }
+                        if let Some(timing) = leaf_timing.as_mut() {
+                            timing.cache_merge_ns = timing
+                                .cache_merge_ns
+                                .saturating_add(t_branch.elapsed().as_nanos() as u64);
                         }
                         if let Some(metrics) = restart_metrics {
                             metrics

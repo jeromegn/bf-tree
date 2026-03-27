@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -27,9 +27,104 @@ struct OldestIndexEntry {
     version: u64,
 }
 
+enum PageFragmentList {
+    Empty,
+    One([PageFragment; 1]),
+    Two([PageFragment; 2]),
+    Many(Vec<PageFragment>),
+}
+
+impl PageFragmentList {
+    fn new(fragment: PageFragment) -> Self {
+        Self::One([fragment])
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Two(_) => 2,
+            Self::Many(fragments) => fragments.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn as_slice(&self) -> &[PageFragment] {
+        match self {
+            Self::Empty => &[],
+            Self::One(fragments) => &fragments[..],
+            Self::Two(fragments) => &fragments[..],
+            Self::Many(fragments) => fragments.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [PageFragment] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(fragments) => &mut fragments[..],
+            Self::Two(fragments) => &mut fragments[..],
+            Self::Many(fragments) => fragments.as_mut_slice(),
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    fn push_back(&mut self, fragment: PageFragment) {
+        let next = match std::mem::replace(self, Self::Empty) {
+            Self::Empty => Self::One([fragment]),
+            Self::One([first]) => Self::Two([first, fragment]),
+            Self::Two([first, second]) => Self::Many(vec![first, second, fragment]),
+            Self::Many(mut fragments) => {
+                fragments.push(fragment);
+                Self::Many(fragments)
+            }
+        };
+        *self = next;
+    }
+
+    fn from_iter<I>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = PageFragment>,
+    {
+        let mut iter = iter.into_iter();
+        match (iter.next(), iter.next(), iter.next()) {
+            (None, _, _) => Self::Empty,
+            (Some(first), None, _) => Self::One([first]),
+            (Some(first), Some(second), None) => Self::Two([first, second]),
+            (Some(first), Some(second), Some(third)) => {
+                let mut fragments = Vec::with_capacity(4);
+                fragments.push(first);
+                fragments.push(second);
+                fragments.push(third);
+                fragments.extend(iter);
+                Self::Many(fragments)
+            }
+        }
+    }
+
+    fn retain_non_empty(&mut self) {
+        let old = std::mem::replace(self, Self::Empty);
+        *self = Self::from_iter(old.into_vec().into_iter().filter(|fragment| !fragment.is_empty()));
+    }
+
+    fn into_vec(self) -> Vec<PageFragment> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One([fragment]) => vec![fragment],
+            Self::Two([first, second]) => vec![first, second],
+            Self::Many(fragments) => fragments,
+        }
+    }
+}
+
 struct PageDeltaChain {
     pid_id: u64,
-    fragments: VecDeque<PageFragment>,
+    fragments: PageFragmentList,
     buffered_bytes: usize,
     min_wal_pos: u64,
     version: u64,
@@ -70,11 +165,9 @@ impl PageDeltaChain {
     fn new(pid_id: u64, fragment: PageFragment) -> Self {
         let buffered_bytes = fragment.buffered_bytes();
         let min_wal_pos = fragment.min_wal_pos();
-        let mut fragments = VecDeque::new();
-        fragments.push_back(fragment);
         Self {
             pid_id,
-            fragments,
+            fragments: PageFragmentList::new(fragment),
             buffered_bytes,
             min_wal_pos,
             version: 0,
@@ -129,7 +222,7 @@ impl PageDeltaChain {
     }
 
     fn get(&self, key: &[u8]) -> Option<MemPageResult> {
-        for fragment in self.fragments.iter().rev() {
+        for fragment in self.fragments.as_slice().iter().rev() {
             if let Some(result) = fragment.get(key) {
                 return Some(result);
             }
@@ -139,7 +232,7 @@ impl PageDeltaChain {
 
     fn snapshot_page(&self, wal: Option<&WriteAheadLog>) -> PageRecords {
         let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
-        for fragment in &self.fragments {
+        for fragment in self.fragments.as_slice() {
             for (key, value, op_type, wal_pos) in fragment.materialize_records(wal) {
                 merged.insert(key, (value, op_type, wal_pos));
             }
@@ -157,6 +250,7 @@ impl PageDeltaChain {
     fn recompute_min_wal_pos(&mut self) {
         self.min_wal_pos = self
             .fragments
+            .as_slice()
             .iter()
             .map(PageFragment::min_wal_pos)
             .min()
@@ -166,6 +260,7 @@ impl PageDeltaChain {
     fn recompute_buffered_bytes(&mut self) {
         self.buffered_bytes = self
             .fragments
+            .as_slice()
             .iter()
             .map(PageFragment::buffered_bytes)
             .sum();
@@ -181,7 +276,7 @@ impl PageDeltaChain {
 
         let newest_index = self.fragments.len() - 1;
         let mut pruned = PageFragmentPrune::default();
-        for (idx, fragment) in self.fragments.iter_mut().enumerate() {
+        for (idx, fragment) in self.fragments.as_mut_slice().iter_mut().enumerate() {
             if idx == newest_index {
                 continue;
             }
@@ -196,7 +291,7 @@ impl PageDeltaChain {
         self.buffered_bytes = self
             .buffered_bytes
             .saturating_sub(pruned.removed_bytes);
-        self.fragments.retain(|fragment| !fragment.is_empty());
+        self.fragments.retain_non_empty();
         pruned
     }
 
@@ -211,7 +306,7 @@ impl PageDeltaChain {
             .fragments
             .len()
             .saturating_sub(Self::INLINE_FRAGMENT_WINDOW);
-        for (idx, fragment) in self.fragments.iter_mut().enumerate() {
+        for (idx, fragment) in self.fragments.as_mut_slice().iter_mut().enumerate() {
             if idx >= inline_start {
                 continue;
             }
@@ -286,7 +381,7 @@ impl PageDeltaLog {
             {
                 snapshot.max_page_fragments = fragment_count;
             }
-            for fragment in &chain.fragments {
+            for fragment in chain.fragments.as_slice() {
                 snapshot.resident_key_bytes = snapshot
                     .resident_key_bytes
                     .saturating_add(fragment.key_bytes());

@@ -315,17 +315,34 @@ impl PageFragment {
         let old_record_count = self.records.len();
         let old_min_wal_pos = self.min_wal_pos;
 
-        let old_inline_values = match &self.value_backing {
-            PageFragmentValueBacking::Inline(value_buffer) => Some(value_buffer.clone()),
+        let inline_values = match &self.value_backing {
+            PageFragmentValueBacking::Inline(value_buffer) => Some(value_buffer.as_slice()),
             PageFragmentValueBacking::WalBlob { .. } => None,
         };
 
-        let mut kept_records = Vec::with_capacity(self.records.len());
-        let mut key_buffer = Vec::with_capacity(self.key_buffer.len());
-        let mut inline_value_buffer =
-            old_inline_values.as_ref().map(|buf| Vec::with_capacity(buf.len()));
+        let mut kept_record_count = 0usize;
+        let mut kept_key_bytes = 0usize;
+        let mut kept_value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
-        let mut value_bytes = 0usize;
+        for record in &self.records {
+            let key = record.key(&self.key_buffer);
+            if shadowed.contains(key) {
+                continue;
+            }
+            kept_record_count += 1;
+            kept_key_bytes += key.len();
+            kept_value_bytes += record.value_len as usize;
+            min_wal_pos = min_wal_pos.min(record.wal_pos);
+        }
+
+        if kept_record_count == self.records.len() {
+            return PageFragmentPrune::default();
+        }
+
+        let mut kept_records = Vec::with_capacity(kept_record_count);
+        let mut key_buffer = Vec::with_capacity(kept_key_bytes);
+        let mut inline_value_buffer =
+            inline_values.map(|_| Vec::with_capacity(kept_value_bytes));
         let mut next_value_offset = 0u32;
 
         for record in &self.records {
@@ -337,9 +354,8 @@ impl PageFragment {
             let key_offset = key_buffer.len() as u32;
             key_buffer.extend_from_slice(key);
             let value_offset = next_value_offset;
-            let value_len = record.value_len as usize;
             if let (Some(old_values), Some(new_values)) =
-                (old_inline_values.as_ref(), inline_value_buffer.as_mut())
+                (inline_values, inline_value_buffer.as_mut())
             {
                 new_values.extend_from_slice(record.value(old_values));
             }
@@ -351,18 +367,12 @@ impl PageFragment {
                 op_type: record.op_type,
                 wal_pos: record.wal_pos,
             });
-            min_wal_pos = min_wal_pos.min(record.wal_pos);
-            value_bytes += value_len;
             next_value_offset = next_value_offset.saturating_add(record.value_len);
-        }
-
-        if kept_records.len() == self.records.len() {
-            return PageFragmentPrune::default();
         }
 
         self.records = kept_records;
         self.key_buffer = key_buffer;
-        self.value_bytes = value_bytes;
+        self.value_bytes = kept_value_bytes;
         match (&mut self.value_backing, inline_value_buffer) {
             (PageFragmentValueBacking::Inline(old_value_buffer), Some(value_buffer)) => {
                 *old_value_buffer = value_buffer;
@@ -3135,5 +3145,38 @@ mod tests {
             store.try_seal_active_generation_immediate(),
             "immediate sealing should succeed once reservations clear"
         );
+    }
+
+    #[test]
+    fn test_page_fragment_prune_shadowed_rebuilds_to_survivor_size() {
+        let mut fragment = PageFragment::from_page_records(vec![
+            (b"a".to_vec(), vec![1; 4096], OpType::Insert, 10),
+            (b"b".to_vec(), b"keep".to_vec(), OpType::Insert, 11),
+        ])
+        .expect("fragment should exist");
+
+        let before_key_capacity = fragment.key_buffer.capacity();
+        let before_value_capacity = match &fragment.value_backing {
+            PageFragmentValueBacking::Inline(values) => values.capacity(),
+            PageFragmentValueBacking::WalBlob { .. } => unreachable!(),
+        };
+
+        let shadowed = HashSet::from([b"a".to_vec()]);
+        let pruned = fragment.prune_shadowed(&shadowed);
+
+        assert_eq!(pruned.removed_records, 1);
+        assert_eq!(fragment.records.len(), 1);
+        assert_eq!(fragment.key_buffer, b"b".to_vec());
+        match &fragment.value_backing {
+            PageFragmentValueBacking::Inline(values) => {
+                assert_eq!(values.as_slice(), b"keep");
+                assert_eq!(values.capacity(), values.len());
+                assert!(values.capacity() < before_value_capacity);
+            }
+            PageFragmentValueBacking::WalBlob { .. } => unreachable!(),
+        }
+        assert_eq!(fragment.key_buffer.capacity(), fragment.key_buffer.len());
+        assert!(fragment.key_buffer.capacity() < before_key_capacity);
+        assert_eq!(fragment.buffered_bytes, b"b".len() + b"keep".len());
     }
 }
