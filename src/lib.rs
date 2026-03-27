@@ -2,11 +2,16 @@
 // Licensed under the MIT license.
 
 #![doc = include_str!("../README.md")]
+mod bench;
 pub mod circular_buffer;
 mod config;
 mod error;
 mod fs;
 mod nodes;
+mod point_overlay;
+mod page_delta_log;
+mod packed_generation;
+mod sealed_overlay;
 mod wal;
 
 #[cfg(any(
@@ -17,8 +22,8 @@ mod wal;
 ))]
 pub mod metric;
 
-mod mini_page_op;
 pub mod mem_page_store;
+mod mini_page_op;
 mod range_scan;
 mod storage;
 pub(crate) mod sync;
@@ -30,6 +35,8 @@ mod snapshot;
 mod tree;
 mod utils;
 
+#[doc(hidden)]
+pub use bench::WalAppendBench;
 pub use config::{Config, StorageBackend, WalConfig};
 pub use error::ConfigError;
 pub use mem_page_store::{MemPageResult, MemPageStore};

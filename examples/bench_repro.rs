@@ -19,7 +19,7 @@ fn main() {
     let wal_path = dir.path().join("bf_tree_wal");
     let mut wal_config = WalConfig::new(wal_path.to_str().unwrap());
     wal_config.segment_size(64 * 1024 * 1024); // 64 MiB
-    // flush_interval left at default (1ms) — same as benchmark with the line commented out
+                                               // flush_interval left at default (1ms) — same as benchmark with the line commented out
     config.enable_write_ahead_log(Arc::new(wal_config));
     config.evict_target_size(64 * 1024); // 64KB for high-concurrency
 

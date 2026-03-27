@@ -147,8 +147,6 @@ impl BfTree {
     /// Save tree metadata to a file for fast reopening.
     /// Called during persist() to enable restart without full WAL replay.
     pub(crate) fn save_metadata(&self, path: &Path) {
-        use std::collections::VecDeque;
-
         let root_page_id = self.root_page_id.load(std::sync::atomic::Ordering::Acquire);
 
         let wal_safe_cursor = self
@@ -177,7 +175,10 @@ impl BfTree {
             }
         }
         if skipped_non_base > 0 {
-            eprintln!("bf-tree: WARNING — {} pages still in CB during metadata save (data in WAL)", skipped_non_base);
+            eprintln!(
+                "bf-tree: WARNING — {} pages still in CB during metadata save (data in WAL)",
+                skipped_non_base
+            );
         }
 
         // Collect inner nodes via BFS traversal.
@@ -203,9 +204,13 @@ impl BfTree {
             inner_nodes,
         };
 
-        eprintln!("bf-tree: saving metadata — {} leaf pages, {} inner nodes, root=0x{:x}, wal_cursor={}",
-            metadata.leaf_mappings.len(), metadata.inner_nodes.len(),
-            metadata.root_page_id, metadata.wal_safe_cursor);
+        eprintln!(
+            "bf-tree: saving metadata — {} leaf pages, {} inner nodes, root=0x{:x}, wal_cursor={}",
+            metadata.leaf_mappings.len(),
+            metadata.inner_nodes.len(),
+            metadata.root_page_id,
+            metadata.wal_safe_cursor
+        );
         if let Err(e) = metadata.write_to_file(path) {
             eprintln!("bf-tree: failed to write metadata: {}", e);
         }

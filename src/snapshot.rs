@@ -23,7 +23,7 @@ use crate::{
     nodes::{InnerNode, InnerNodeBuilder, PageID, DISK_PAGE_SIZE, INNER_NODE_SIZE},
     range_scan::ScanReturnField,
     storage::{make_vfs, LeafStorage, PageLocation, PageTable},
-    sync::atomic::AtomicU64,
+    sync::atomic::{AtomicBool, AtomicU64},
     tree::eviction_callback,
     utils::{inner_lock::ReadGuard, BfsVisitor, NodeInfo},
     wal::{LogEntry, LogEntryImpl, WriteAheadLog},
@@ -133,10 +133,11 @@ impl BfTree {
 
         let config = Arc::new(bf_tree_config);
 
+        let wal_metrics = Arc::new(crate::tree::WalMetrics::new());
         let wal = config
             .write_ahead_log
             .as_ref()
-            .map(|s| WriteAheadLog::new(s.clone()));
+            .map(|s| WriteAheadLog::new(s.clone(), Some(wal_metrics.clone())));
 
         let vfs = make_vfs(&config.storage_backend, &config.file_path);
 
@@ -209,23 +210,53 @@ impl BfTree {
             config.max_fence_len,
             config.cache_only,
         );
-        let mem_pages = if wal.is_some() {
+        let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
+        let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
         } else {
             None
         };
+        let page_delta_log = if use_page_delta_log {
+            Some(crate::page_delta_log::PageDeltaLog::new())
+        } else {
+            None
+        };
+        let sealed_overlay =
+            if wal.is_some() && (config.seal_mem_page_overlay || config.point_wal_overlay) {
+                Some(crate::sealed_overlay::SealedOverlayStore::new())
+            } else {
+                None
+            };
+        let point_overlay = if wal.is_some() {
+            Some(crate::point_overlay::PointOverlayStore::new())
+        } else {
+            None
+        };
+        let point_overlay_enabled = AtomicBool::new(wal.is_some() && config.point_wal_overlay);
+        let point_overlay_materialize_cursor =
+            AtomicU64::new(wal.as_ref().map(|wal| wal.current_wal_pos()).unwrap_or(0));
         Ok(BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
             mem_pages,
+            page_delta_log,
+            sealed_overlay,
+            point_overlay,
+            point_overlay_enabled,
+            point_overlay_materialize_cursor,
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
             config,
-            wal_metrics: crate::tree::WalMetrics::new(),
+            wal_metrics,
+            foreground_evict_active: AtomicBool::new(false),
+            foreground_evict_epoch: AtomicU64::new(0),
+            foreground_evict_wait: crate::tree::ForegroundEvictWait::new(),
+            foreground_checkpoint_assist_active: AtomicBool::new(false),
             tombstones: dashmap::DashSet::new(),
+            tombstones_maybe_present: AtomicBool::new(false),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -238,6 +269,7 @@ impl BfTree {
         bf_tree_config: Config,
         wal: Option<Arc<WriteAheadLog>>,
         buffer_ptr: Option<*mut u8>,
+        wal_metrics: Arc<crate::tree::WalMetrics>,
     ) -> Result<Self, ConfigError> {
         if !bf_tree_config.file_path.exists() {
             return Err(ConfigError::General("DB file does not exist".to_string()));
@@ -251,13 +283,17 @@ impl BfTree {
         #[cfg(unix)]
         {
             if reader.read_at(&mut metadata, 0).is_err() {
-                return Err(ConfigError::General("Failed to read snapshot header".to_string()));
+                return Err(ConfigError::General(
+                    "Failed to read snapshot header".to_string(),
+                ));
             }
         }
         #[cfg(windows)]
         {
             if reader.seek_read(&mut metadata, 0).is_err() {
-                return Err(ConfigError::General("Failed to read snapshot header".to_string()));
+                return Err(ConfigError::General(
+                    "Failed to read snapshot header".to_string(),
+                ));
             }
         }
 
@@ -279,8 +315,11 @@ impl BfTree {
             for m in inner_mapping {
                 inner_map.insert(m.0, m.1);
             }
-            let offset = inner_map.get(&root_page_id.as_inner_node())
-                .ok_or_else(|| ConfigError::General("Root inner node not found in snapshot".to_string()))?;
+            let offset = inner_map
+                .get(&root_page_id.as_inner_node())
+                .ok_or_else(|| {
+                    ConfigError::General("Root inner node not found in snapshot".to_string())
+                })?;
             vfs.read(*offset, &mut page_buffer);
             let root_page = InnerNodeBuilder::new().build_from_slice(&page_buffer);
             root_page_id = PageID::from_pointer(root_page);
@@ -306,9 +345,9 @@ impl BfTree {
         // Reconstruct leaf mappings.
         let leaf_mapping: Vec<(PageID, usize)> =
             read_vec_from_offset(bf_meta.leaf_offset, bf_meta.leaf_size, &vfs);
-        let leaf_mapping = leaf_mapping.into_iter().map(|(pid, offset)| {
-            (pid, PageLocation::Base(offset))
-        });
+        let leaf_mapping = leaf_mapping
+            .into_iter()
+            .map(|(pid, offset)| (pid, PageLocation::Base(offset)));
         let pt = PageTable::new_from_mapping(leaf_mapping, vfs.clone(), config.clone());
         let circular_buffer = CircularBuffer::new(
             config.cb_size_byte,
@@ -336,27 +375,60 @@ impl BfTree {
             config.max_fence_len,
             config.cache_only,
         );
-        let mem_pages = if wal.is_some() {
+        let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
+        let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
         } else {
             None
         };
+        let sealed_overlay =
+            if wal.is_some() && (config.seal_mem_page_overlay || config.point_wal_overlay) {
+                Some(crate::sealed_overlay::SealedOverlayStore::new())
+            } else {
+                None
+            };
+        let point_overlay = if wal.is_some() {
+            Some(crate::point_overlay::PointOverlayStore::new())
+        } else {
+            None
+        };
+        let point_overlay_enabled = AtomicBool::new(wal.is_some() && config.point_wal_overlay);
+        let point_overlay_materialize_cursor =
+            AtomicU64::new(wal.as_ref().map(|wal| wal.current_wal_pos()).unwrap_or(0));
+        let page_delta_log = if use_page_delta_log {
+            Some(crate::page_delta_log::PageDeltaLog::new())
+        } else {
+            None
+        };
 
         let page_count = storage.page_table.iter().count();
-        eprintln!("bf-tree: opened from snapshot — {} leaf pages, root=0x{:x}", page_count, raw_root_id);
+        eprintln!(
+            "bf-tree: opened from snapshot — {} leaf pages, root=0x{:x}",
+            page_count, raw_root_id
+        );
 
         Ok(BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
             mem_pages,
+            page_delta_log,
+            sealed_overlay,
+            point_overlay,
+            point_overlay_enabled,
+            point_overlay_materialize_cursor,
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
             config,
-            wal_metrics: crate::tree::WalMetrics::new(),
+            wal_metrics,
+            foreground_evict_active: AtomicBool::new(false),
+            foreground_evict_epoch: AtomicU64::new(0),
+            foreground_evict_wait: crate::tree::ForegroundEvictWait::new(),
+            foreground_checkpoint_assist_active: AtomicBool::new(false),
             tombstones: dashmap::DashSet::new(),
+            tombstones_maybe_present: AtomicBool::new(false),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -436,10 +508,15 @@ impl BfTree {
     ///
     /// Returns the snapshot file path
     pub fn snapshot(&self) -> PathBuf {
-        let deferred: std::sync::Mutex<Vec<(usize, Vec<u8>, Vec<u8>, crate::nodes::leaf_node::OpType, u64)>> =
+        let deferred: std::sync::Mutex<Vec<(usize, u64, crate::mem_page_store::PageFragment)>> =
             std::sync::Mutex::new(Vec::new());
+        let wal_pos = self
+            .wal
+            .as_ref()
+            .map(|wal| wal.current_wal_pos())
+            .unwrap_or(0);
         let callback = |h| -> Result<TombstoneHandle, TombstoneHandle> {
-            match eviction_callback(&h, self, &deferred) {
+            match eviction_callback(&h, self, &deferred, wal_pos) {
                 Ok(_) => Ok(h),
                 Err(_e) => Err(h),
             }
@@ -707,7 +784,7 @@ fn serialize_u8_slice_to_disk(slice: &[u8], vfs: &Arc<dyn VfsImpl>) -> usize {
     start_offset.unwrap()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use crate::{
         nodes::leaf_node::LeafReadResult, utils::test_util::install_value_to_buffer, BfTree, Config,

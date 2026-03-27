@@ -46,7 +46,11 @@ fn tree_insert_read_delete_scan(
         use std::io::Write;
         let mut f = std::fs::File::create("/tmp/proptest_input.bin").unwrap();
         for (k, v, op) in input.iter() {
-            let op_byte = match op { TreeOp::Insert => 0u8, TreeOp::Delete => 1, TreeOp::Read => 2 };
+            let op_byte = match op {
+                TreeOp::Insert => 0u8,
+                TreeOp::Delete => 1,
+                TreeOp::Read => 2,
+            };
             f.write_all(&[op_byte]).unwrap();
             f.write_all(&(k.len() as u16).to_le_bytes()).unwrap();
             f.write_all(k).unwrap();
@@ -76,12 +80,35 @@ fn tree_insert_read_delete_scan(
                                 let mp_info = tree.mem_pages.as_ref().map(|mp| {
                                     let (pid, _) = tree.traverse_to_leaf(k, false).unwrap();
                                     let direct = mp.get(pid.as_id() as usize, k);
-                                    format!("page={}, direct={:?}",
+                                    let mut found = Vec::new();
+                                    for page in 0..256 {
+                                        if let Some(r) = mp.get(page, k) {
+                                            found.push(format!(
+                                                "page{}={}",
+                                                page,
+                                                match r {
+                                                    crate::MemPageResult::Found(v) =>
+                                                        format!("Found({})", v.len()),
+                                                    crate::MemPageResult::Deleted =>
+                                                        "Deleted".into(),
+                                                }
+                                            ));
+                                        }
+                                    }
+                                    format!(
+                                        "page={}, direct={:?}, all={}",
                                         pid.as_id(),
                                         direct.as_ref().map(|r| match r {
-                                            crate::MemPageResult::Found(v) => format!("Found({})", v.len()),
+                                            crate::MemPageResult::Found(v) =>
+                                                format!("Found({})", v.len()),
                                             crate::MemPageResult::Deleted => "Deleted".into(),
-                                        }))
+                                        }),
+                                        if found.is_empty() {
+                                            "None".to_string()
+                                        } else {
+                                            found.join(",")
+                                        },
+                                    )
                                 });
                                 panic!("Value length mismatch for key {:?} at op #{}: model={}, tree={}, mem_pages=[{}]",
                                     k, current_idx, model_v.len(), v, mp_info.unwrap_or("none".into()));
@@ -97,8 +124,13 @@ fn tree_insert_read_delete_scan(
                     },
                     None => match rt {
                         LeafReadResult::Found(len) => {
-                            panic!("Phantom key {:?} (len={}), got Found({}), op #{}",
-                                k, k.len(), len, current_idx);
+                            panic!(
+                                "Phantom key {:?} (len={}), got Found({}), op #{}",
+                                k,
+                                k.len(),
+                                len,
+                                current_idx
+                            );
                         }
                         _ => {}
                     },
@@ -293,7 +325,8 @@ fn test_wal_checkpoint_reclaims_space() {
     assert!(
         used_after <= used_before,
         "WAL used space should not increase after checkpoint (before={}, after={})",
-        used_before, used_after
+        used_before,
+        used_after
     );
 
     // All records must still be readable
@@ -305,7 +338,10 @@ fn test_wal_checkpoint_reclaims_space() {
             LeafReadResult::Found(len) => {
                 assert_eq!(len, 32, "Record size mismatch for {}", key);
             }
-            _ => panic!("Record {} not found after checkpoint (flushed={})", key, flushed),
+            _ => panic!(
+                "Record {} not found after checkpoint (flushed={})",
+                key, flushed
+            ),
         }
     }
 }
@@ -314,7 +350,6 @@ fn test_wal_checkpoint_reclaims_space() {
 // WAL space is reclaimed via safe_cursor advancement, not file truncation.
 
 #[test]
-#[ignore = "Root leaf base page writes not tracked in mem_pages — values become stale after splits. Self-clean merge helps but can't recover untracked records."]
 fn test_wal_insert_read_delete_proptest() {
     // AC3 proptest: WAL-enabled BfTreeConfig with small CB to force evictions.
     // Uses file-backed storage (not memory VFS) to match production behavior.
@@ -401,7 +436,8 @@ fn test_wal_delete_visibility() {
     let r = tree.read(b"key_a", &mut buf);
     assert!(
         !matches!(r, LeafReadResult::Found(_)),
-        "Scenario 1: delete should be visible immediately, got {:?}", r
+        "Scenario 1: delete should be visible immediately, got {:?}",
+        r
     );
 
     // Scenario 2: Insert → delete → insert more to force eviction → read
@@ -418,7 +454,8 @@ fn test_wal_delete_visibility() {
     let r = tree.read(b"key_b", &mut buf);
     assert!(
         !matches!(r, LeafReadResult::Found(_)),
-        "Scenario 2: delete should survive eviction, got {:?}", r
+        "Scenario 2: delete should survive eviction, got {:?}",
+        r
     );
 
     // Scenario 3: Insert → evict → delete → evict → read
@@ -444,7 +481,8 @@ fn test_wal_delete_visibility() {
     let r = tree.read(b"key_c", &mut buf);
     assert!(
         !matches!(r, LeafReadResult::Found(_)),
-        "Scenario 3: delete after eviction should be visible, got {:?}", r
+        "Scenario 3: delete after eviction should be visible, got {:?}",
+        r
     );
 
     // Scenario 4: Insert → evict → delete → read from base page path
@@ -471,7 +509,8 @@ fn test_wal_delete_visibility() {
     let r = tree.read(b"key_d", &mut buf);
     assert!(
         !matches!(r, LeafReadResult::Found(_)),
-        "Scenario 4: delete evicted after insert evicted, got {:?}", r
+        "Scenario 4: delete evicted after insert evicted, got {:?}",
+        r
     );
 
     // Scenario 5: Multiple cycles — insert, delete, re-insert, delete, read
@@ -506,7 +545,8 @@ fn test_wal_delete_visibility() {
     let r = tree.read(b"key_e", &mut buf);
     assert!(
         !matches!(r, LeafReadResult::Found(_)),
-        "Scenario 5: multi-cycle insert/delete should end deleted, got {:?}", r
+        "Scenario 5: multi-cycle insert/delete should end deleted, got {:?}",
+        r
     );
 }
 
@@ -533,11 +573,13 @@ fn test_wal_delete_with_large_values() {
     let mut buf = [0u8; 2048];
 
     // Full random test for regression coverage
-    let ops: Vec<(u8, u8)> = (0..5000).map(|i| {
-        let key = (i * 37 + 13) as u8; // pseudo-random key
-        let op = (i * 7 + 3) % 3;      // 0=insert, 1=delete, 2=read
-        (key, op as u8)
-    }).collect();
+    let ops: Vec<(u8, u8)> = (0..5000)
+        .map(|i| {
+            let key = (i * 37 + 13) as u8; // pseudo-random key
+            let op = (i * 7 + 3) % 3; // 0=insert, 1=delete, 2=read
+            (key, op as u8)
+        })
+        .collect();
 
     for (idx, &(key, op)) in ops.iter().enumerate() {
         let k = [key];
@@ -559,12 +601,18 @@ fn test_wal_delete_with_large_values() {
                     Some(expected) => {
                         assert!(
                             matches!(r, LeafReadResult::Found(_)),
-                            "Key [{}] should be found at op #{}, got {:?}", key, idx, r
+                            "Key [{}] should be found at op #{}, got {:?}",
+                            key,
+                            idx,
+                            r
                         );
                         if let LeafReadResult::Found(len) = r {
                             assert_eq!(
-                                len as usize, expected.len(),
-                                "Key [{}] value length mismatch at op #{}", key, idx
+                                len as usize,
+                                expected.len(),
+                                "Key [{}] value length mismatch at op #{}",
+                                key,
+                                idx
                             );
                         }
                     }
@@ -573,29 +621,48 @@ fn test_wal_delete_with_large_values() {
                             // Debug: try reading again and check mem_pages
                             let r2 = tree.read(&k, &mut buf);
                             // Check all pages in mem_pages for this key
-                            let mem_has: String = tree.mem_pages.as_ref().map(|mp| {
-                                let mut found = Vec::new();
-                                for i in 0..100 {
-                                    if let Some(r) = mp.get(i, &k) {
-                                        found.push(format!("page{}={}", i, match r {
-                                            crate::MemPageResult::Found(v) => format!("Found({})", v.len()),
-                                            crate::MemPageResult::Deleted => "Deleted".to_string(),
-                                        }));
+                            let mem_has: String = tree
+                                .mem_pages
+                                .as_ref()
+                                .map(|mp| {
+                                    let mut found = Vec::new();
+                                    for i in 0..100 {
+                                        if let Some(r) = mp.get(i, &k) {
+                                            found.push(format!(
+                                                "page{}={}",
+                                                i,
+                                                match r {
+                                                    crate::MemPageResult::Found(v) =>
+                                                        format!("Found({})", v.len()),
+                                                    crate::MemPageResult::Deleted =>
+                                                        "Deleted".to_string(),
+                                                }
+                                            ));
+                                        }
                                     }
-                                }
-                                if found.is_empty() { "None".to_string() } else { found.join(", ") }
-                            }).unwrap_or("no_mem_pages".to_string());
+                                    if found.is_empty() {
+                                        "None".to_string()
+                                    } else {
+                                        found.join(", ")
+                                    }
+                                })
+                                .unwrap_or("no_mem_pages".to_string());
 
                             let mut history = Vec::new();
                             for (h_idx, &(h_key, h_op)) in ops.iter().enumerate() {
-                                if h_idx > idx { break; }
+                                if h_idx > idx {
+                                    break;
+                                }
                                 if h_key == key {
-                                    history.push((h_idx, match h_op {
-                                        0 => "INSERT",
-                                        1 => "DELETE",
-                                        2 => "READ",
-                                        _ => "?",
-                                    }));
+                                    history.push((
+                                        h_idx,
+                                        match h_op {
+                                            0 => "INSERT",
+                                            1 => "DELETE",
+                                            2 => "READ",
+                                            _ => "?",
+                                        },
+                                    ));
                                 }
                             }
                             panic!(

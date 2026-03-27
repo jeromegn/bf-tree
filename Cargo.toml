@@ -30,6 +30,9 @@ libc = "0.2.155"
 #spdk-rs = { git = "https://github.com/openebs/spdk-rs.git", branch = "release/2.5", optional = true }
 #crossbeam-queue = { version = "0.3.11", optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.155"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59.0", features = ["Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
@@ -42,6 +45,8 @@ tracing-subscriber = "0.3"
 rstest = "0.19.0"
 bytemuck = { version = "1.24.0", features = ["must_cast"] }
 criterion = { version = "0.5", features = ["html_reports"] }
+hdrhistogram = "7.5.4"
+zipf = "7.0.1"
 
 [[bench]]
 name = "mem_page_store"
@@ -49,6 +54,18 @@ harness = false
 
 [[bench]]
 name = "wal_recovery"
+harness = false
+
+[[bench]]
+name = "write_chain"
+harness = false
+
+[[bench]]
+name = "steady_state_insert"
+harness = false
+
+[[bench]]
+name = "steady_state_soak"
 harness = false
 
 [features]

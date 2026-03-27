@@ -223,7 +223,9 @@ impl Iterator for BfsVisitor<'_> {
             match node_info {
                 NodeInfo::Leaf { .. } => Some(node_info),
                 NodeInfo::Inner { level, ptr } => {
-                    let inner = ReadGuard::try_read(ptr).unwrap();
+                    let Ok(inner) = ReadGuard::try_read(ptr) else {
+                        return Some(node_info);
+                    };
                     let child_is_leaf = inner.as_ref().meta.children_is_leaf();
                     if self.inner_nodes_only && child_is_leaf {
                         return Some(node_info);

@@ -28,15 +28,11 @@ fn bench_select_oldest(c: &mut Criterion) {
         let store = MemPageStore::new();
         populate_store(&store, num_pages, 3);
 
-        group.bench_with_input(
-            BenchmarkId::new("pages", num_pages),
-            &num_pages,
-            |b, _| {
-                b.iter(|| {
-                    black_box(store.select_oldest(256));
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("pages", num_pages), &num_pages, |b, _| {
+            b.iter(|| {
+                black_box(store.select_oldest(256));
+            });
+        });
     }
 
     group.finish();
@@ -49,15 +45,11 @@ fn bench_min_oldest_lsn(c: &mut Criterion) {
         let store = MemPageStore::new();
         populate_store(&store, num_pages, 3);
 
-        group.bench_with_input(
-            BenchmarkId::new("pages", num_pages),
-            &num_pages,
-            |b, _| {
-                b.iter(|| {
-                    black_box(store.min_oldest_lsn());
-                });
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("pages", num_pages), &num_pages, |b, _| {
+            b.iter(|| {
+                black_box(store.min_oldest_lsn());
+            });
+        });
     }
 
     group.finish();

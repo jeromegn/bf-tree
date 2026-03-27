@@ -1,21 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::hint::black_box;
+use std::sync::Arc;
+
+use crate::nodes::leaf_node::LeafReadResult;
+use crate::sync::thread;
+use crate::{BfTree, Config};
+
+#[cfg(not(feature = "shuttle"))]
 use rand_test::{
     distr::{Distribution, StandardUniform, Uniform},
     rngs::StdRng,
     SeedableRng,
 };
-use std::hint::black_box;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
-use crate::nodes::leaf_node::LeafReadResult;
-use crate::sync::thread;
-use crate::LeafInsertResult;
-use crate::{BfTree, Config, StorageBackend};
+#[cfg(not(feature = "shuttle"))]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(feature = "shuttle"))]
+use crate::{LeafInsertResult, StorageBackend};
 
 #[cfg(feature = "shuttle")]
 use shuttle::rand::{thread_rng, Rng};
@@ -38,7 +42,7 @@ fn sanity_check_value(value: &[u8], expected_len: usize) {
         assert_eq!(v, first_v);
     }
 }
-#[test]
+#[cfg_attr(not(feature = "shuttle"), test)]
 fn concurrent_ops() {
     let mut bf_tree_config = Config::default();
     bf_tree_config.cb_size_byte(4096 * 2);
@@ -131,6 +135,7 @@ impl ConcurrentConfig {
     }
 }
 
+#[cfg(not(feature = "shuttle"))]
 #[test]
 fn concurrent_stress_test_cache_only_mode() {
     let finish = Arc::new(AtomicBool::new(false));
@@ -253,6 +258,7 @@ fn concurrent_stress_test_cache_only_mode() {
     println!("hit count = {} of {}", hit_count, id_range);
 }
 
+#[cfg(not(feature = "shuttle"))]
 #[test]
 fn concurrent_stress_test_non_cache_only_mode() {
     let finish = Arc::new(AtomicBool::new(false));

@@ -214,6 +214,9 @@ pub(crate) struct LeafNode {
     pub(crate) meta: NodeMeta,
     prefix_len: u16,
     pub(crate) next_level: MiniPageNextLevel,
+    // For WAL-backed cache pages, this tracks the owning page-table entry so
+    // eviction can retire stale cache pages without rediscovering ownership by
+    // traversing from a potentially stale key.
     pub(crate) lsn: u64,
     data: [u8; 0],
 }
@@ -221,6 +224,8 @@ pub(crate) struct LeafNode {
 const _: () = assert!(std::mem::size_of::<LeafNode>() == 24);
 
 impl LeafNode {
+    pub(crate) const INVALID_OWNER_PID: u64 = u64::MAX;
+
     fn max_data_size(node_size: usize) -> usize {
         node_size - std::mem::size_of::<LeafNode>()
     }
@@ -901,7 +906,21 @@ impl LeafNode {
         if !fence_meta.is_infinite_high_fence_key() {
             let high_fence_key = self.get_high_fence_key();
             let cmp = splitting_key.cmp(&high_fence_key);
-            assert_ne!(cmp, std::cmp::Ordering::Equal);
+            if cmp == std::cmp::Ordering::Equal {
+                if merge_split_key_1
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.as_slice() != high_fence_key.as_slice())
+                {
+                    splitting_key = merge_split_key_1.as_ref().unwrap();
+                } else if merge_split_key_2
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.as_slice() != high_fence_key.as_slice())
+                {
+                    splitting_key = merge_split_key_2.as_ref().unwrap();
+                } else {
+                    assert_ne!(cmp, std::cmp::Ordering::Equal);
+                }
+            }
         }
 
         splitting_key.clone()
@@ -1420,6 +1439,7 @@ impl LeafNode {
         };
 
         let node_size = self.meta.node_size;
+        let owner_pid = self.owner_pid();
 
         self.initialize(
             &low_fence,
@@ -1429,6 +1449,9 @@ impl LeafNode {
             has_fence,
             cache_only,
         );
+        if let Some(owner_pid) = owner_pid {
+            self.set_owner_pid(owner_pid);
+        }
 
         for (key, value, op_type) in pairs {
             let rt = if op_type == OpType::Delete {
@@ -1516,6 +1539,7 @@ impl LeafNode {
             false, // Mini-page only, thus no fence
             self.meta.is_cache_only_leaf(),
         );
+        dst_ref.lsn = self.lsn;
 
         for meta in self.meta_iter() {
             let op = meta.op_type();
@@ -1557,6 +1581,7 @@ impl LeafNode {
             );
             self.prefix_len = 0;
             self.next_level = next_level;
+            self.lsn = Self::INVALID_OWNER_PID;
         } else {
             self.meta = NodeMeta::new(
                 LeafNode::max_data_size(node_size) as u16, // - max_fence_len as u16, // Reserve space for
@@ -1568,9 +1593,22 @@ impl LeafNode {
 
             self.prefix_len = common_prefix_len(low_fence, high_fence);
             self.next_level = next_level;
+            self.lsn = Self::INVALID_OWNER_PID;
             self.install_fence_key(low_fence, false);
             self.install_fence_key(high_fence, true);
         }
+    }
+
+    pub(crate) fn owner_pid(&self) -> Option<u64> {
+        if self.lsn == Self::INVALID_OWNER_PID {
+            None
+        } else {
+            Some(self.lsn)
+        }
+    }
+
+    pub(crate) fn set_owner_pid(&mut self, pid: u64) {
+        self.lsn = pid;
     }
 
     pub(crate) fn set_split_flag(&mut self) {
@@ -1811,6 +1849,18 @@ impl LeafNode {
         LeafMetaIter::new(self)
     }
 
+    pub(crate) fn materialize_records(&self) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+        let mut records = Vec::with_capacity(self.meta.meta_count_without_fence() as usize);
+        for meta in self.meta_iter() {
+            records.push((
+                self.get_full_key(meta),
+                self.get_value(meta).to_vec(),
+                meta.op_type(),
+            ));
+        }
+        records
+    }
+
     fn first_meta_pos_after_fence(&self) -> u16 {
         if self.has_fence() {
             FENCE_KEY_CNT as u16
@@ -1931,7 +1981,7 @@ pub enum LeafReadResult {
     InvalidKey,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
     use bytemuck::cast_slice;

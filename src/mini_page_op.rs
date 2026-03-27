@@ -9,6 +9,8 @@ use crate::{
     error::TreeError,
     fs::{buffer_alloc, buffer_dealloc, VfsImpl},
     histogram, info,
+    mem_page_store::MemPageStore,
+    page_delta_log::PageDeltaLog,
     nodes::{
         leaf_node::{
             GetScanRecordByPosResult, LeafNode, LeafReadResult as LeafResult, MiniPageNextLevel,
@@ -17,8 +19,9 @@ use crate::{
         DISK_PAGE_SIZE,
     },
     range_scan::{ScanError, ScanPosition, ScanReturnField},
+    sealed_overlay::SealedOverlayStore,
     storage::{LeafStorage, PageLocation},
-    tree::key_value_physical_size,
+    tree::{key_value_physical_size, WalMetrics},
     utils::stats::LeafStats,
     utils::{
         inner_lock::ReadGuard,
@@ -95,6 +98,15 @@ pub(crate) trait LeafOperations {
 
     fn load_cache_page(&self, ptr: *mut LeafNode) -> &LeafNode {
         unsafe { &*ptr }
+    }
+
+    fn current_scan_leaf(&self) -> &LeafNode {
+        match self.get_page_location() {
+            PageLocation::Base(_) => self.load_base_page_from_buffer(),
+            PageLocation::Full(ptr) => self.load_cache_page(*ptr),
+            PageLocation::Mini(_) => unreachable!("scan leaf should not be a mini page"),
+            PageLocation::Null => panic!("current_scan_leaf on Null page"),
+        }
     }
 
     fn scan_record_by_pos_with_bound(
@@ -473,11 +485,16 @@ impl<'a> LeafEntryXLocked<'a> {
         key: &[u8],
         value: &[u8],
         parent: Option<ReadGuard<'_>>,
+        pid_id: u64,
         op_type: OpType,
         storage: &LeafStorage,
+        mem_pages: Option<&MemPageStore>,
+        page_delta_log: Option<&PageDeltaLog>,
+        sealed_overlay: Option<&SealedOverlayStore>,
         write_load_full_page: &bool,
         cache_only: &bool,
         mini_page_size_classes: &[usize],
+        restart_metrics: Option<&WalMetrics>,
     ) -> Result<(), TreeError> {
         let page_loc = self.raw_guard.deref().clone();
         match page_loc {
@@ -496,6 +513,11 @@ impl<'a> LeafEntryXLocked<'a> {
                     );
                     if !success {
                         self.load_base_page_mut().set_split_flag();
+                        if let Some(metrics) = restart_metrics {
+                            metrics
+                                .write_root_base_split_restarts
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         return Err(TreeError::NeedRestart);
                     } else {
                         return Ok(());
@@ -522,6 +544,7 @@ impl<'a> LeafEntryXLocked<'a> {
                 self.create_cache_page_loc(mini_loc);
 
                 let mini_page_ref = self.load_cache_page_mut(new_mini_ptr);
+                mini_page_ref.set_owner_pid(pid_id);
                 let insert_success = mini_page_ref.insert(key, value, op_type, 0);
                 assert!(insert_success);
                 counter!(InsertCreatedMiniPage);
@@ -548,6 +571,11 @@ impl<'a> LeafEntryXLocked<'a> {
                 self.merge_full_page_and_dealloc(mini_page, storage)?;
 
                 counter!(InsertMergeFullPage);
+                if let Some(metrics) = restart_metrics {
+                    metrics
+                        .write_full_page_merge_restarts
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
 
                 Err(TreeError::NeedRestart)
             }
@@ -569,6 +597,11 @@ impl<'a> LeafEntryXLocked<'a> {
                         if !success {
                             // There are at least two distinctive INSERT keys in the root, safe for splitting.
                             root_page.set_split_flag();
+                            if let Some(metrics) = restart_metrics {
+                                metrics
+                                    .write_root_mini_split_restarts
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             return Err(TreeError::NeedRestart);
                         } else {
                             return Ok(());
@@ -621,9 +654,9 @@ impl<'a> LeafEntryXLocked<'a> {
                         let new_mini_loc = PageLocation::Mini(new_mini_ptr);
                         self.create_cache_page_loc(new_mini_loc);
 
-                        let rt = self
-                            .load_cache_page_mut(new_mini_ptr)
-                            .insert(key, value, op_type, 0);
+                        let new_mini_page = self.load_cache_page_mut(new_mini_ptr);
+                        new_mini_page.set_owner_pid(pid_id);
+                        let rt = new_mini_page.insert(key, value, op_type, 0);
                         drop(mini_page_guard);
 
                         storage.finish_dealloc_mini_page(h);
@@ -698,6 +731,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 // Insert the new page into mapping table
                                 let (sibling_id, _mini_lock) =
                                     storage.mapping_table().insert_mini_page_mapping(mini_loc);
+                                unsafe { &mut *new_mini_ptr }.set_owner_pid(sibling_id.as_id());
 
                                 // Split current page using the splitting key
                                 let cur_page_loc = self.get_page_location().clone();
@@ -748,6 +782,11 @@ impl<'a> LeafEntryXLocked<'a> {
                             } else {
                                 x_parent.as_mut().meta.set_split_flag();
                                 counter!(MergeFailedDueToParentFull); // [TODO] a different counter
+                                if let Some(metrics) = restart_metrics {
+                                    metrics
+                                        .write_cache_only_parent_full_restarts
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 return Err(TreeError::NeedRestart);
                             }
                         } else {
@@ -759,6 +798,11 @@ impl<'a> LeafEntryXLocked<'a> {
                                 mini_page,
                                 storage,
                                 parent.expect("parent must exists here"),
+                                pid_id,
+                                mem_pages,
+                                page_delta_log,
+                                sealed_overlay,
+                                restart_metrics,
                             )?;
 
                             info!(pid = self.pid.raw(), "old mini page deallocated");
@@ -768,8 +812,12 @@ impl<'a> LeafEntryXLocked<'a> {
 
                                 // Avoid bringing back empty full page
                                 if base_page_ref.meta.meta_count_without_fence() != 0 {
-                                    let full_page_loc =
-                                        upgrade_to_full_page(storage, base_page_ref, base_offset)?;
+                                    let full_page_loc = upgrade_to_full_page(
+                                        storage,
+                                        base_page_ref,
+                                        base_offset,
+                                        pid_id,
+                                    )?;
 
                                     self.create_cache_page_loc(full_page_loc);
 
@@ -781,6 +829,11 @@ impl<'a> LeafEntryXLocked<'a> {
                                     counter!(UpgradeToFullPage);
                                 }
                             }
+                        }
+                        if let Some(metrics) = restart_metrics {
+                            metrics
+                                .write_mini_merge_restarts
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         Err(TreeError::NeedRestart)
                     }
@@ -844,9 +897,23 @@ impl<'a> LeafEntryXLocked<'a> {
         mini_page: &mut LeafNode,
         storage: &LeafStorage,
         parent: ReadGuard<'_>,
+        old_pid_id: u64,
+        mem_pages: Option<&MemPageStore>,
+        page_delta_log: Option<&PageDeltaLog>,
+        sealed_overlay: Option<&SealedOverlayStore>,
+        restart_metrics: Option<&WalMetrics>,
     ) -> Result<(), TreeError> {
         let h = storage.begin_dealloc_mini_page(mini_page)?;
-        self.try_merge_mini_page(&h, parent, storage)?;
+        self.try_merge_mini_page(
+            &h,
+            parent,
+            storage,
+            old_pid_id,
+            mem_pages,
+            page_delta_log,
+            sealed_overlay,
+            restart_metrics,
+        )?;
         self.change_to_base_loc();
         storage.finish_dealloc_mini_page(h);
         Ok(())
@@ -952,6 +1019,11 @@ impl<'a> LeafEntryXLocked<'a> {
         mini_page_handle: &TombstoneHandle,
         parent: ReadGuard,
         storage: &LeafStorage,
+        old_pid_id: u64,
+        mem_pages: Option<&MemPageStore>,
+        page_delta_log: Option<&PageDeltaLog>,
+        sealed_overlay: Option<&SealedOverlayStore>,
+        restart_metrics: Option<&WalMetrics>,
     ) -> Result<MergeResult, TreeError> {
         parent.check_version()?;
         let mini_page = self.load_cache_page_mut(mini_page_handle.as_ptr() as *mut LeafNode);
@@ -985,6 +1057,30 @@ impl<'a> LeafEntryXLocked<'a> {
             let sibling_node_ref = sibling_node.load_base_page_mut();
             base_ref.split_with_key(sibling_node_ref, &merge_split_key, false);
             x_parent.as_mut().insert(&merge_split_key, sibling_node_id);
+
+            if let Some(mem_pages) = mem_pages {
+                mem_pages.redistribute(
+                    old_pid_id as usize,
+                    sibling_node_id.as_id() as usize,
+                    sibling_node_id.as_id(),
+                    &merge_split_key,
+                );
+            }
+            if let Some(page_delta_log) = page_delta_log {
+                page_delta_log.redistribute(
+                    old_pid_id as usize,
+                    sibling_node_id.as_id() as usize,
+                    sibling_node_id.as_id(),
+                    &merge_split_key,
+                );
+            }
+            if let Some(sealed_overlay) = sealed_overlay {
+                sealed_overlay.redistribute(
+                    old_pid_id as usize,
+                    sibling_node_id.as_id() as usize,
+                    &merge_split_key,
+                );
+            }
             {
                 // We are safe to drop parent here because both sibling nodes are already locked.
                 // Holding parent lock slows down other operations.
@@ -1044,6 +1140,11 @@ impl<'a> LeafEntryXLocked<'a> {
         } else {
             x_parent.as_mut().meta.set_split_flag();
             counter!(MergeFailedDueToParentFull);
+            if let Some(metrics) = restart_metrics {
+                metrics
+                    .write_merge_parent_full_restarts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Err(TreeError::NeedRestart)
         }
     }
@@ -1142,6 +1243,7 @@ pub(crate) fn upgrade_to_full_page(
     storage: &LeafStorage,
     base_page: &LeafNode,
     base_page_offset: MiniPageNextLevel,
+    owner_pid: u64,
 ) -> Result<PageLocation, TreeError> {
     let full_page = storage.alloc_mini_page(storage.config.leaf_page_size)?;
 
@@ -1160,6 +1262,7 @@ pub(crate) fn upgrade_to_full_page(
     let full_page_ref = unsafe { &mut *full_page_ptr };
     full_page_ref.covert_insert_records_to_cache();
     full_page_ref.next_level = base_page_offset;
+    full_page_ref.set_owner_pid(owner_pid);
 
     Ok(PageLocation::Full(full_page.as_ptr() as *mut LeafNode))
 }

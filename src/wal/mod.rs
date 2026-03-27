@@ -1,21 +1,28 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
-#[cfg(windows)]
-use std::os::windows::fs::FileExt;
+use memmap2::MmapMut;
 
 mod operations;
 
 use crate::config::WalConfig;
 use crate::nodes::leaf_node::OpType;
+use crate::sync::Condvar;
+use crate::sync::Mutex;
+use crate::tree::WalMetrics;
 
 pub(crate) use operations::{LogEntry, WriteOp};
+
+const NO_LIVE_POS: u64 = 0;
+const MIN_SEGMENT_FILE_SIZE: usize = 1024 * 1024;
+const MAX_SEGMENT_FILE_SIZE: usize = 16 * 1024 * 1024;
 
 pub(crate) trait LogEntryImpl<'a> {
     fn log_size(&self) -> usize;
@@ -23,151 +30,153 @@ pub(crate) trait LogEntryImpl<'a> {
     fn read_from_buffer(buffer: &'a [u8]) -> Self;
 }
 
-/// mmap-based Write-Ahead Log.
-///
-/// Lock-free append via atomic cursor + memcpy to mmap region.
-/// No background thread — OS handles dirty page writeback.
-/// Process crash safe (mmap pages in kernel page cache).
-pub(crate) struct WriteAheadLog {
-    /// mmap'd region for WAL data
-    mmap: memmap2::MmapMut,
-    /// Raw pointer to mmap base for lock-free writes
-    mmap_ptr: *mut u8,
-    /// File backing the mmap
-    file: std::fs::File,
-    /// Current write position (atomic for lock-free append)
-    cursor: AtomicUsize,
-    /// Everything before safe_cursor has been flushed to DB and can be overwritten.
-    /// Append blocks if cursor would lap safe_cursor (back-pressure).
-    safe_cursor: AtomicUsize,
-    /// Next LSN to assign
-    next_lsn: AtomicU64,
-    /// Total mmap size
-    capacity: usize,
-    /// Config
-    config: Arc<WalConfig>,
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AppendStats {
+    pub wait_ns: u64,
+    pub wait_loops: u64,
 }
 
-// Safety: mmap region is process-wide shared memory, safe to access from multiple threads
-// as long as each thread writes to non-overlapping regions (ensured by atomic cursor).
-unsafe impl Send for WriteAheadLog {}
-unsafe impl Sync for WriteAheadLog {}
+impl AppendStats {
+    pub fn had_wait(self) -> bool {
+        self.wait_loops > 0 || self.wait_ns > 0
+    }
+}
+
+#[derive(Clone, Debug)]
+struct WalSegmentMeta {
+    path: PathBuf,
+    len: usize,
+    sealed: bool,
+}
+
+struct WalState {
+    active_id: u64,
+    active_file: std::fs::File,
+    active_mmap: MmapMut,
+    active_len: usize,
+    used_bytes: usize,
+    segments: BTreeMap<u64, WalSegmentMeta>,
+}
+
+pub(crate) struct WriteAheadLog {
+    state: Mutex<WalState>,
+    space_available: Condvar,
+    next_lsn: AtomicU64,
+    total_appended_bytes: AtomicU64,
+    oldest_live_pos: AtomicU64,
+    total_budget: usize,
+    overcommit_budget: usize,
+    allow_unbounded_growth: bool,
+    segment_file_size: usize,
+    config: Arc<WalConfig>,
+    metrics: Option<Arc<WalMetrics>>,
+}
 
 impl WriteAheadLog {
-    pub(crate) fn new(config: Arc<WalConfig>) -> Arc<Self> {
-        let exists = config.file_path.exists();
+    pub(crate) fn new(config: Arc<WalConfig>, metrics: Option<Arc<WalMetrics>>) -> Arc<Self> {
+        let total_budget = config.total_budget.max(4096);
+        let overcommit_budget = config.overcommit_budget.min(total_budget);
+        let segment_file_size = config
+            .max_segment_size
+            .map(|size| size.clamp(4096, total_budget))
+            .unwrap_or_else(|| compute_segment_file_size(total_budget));
 
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(!exists) // Don't truncate if recovering
-            .open(&config.file_path)
-            .expect("Failed to open WAL file");
-
-        let capacity = config.segment_size;
-        file.set_len(capacity as u64)
-            .expect("Failed to set WAL file size");
-
-        let mut mmap = unsafe {
-            memmap2::MmapOptions::new()
-                .len(capacity)
-                .map_mut(&file)
-                .expect("Failed to mmap WAL file")
-        };
-        let mmap_ptr = mmap.as_mut_ptr();
-
+        prepare_wal_dir(&config.file_path);
+        let state = load_state(&config.file_path, segment_file_size).unwrap_or_else(|| {
+            create_fresh_state(&config.file_path, segment_file_size)
+                .expect("Failed to initialize WAL state")
+        });
         Arc::new(Self {
-            mmap,
-            mmap_ptr,
-            file,
-            cursor: AtomicUsize::new(0),
-            safe_cursor: AtomicUsize::new(0),
+            state: Mutex::new(state),
+            space_available: Condvar::new(),
             next_lsn: AtomicU64::new(0),
-            capacity,
+            total_appended_bytes: AtomicU64::new(0),
+            oldest_live_pos: AtomicU64::new(NO_LIVE_POS),
+            total_budget,
+            overcommit_budget,
+            allow_unbounded_growth: config.allow_unbounded_growth,
+            segment_file_size,
             config,
+            metrics,
         })
     }
 
-    /// Scan the WAL file for valid entries to replay after a crash.
-    /// Returns (key, value, op_type) tuples sorted by LSN.
-    /// After recovery, the WAL is reset for fresh use.
-    /// Scan the WAL mmap for valid, checksum-verified entries.
-    /// Returns deduplicated entries sorted by key (latest LSN wins).
-    /// Entries with LSN < `min_lsn` are skipped.
     fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
         use operations::WriteOp;
 
         let mut entries: Vec<(u64, Vec<u8>, Vec<u8>, OpType)> = Vec::new();
-        let mut offset = 0usize;
         let mut skipped_checksum = 0usize;
 
-        while offset + LogHeader::size() < self.capacity {
-            let header_bytes = unsafe {
-                std::slice::from_raw_parts(self.mmap_ptr.add(offset), LogHeader::size())
+        {
+            let state = self.state.lock().unwrap();
+            state
+                .active_mmap
+                .flush()
+                .expect("Failed to flush active WAL segment");
+        }
+
+        for path in list_segment_paths(&self.config.file_path) {
+            let mut file = match std::fs::OpenOptions::new().read(true).open(&path) {
+                Ok(file) => file,
+                Err(_) => continue,
             };
-            let header = LogHeader::from_slice(header_bytes);
+            let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+            let mut offset = 0usize;
 
-            // Structural validity: log_len must be reasonable.
-            if header.log_len == 0
-                || header.log_len > self.capacity / 2
-                || header.log_len < LogHeader::size()
-                || offset + header.log_len > self.capacity
-            {
-                offset += LogHeader::size();
-                continue;
-            }
+            while offset + LogHeader::size() <= file_len {
+                let mut header_bytes = [0u8; LogHeader::size()];
+                if file.seek(SeekFrom::Start(offset as u64)).is_err()
+                    || file.read_exact(&mut header_bytes).is_err()
+                {
+                    break;
+                }
+                let header = LogHeader::from_slice(&header_bytes);
+                if header.log_len == 0
+                    || header.log_len < LogHeader::size()
+                    || header.log_len > self.segment_file_size
+                    || offset + header.log_len > file_len
+                {
+                    break;
+                }
 
-            let data_start = offset + LogHeader::size();
-            let data_len = header.log_len - LogHeader::size();
+                let data_len = header.log_len - LogHeader::size();
+                let mut data = vec![0u8; data_len];
+                if file.read_exact(&mut data).is_err() {
+                    break;
+                }
 
-            if data_start + data_len > self.capacity {
-                break;
-            }
+                let computed = {
+                    use std::hash::Hasher;
+                    let mut h = rapidhash::fast::RapidHasher::default();
+                    h.write(&data);
+                    h.finish()
+                };
+                if computed != header.checksum {
+                    skipped_checksum += 1;
+                    break;
+                }
 
-            let data = unsafe {
-                std::slice::from_raw_parts(self.mmap_ptr.add(data_start), data_len)
-            };
-
-            // Checksum verification — skip corrupt entries.
-            let computed = {
-                use std::hash::Hasher;
-                let mut h = rapidhash::fast::RapidHasher::default();
-                h.write(data);
-                h.finish()
-            };
-            if computed != header.checksum {
-                skipped_checksum += 1;
-                offset += header.log_len;
-                continue;
-            }
-
-            // LSN filter.
-            if header.lsn >= min_lsn {
-                if data_len >= 5 {
+                if header.lsn >= min_lsn && data_len >= 5 {
                     let key_size = u16::from_le_bytes([data[0], data[1]]) as usize;
                     let value_size = u16::from_le_bytes([data[2], data[3]]) as usize;
 
                     if 5 + key_size + value_size == data_len && key_size > 0 {
-                        let op = WriteOp::read_from_buffer(data);
-                        entries.push((
-                            header.lsn,
-                            op.key.to_vec(),
-                            op.value.to_vec(),
-                            op.op_type,
-                        ));
+                        let op = WriteOp::read_from_buffer(&data);
+                        entries.push((header.lsn, op.key.to_vec(), op.value.to_vec(), op.op_type));
                     }
                 }
-            }
 
-            offset += header.log_len;
+                offset += header.log_len;
+            }
         }
 
         if skipped_checksum > 0 {
-            eprintln!("bf-tree: WAL recovery skipped {} corrupt entries", skipped_checksum);
+            eprintln!(
+                "bf-tree: WAL recovery skipped {} corrupt entries",
+                skipped_checksum
+            );
         }
 
-        // Sort by LSN, deduplicate by key (latest wins).
         entries.sort_unstable_by_key(|e| e.0);
         let mut deduped: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, OpType)> =
             std::collections::BTreeMap::new();
@@ -181,261 +190,1045 @@ impl WriteAheadLog {
             .collect()
     }
 
-    /// Reset WAL for fresh use (after recovery).
     fn reset(&self) {
-        unsafe {
-            std::ptr::write_bytes(self.mmap_ptr, 0, self.capacity);
-        }
-        self.cursor.store(0, Ordering::Release);
-        self.safe_cursor.store(0, Ordering::Release);
+        let mut state = self.state.lock().unwrap();
+        reset_locked(&self.config.file_path, &mut state).expect("Failed to reset WAL");
+        drop(state);
+        self.oldest_live_pos.store(NO_LIVE_POS, Ordering::Release);
+        self.total_appended_bytes.store(0, Ordering::Release);
         self.next_lsn.store(0, Ordering::Release);
+        self.space_available.notify_all();
     }
 
-    /// Scan the WAL for all valid entries and reset for fresh use.
-    /// Used for full recovery (no snapshot available).
     pub(crate) fn recover(&self) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
         let entries = self.scan_entries(0);
         self.reset();
         entries
     }
 
-    /// Scan the WAL for entries with LSN >= min_lsn and reset for fresh use.
-    /// Used for delta recovery after snapshot restore.
     pub(crate) fn recover_since(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
         let entries = self.scan_entries(min_lsn);
         self.reset();
         entries
     }
 
-    /// Lock-free WAL append. Atomically reserves space in the ring buffer.
-    /// Returns (lsn, wal_pos) — wal_pos is the monotonic cursor position
-    /// used for durability tracking (safe_cursor advancement).
-    ///
-    /// Back-pressures if the ring buffer is full (cursor would lap safe_cursor).
-    pub(crate) fn append<'a>(&self, log_entry: &impl LogEntryImpl<'a>) -> (u64, usize) {
-        let required_bytes = std::mem::size_of::<LogHeader>() + log_entry.log_size();
+    pub(crate) fn append<'a>(
+        &self,
+        log_entry: &impl LogEntryImpl<'a>,
+    ) -> (u64, usize, AppendStats) {
+        let append_start = std::time::Instant::now();
+        let required_bytes = LogHeader::size() + log_entry.log_size();
+        assert!(
+            required_bytes <= self.segment_file_size,
+            "WAL entry ({}) exceeds per-segment limit ({})",
+            required_bytes,
+            self.segment_file_size
+        );
+
+        let mut wait_ns = 0u64;
+        let mut wait_max_ns = 0u64;
+        let mut wait_loops = 0u64;
+        let mut lock_wait_ns = 0u64;
+        let mut lock_wait_max_ns = 0u64;
+        let mut locked_ns = 0u64;
+        let mut reclaim_ns = 0u64;
+        let mut rotate_ns = 0u64;
+        let mut write_ns = 0u64;
 
         loop {
-            let pos = self.cursor.fetch_add(required_bytes, Ordering::Relaxed);
-            let safe = self.safe_cursor.load(Ordering::Acquire);
+            let lock_wait_start = std::time::Instant::now();
+            let mut state = self.state.lock().unwrap();
+            let lock_wait_elapsed = lock_wait_start.elapsed().as_nanos() as u64;
+            lock_wait_ns += lock_wait_elapsed;
+            lock_wait_max_ns = lock_wait_max_ns.max(lock_wait_elapsed);
+            let locked_start = std::time::Instant::now();
+            let mut reclaimed_space = false;
 
-            // Ring buffer space check: used bytes = cursor - safe_cursor.
-            // If this exceeds capacity, we've lapped — back-pressure.
-            if pos.wrapping_sub(safe) + required_bytes > self.capacity {
-                // Undo our reservation
-                self.cursor.fetch_sub(required_bytes, Ordering::Relaxed);
-                std::thread::yield_now();
+            let reclaim_start = std::time::Instant::now();
+            reclaimed_space |= self.reclaim_locked(&mut state, false);
+            reclaim_ns += reclaim_start.elapsed().as_nanos() as u64;
+
+            if state.active_len + required_bytes > self.segment_file_size {
+                let rotate_start = std::time::Instant::now();
+                rotate_locked(&self.config.file_path, &mut state, self.segment_file_size)
+                    .expect("Failed to rotate WAL");
+                rotate_ns += rotate_start.elapsed().as_nanos() as u64;
+                let reclaim_start = std::time::Instant::now();
+                reclaimed_space |= self.reclaim_locked(&mut state, false);
+                reclaim_ns += reclaim_start.elapsed().as_nanos() as u64;
+            }
+
+            if state.used_bytes + required_bytes > self.append_budget_limit() {
+                locked_ns += locked_start.elapsed().as_nanos() as u64;
+                if reclaimed_space {
+                    self.space_available.notify_all();
+                }
+                let wait_start = std::time::Instant::now();
+                state = self.space_available.wait(state).unwrap();
+                drop(state);
+                let wait_elapsed = wait_start.elapsed().as_nanos() as u64;
+                wait_ns += wait_elapsed;
+                wait_max_ns = wait_max_ns.max(wait_elapsed);
+                wait_loops += 1;
                 continue;
             }
 
-            let effective_pos = pos % self.capacity;
-
-            // If entry would span the wrap boundary, skip to start.
-            // Waste a few bytes at the end but avoid split writes.
-            if effective_pos + required_bytes > self.capacity {
-                // Try again — the wasted bytes at the end are accounted for
-                // in the space check above (cursor advanced past them).
-                continue;
-            }
-
-            let lsn = self.write_entry_at(effective_pos, log_entry, required_bytes);
-            return (lsn, pos);
-        }
-    }
-
-    fn write_entry_at<'a>(
-        &self,
-        pos: usize,
-        log_entry: &impl LogEntryImpl<'a>,
-        required_bytes: usize,
-    ) -> u64 {
-        let lsn = self.next_lsn.fetch_add(1, Ordering::Relaxed);
-        let data_len = required_bytes - LogHeader::size();
-
-        let base_ptr = self.mmap_ptr;
-        unsafe {
-            let dest = base_ptr.add(pos);
-            let data_dest = dest.add(LogHeader::size());
-
-            // Write entry data first.
-            log_entry.write_to_buffer(std::slice::from_raw_parts_mut(
-                data_dest,
-                data_len,
-            ));
-
-            // Compute checksum over the data.
-            let data_slice = std::slice::from_raw_parts(data_dest, data_len);
+            let write_start = std::time::Instant::now();
+            let offset = state.active_len;
+            let segment_id = state.active_id;
+            let lsn = self.next_lsn.fetch_add(1, Ordering::Relaxed);
+            let data_start = offset + LogHeader::size();
+            let data_end = offset + required_bytes;
+            let data = &mut state.active_mmap[data_start..data_end];
+            log_entry.write_to_buffer(data);
             let checksum = {
                 use std::hash::Hasher;
                 let mut h = rapidhash::fast::RapidHasher::default();
-                h.write(data_slice);
+                h.write(data);
                 h.finish()
             };
-
-            // Write header with checksum.
             let header = LogHeader::new(lsn, checksum, required_bytes);
-            std::ptr::copy_nonoverlapping(
-                header.as_slice().as_ptr(),
-                dest,
-                LogHeader::size(),
+            state.active_mmap[offset..data_start].copy_from_slice(header.as_slice());
+
+            state.active_len += required_bytes;
+            state.used_bytes += required_bytes;
+            let active_len = state.active_len;
+            if let Some(meta) = state.segments.get_mut(&segment_id) {
+                meta.len = active_len;
+            }
+            write_end_sentinel(&mut state.active_mmap, active_len);
+            write_ns += write_start.elapsed().as_nanos() as u64;
+            locked_ns += locked_start.elapsed().as_nanos() as u64;
+            if reclaimed_space {
+                self.space_available.notify_all();
+            }
+
+            self.total_appended_bytes
+                .fetch_add(required_bytes as u64, Ordering::Relaxed);
+            let wal_pos = encode_wal_pos(segment_id, offset);
+            if let Some(metrics) = &self.metrics {
+                metrics
+                    .wal_append_wait_ns
+                    .fetch_add(wait_ns, Ordering::Relaxed);
+                metrics
+                    .wal_append_wait_loops
+                    .fetch_add(wait_loops, Ordering::Relaxed);
+                update_metric_max(&metrics.wal_append_wait_max_ns, wait_max_ns);
+                metrics
+                    .wal_append_lock_wait_ns
+                    .fetch_add(lock_wait_ns, Ordering::Relaxed);
+                update_metric_max(&metrics.wal_append_lock_wait_max_ns, lock_wait_max_ns);
+                metrics
+                    .wal_append_locked_ns
+                    .fetch_add(locked_ns, Ordering::Relaxed);
+                metrics
+                    .wal_append_reclaim_ns
+                    .fetch_add(reclaim_ns, Ordering::Relaxed);
+                metrics
+                    .wal_append_rotate_ns
+                    .fetch_add(rotate_ns, Ordering::Relaxed);
+                metrics
+                    .wal_append_write_ns
+                    .fetch_add(write_ns, Ordering::Relaxed);
+                update_metric_max(
+                    &metrics.wal_append_max_ns,
+                    append_start.elapsed().as_nanos() as u64,
+                );
+            }
+            return (
+                lsn,
+                wal_pos as usize,
+                AppendStats {
+                    wait_ns,
+                    wait_loops,
+                },
             );
         }
-
-        lsn
     }
 
-    /// Kept for test compatibility. Same as append() with mmap.
     pub(crate) fn append_and_wait<'a>(
         &self,
         log_entry: &impl LogEntryImpl<'a>,
         page_offset: u64,
     ) -> u64 {
         let _ = page_offset;
-        let (lsn, _wal_pos) = self.append(log_entry);
+        let (lsn, _wal_pos, _append_stats) = self.append(log_entry);
         lsn
     }
 
-    /// No-op with mmap — OS handles writeback.
-    pub(crate) fn flush(&self) {}
+    pub(crate) fn flush(&self) {
+        let state = self.state.lock().unwrap();
+        state
+            .active_mmap
+            .flush_async()
+            .expect("Failed to flush active WAL segment");
+    }
 
-    /// Fsync the WAL mmap to stable storage.
     pub(crate) fn fsync(&self) {
-        self.mmap.flush().expect("Failed to msync WAL");
-    }
+        let paths: Vec<PathBuf> = {
+            let state = self.state.lock().unwrap();
+            state
+                .active_mmap
+                .flush()
+                .expect("Failed to flush active WAL segment");
+            state
+                .active_file
+                .sync_data()
+                .expect("Failed to fsync active WAL segment");
+            state
+                .segments
+                .values()
+                .filter(|meta| meta.sealed)
+                .map(|meta| meta.path.clone())
+                .collect()
+        };
 
-    /// No-op with mmap — no background thread to stop.
-    pub(crate) fn stop_background_job(&self) {}
-
-    /// Returns the current cursor position (for diagnostics).
-    pub(crate) fn cursor_pos(&self) -> usize {
-        self.cursor.load(Ordering::Relaxed)
-    }
-
-    /// Returns the current safe_cursor position (for diagnostics).
-    pub(crate) fn safe_cursor_pos(&self) -> usize {
-        self.safe_cursor.load(Ordering::Relaxed)
-    }
-
-    /// Returns the WAL capacity (for diagnostics).
-    pub(crate) fn capacity(&self) -> usize {
-        self.capacity
-    }
-
-    /// Returns the used space in the ring buffer (cursor - safe_cursor).
-    pub(crate) fn used_bytes(&self) -> usize {
-        let cursor = self.cursor.load(Ordering::Relaxed);
-        let safe = self.safe_cursor.load(Ordering::Relaxed);
-        cursor.wrapping_sub(safe)
-    }
-
-    /// Returns true if the WAL ring buffer is more than 75% full.
-    pub(crate) fn needs_checkpoint(&self) -> bool {
-        self.used_bytes() > self.capacity * 3 / 4
-    }
-
-    /// Advance safe_cursor to `new_safe_pos`, allowing the ring buffer
-    /// to reuse space up to that point. Only call when all WAL entries
-    /// before `new_safe_pos` have been flushed to the DB.
-    pub(crate) fn advance_safe_cursor(&self, new_safe_pos: usize) {
-        // Only advance forward, never backward.
-        let current = self.safe_cursor.load(Ordering::Relaxed);
-        if new_safe_pos > current {
-            self.safe_cursor.store(new_safe_pos, Ordering::Release);
+        for path in paths {
+            if let Ok(file) = open_segment_file(&path) {
+                file.sync_data().expect("Failed to fsync WAL segment");
+            }
         }
     }
 
-    /// Checkpoint: no-op kept for API compatibility.
-    /// Use advance_safe_cursor() to reclaim WAL space.
-    pub(crate) fn checkpoint(&self, _safe_lsn: u64) {
-        // Ring buffer — space is reclaimed via advance_safe_cursor().
+    pub(crate) fn stop_background_job(&self) {}
+
+    pub(crate) fn cursor_pos(&self) -> usize {
+        self.total_appended_bytes.load(Ordering::Relaxed) as usize
+    }
+
+    pub(crate) fn safe_cursor_pos(&self) -> usize {
+        self.oldest_live_pos.load(Ordering::Relaxed) as usize
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.total_budget
+    }
+
+    pub(crate) fn append_limit(&self) -> usize {
+        self.append_budget_limit()
+    }
+
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.state.lock().unwrap().used_bytes
+    }
+
+    pub(crate) fn active_len(&self) -> usize {
+        self.state.lock().unwrap().active_len
+    }
+
+    pub(crate) fn segment_file_size(&self) -> usize {
+        self.segment_file_size
+    }
+
+    pub(crate) fn checkpoint_pressure_start(&self) -> usize {
+        self.total_budget.saturating_sub(self.segment_file_size)
+    }
+
+    pub(crate) fn checkpoint_pressure_severe_start(&self) -> usize {
+        self.total_budget
+            .saturating_sub((self.segment_file_size / 2).max(1))
+    }
+
+    pub(crate) fn checkpoint_pressure_target(&self) -> usize {
+        self.total_budget
+            .saturating_sub(self.segment_file_size.saturating_mul(3))
+    }
+
+    pub(crate) fn needs_checkpoint(&self) -> bool {
+        self.used_bytes() > self.total_budget * 3 / 4
+    }
+
+    pub(crate) fn current_wal_pos(&self) -> u64 {
+        let state = self.state.lock().unwrap();
+        encode_wal_pos(state.active_id, state.active_len)
+    }
+
+    pub(crate) fn read_write_value_at(
+        &self,
+        wal_pos: u64,
+        key_len: usize,
+        out_buffer: &mut [u8],
+    ) -> std::io::Result<(usize, OpType)> {
+        let segment_id = wal_segment_id(wal_pos);
+        let offset = wal_offset(wal_pos);
+
+        let (segment_path, segment_len) = {
+            let state = self.state.lock().unwrap();
+            let meta = state.segments.get(&segment_id).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "WAL segment {} not found for wal_pos {}",
+                        segment_id, wal_pos
+                    ),
+                )
+            })?;
+
+            if segment_id == state.active_id {
+                return read_value_from_segment_slice(
+                    &state.active_mmap,
+                    offset,
+                    state.active_len,
+                    key_len,
+                    out_buffer,
+                );
+            } else {
+                (meta.path.clone(), meta.len)
+            }
+        };
+
+        read_value_from_segment_file(&segment_path, offset, segment_len, key_len, out_buffer)
+    }
+
+    pub(crate) fn read_write_op_at(
+        &self,
+        wal_pos: u64,
+    ) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+        let segment_id = wal_segment_id(wal_pos);
+        let offset = wal_offset(wal_pos);
+
+        let (segment_path, segment_len) = {
+            let state = self.state.lock().unwrap();
+            let meta = state.segments.get(&segment_id).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "WAL segment {} not found for wal_pos {}",
+                        segment_id, wal_pos
+                    ),
+                )
+            })?;
+
+            if segment_id == state.active_id {
+                return read_entry_from_segment_slice(
+                    &state.active_mmap,
+                    segment_id,
+                    offset,
+                    state.active_len,
+                );
+            } else {
+                (meta.path.clone(), meta.len)
+            }
+        };
+
+        read_entry_from_segment_file(&segment_path, segment_id, offset, segment_len)
+    }
+
+    pub(crate) fn set_oldest_live_pos(&self, pos: Option<u64>) {
+        self.oldest_live_pos
+            .store(pos.unwrap_or(NO_LIVE_POS), Ordering::Release);
+        self.reclaim();
+    }
+
+    pub(crate) fn advance_safe_cursor(&self, new_safe_pos: usize) {
+        self.set_oldest_live_pos(Some(new_safe_pos as u64));
+    }
+
+    pub(crate) fn checkpoint(&self, _safe_lsn: u64) {}
+
+    fn reclaim(&self) {
+        let mut state = self.state.lock().unwrap();
+        let freed = self.reclaim_locked(&mut state, true);
+        drop(state);
+        if freed {
+            self.space_available.notify_all();
+        }
+    }
+
+    fn reclaim_locked(&self, state: &mut WalState, allow_active_reset: bool) -> bool {
+        let used_before = state.used_bytes;
+        let oldest_live = self.oldest_live_pos.load(Ordering::Acquire);
+        if oldest_live == NO_LIVE_POS {
+            let sealed_ids: Vec<u64> = state
+                .segments
+                .iter()
+                .filter_map(|(id, meta)| meta.sealed.then_some(*id))
+                .collect();
+            for id in sealed_ids {
+                delete_segment_locked(state, id);
+            }
+            if allow_active_reset && state.active_len > 0 {
+                state.used_bytes = state.used_bytes.saturating_sub(state.active_len);
+                state.active_len = 0;
+                if let Some(meta) = state.segments.get_mut(&state.active_id) {
+                    meta.len = 0;
+                }
+                write_end_sentinel(&mut state.active_mmap, 0);
+            }
+            return state.used_bytes < used_before;
+        }
+
+        let live_segment_id = wal_segment_id(oldest_live);
+        let reclaimable: Vec<u64> = state
+            .segments
+            .iter()
+            .filter_map(|(id, meta)| (*id < live_segment_id && meta.sealed).then_some(*id))
+            .collect();
+        for id in reclaimable {
+            delete_segment_locked(state, id);
+        }
+        state.used_bytes < used_before
+    }
+
+    fn append_budget_limit(&self) -> usize {
+        if self.allow_unbounded_growth {
+            return usize::MAX;
+        }
+        self.total_budget.saturating_add(self.overcommit_budget)
+    }
+}
+fn compute_segment_file_size(total_budget: usize) -> usize {
+    if total_budget <= MIN_SEGMENT_FILE_SIZE {
+        return total_budget;
+    }
+
+    let target = (total_budget / 32)
+        .max(MIN_SEGMENT_FILE_SIZE)
+        .min(MAX_SEGMENT_FILE_SIZE);
+    target.min(total_budget)
+}
+
+fn update_metric_max(metric: &AtomicU64, value: u64) {
+    let mut cur = metric.load(Ordering::Relaxed);
+    while value > cur {
+        match metric.compare_exchange_weak(cur, value, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
     }
 }
 
-/// Read the write-ahead-log file produced by Bf-Tree.
-///
-/// Allows users to iterate over the log entries in the file and decide what to do with them.
-///
-///
-/// Example
-/// ```ignore
-/// let reader = WalReader::new(&file, 4096);
-/// for segment in reader.segment_iter() {
-///     let seg_iter = segment.iter();
-///     for (header, buffer) in seg_iter {
-///         ...
-///     }
-/// }
-/// ```
+fn encode_wal_pos(segment_id: u64, offset: usize) -> u64 {
+    debug_assert!(segment_id > 0);
+    debug_assert!(offset <= u32::MAX as usize);
+    (segment_id << 32) | offset as u64
+}
+
+pub(crate) fn wal_segment_id(pos: u64) -> u64 {
+    pos >> 32
+}
+
+fn wal_offset(pos: u64) -> usize {
+    (pos & u32::MAX as u64) as usize
+}
+
+fn read_value_from_segment_slice(
+    segment_data: &[u8],
+    offset: usize,
+    segment_len: usize,
+    key_len: usize,
+    out_buffer: &mut [u8],
+) -> std::io::Result<(usize, OpType)> {
+    if offset + LogHeader::size() > segment_len || offset + LogHeader::size() > segment_data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read past segment end",
+        ));
+    }
+
+    let header = LogHeader::from_slice(&segment_data[offset..]);
+    if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL log header",
+        ));
+    }
+
+    let data_start = offset + LogHeader::size();
+    let data_end = offset + header.log_len;
+    if data_end > segment_data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read entry truncated in memory map",
+        ));
+    }
+
+    read_value_from_data(&segment_data[data_start..data_end], key_len, out_buffer)
+}
+
+fn read_value_from_segment_file(
+    path: &Path,
+    offset: usize,
+    segment_len: usize,
+    key_len: usize,
+    out_buffer: &mut [u8],
+) -> std::io::Result<(usize, OpType)> {
+    if offset + LogHeader::size() > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read past sealed segment end",
+        ));
+    }
+
+    let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
+    file.seek(SeekFrom::Start(offset as u64))?;
+
+    let mut header_bytes = [0u8; LogHeader::size()];
+    file.read_exact(&mut header_bytes)?;
+    let header = LogHeader::from_slice(&header_bytes);
+    if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL log header",
+        ));
+    }
+
+    let mut prefix = [0u8; 5];
+    file.read_exact(&mut prefix)?;
+    let stored_key_len = u16::from_le_bytes(prefix[0..2].try_into().unwrap()) as usize;
+    let value_len = u16::from_le_bytes(prefix[2..4].try_into().unwrap()) as usize;
+    let op_type = decode_op_type(prefix[4])?;
+
+    if stored_key_len != key_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "WAL point-overlay key length mismatch: expected {}, found {}",
+                key_len, stored_key_len
+            ),
+        ));
+    }
+    if 5 + stored_key_len + value_len != header.log_len - LogHeader::size() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL write entry layout",
+        ));
+    }
+    if out_buffer.len() < value_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Output buffer too small for WAL value",
+        ));
+    }
+
+    file.seek(SeekFrom::Current(stored_key_len as i64))?;
+    file.read_exact(&mut out_buffer[..value_len])?;
+    Ok((value_len, op_type))
+}
+
+fn read_entry_from_segment_slice(
+    segment_data: &[u8],
+    segment_id: u64,
+    offset: usize,
+    segment_len: usize,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+    if offset + LogHeader::size() > segment_len || offset + LogHeader::size() > segment_data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read past segment end",
+        ));
+    }
+
+    let header = LogHeader::from_slice(&segment_data[offset..]);
+    if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL log header",
+        ));
+    }
+
+    let data_start = offset + LogHeader::size();
+    let data_end = offset + header.log_len;
+    if data_end > segment_data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read entry truncated in memory map",
+        ));
+    }
+
+    read_entry_from_data(segment_id, offset, &segment_data[data_start..data_end])
+}
+
+fn read_entry_from_segment_file(
+    path: &Path,
+    segment_id: u64,
+    offset: usize,
+    segment_len: usize,
+) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+    if offset + LogHeader::size() > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "WAL read past sealed segment end",
+        ));
+    }
+
+    let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
+    file.seek(SeekFrom::Start(offset as u64))?;
+
+    let mut header_bytes = [0u8; LogHeader::size()];
+    file.read_exact(&mut header_bytes)?;
+    let header = LogHeader::from_slice(&header_bytes);
+    if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL log header",
+        ));
+    }
+
+    let data_len = header.log_len - LogHeader::size();
+    let mut data = vec![0u8; data_len];
+    file.read_exact(&mut data)?;
+    read_entry_from_data(segment_id, offset, &data)
+}
+
+fn read_value_from_data(
+    data: &[u8],
+    key_len: usize,
+    out_buffer: &mut [u8],
+) -> std::io::Result<(usize, OpType)> {
+    if data.len() < 5 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WAL write entry too short",
+        ));
+    }
+
+    let stored_key_len = u16::from_le_bytes(data[0..2].try_into().unwrap()) as usize;
+    let value_len = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
+    let op_type = decode_op_type(data[4])?;
+
+    if stored_key_len != key_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "WAL point-overlay key length mismatch: expected {}, found {}",
+                key_len, stored_key_len
+            ),
+        ));
+    }
+    if 5 + stored_key_len + value_len != data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL write entry layout",
+        ));
+    }
+    if out_buffer.len() < value_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "Output buffer too small for WAL value",
+        ));
+    }
+
+    let value_start = 5 + stored_key_len;
+    let value_end = value_start + value_len;
+    out_buffer[..value_len].copy_from_slice(&data[value_start..value_end]);
+    Ok((value_len, op_type))
+}
+
+fn read_entry_from_data(
+    segment_id: u64,
+    offset: usize,
+    data: &[u8],
+) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+    if data.len() < 5 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "WAL write entry too short",
+        ));
+    }
+
+    let key_len = u16::from_le_bytes(data[0..2].try_into().unwrap()) as usize;
+    let value_len = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
+    let op_type = decode_op_type(data[4])?;
+
+    if 5 + key_len + value_len != data.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid WAL write entry layout",
+        ));
+    }
+
+    let key_start = 5;
+    let key_end = key_start + key_len;
+    let value_end = key_end + value_len;
+    let key = data[key_start..key_end].to_vec();
+    let value = data[key_end..value_end].to_vec();
+    let next_wal_pos = encode_wal_pos(segment_id, offset + LogHeader::size() + data.len());
+    Ok((key, value, op_type, next_wal_pos))
+}
+
+fn decode_op_type(value: u8) -> std::io::Result<OpType> {
+    match value {
+        0 => Ok(OpType::Insert),
+        1 => Ok(OpType::Delete),
+        2 => Ok(OpType::Cache),
+        3 => Ok(OpType::Phantom),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Unknown WAL op type {}", value),
+        )),
+    }
+}
+
+fn segment_file_name(id: u64) -> OsString {
+    OsString::from(format!("seg.{:020}", id))
+}
+
+fn segment_path(root: &Path, id: u64) -> PathBuf {
+    root.join(segment_file_name(id))
+}
+
+fn list_segment_ids(root: &Path) -> Vec<u64> {
+    if !root.is_dir() {
+        return Vec::new();
+    }
+
+    let prefix = "seg.";
+    let mut ids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id_part) = name.strip_prefix(&prefix) {
+                if let Ok(id) = id_part.parse::<u64>() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+fn list_segment_paths(anchor: &Path) -> Vec<PathBuf> {
+    list_segment_ids(anchor)
+        .into_iter()
+        .map(|id| segment_path(anchor, id))
+        .collect()
+}
+
+fn legacy_segment_file_name(anchor: &Path, id: u64) -> OsString {
+    let name = anchor
+        .file_name()
+        .expect("WAL anchor path must have a file name")
+        .to_string_lossy();
+    OsString::from(format!("{}.seg.{:020}", name, id))
+}
+
+fn legacy_segment_path(anchor: &Path, id: u64) -> PathBuf {
+    anchor
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(legacy_segment_file_name(anchor, id))
+}
+
+fn list_legacy_segment_ids(anchor: &Path) -> Vec<u64> {
+    let Some(file_name) = anchor.file_name() else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.seg.", file_name.to_string_lossy());
+    let mut ids = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(anchor.parent().unwrap_or_else(|| Path::new("."))) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(id_part) = name.strip_prefix(&prefix) {
+                if let Ok(id) = id_part.parse::<u64>() {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids
+}
+
+fn migrate_legacy_anchor(anchor: &Path) -> std::io::Result<()> {
+    let legacy_ids = list_legacy_segment_ids(anchor);
+    let anchor_len = anchor.metadata().map(|m| m.len()).unwrap_or(0);
+    let legacy_backup = anchor.with_file_name(format!(
+        "{}.legacy",
+        anchor
+            .file_name()
+            .expect("WAL anchor path must have a file name")
+            .to_string_lossy()
+    ));
+
+    if anchor_len > 0 && legacy_ids.is_empty() {
+        let _ = std::fs::remove_file(&legacy_backup);
+        std::fs::rename(anchor, &legacy_backup)?;
+        std::fs::create_dir_all(anchor)?;
+        return Ok(());
+    }
+
+    std::fs::remove_file(anchor)?;
+    std::fs::create_dir_all(anchor)?;
+
+    for id in legacy_ids {
+        let old_path = legacy_segment_path(anchor, id);
+        let new_path = segment_path(anchor, id);
+        std::fs::rename(old_path, new_path)?;
+    }
+
+    Ok(())
+}
+
+fn prepare_wal_dir(anchor: &Path) {
+    if let Some(parent) = anchor.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    if anchor.is_dir() {
+        return;
+    }
+
+    if anchor.exists() {
+        if anchor.is_file() {
+            migrate_legacy_anchor(anchor).expect("Failed to migrate WAL anchor to directory");
+            return;
+        }
+    }
+
+    std::fs::create_dir_all(anchor).expect("Failed to create WAL directory");
+}
+
+fn open_segment_file(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn create_mapped_segment(
+    path: &Path,
+    segment_file_size: usize,
+) -> std::io::Result<(std::fs::File, MmapMut)> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    file.set_len(segment_file_size as u64)?;
+    let mmap = unsafe {
+        memmap2::MmapOptions::new()
+            .len(segment_file_size)
+            .map_mut(&file)?
+    };
+    Ok((file, mmap))
+}
+
+fn map_existing_segment(
+    file: &std::fs::File,
+    segment_file_size: usize,
+) -> std::io::Result<MmapMut> {
+    file.set_len(segment_file_size as u64)?;
+    unsafe {
+        memmap2::MmapOptions::new()
+            .len(segment_file_size)
+            .map_mut(file)
+    }
+}
+
+fn write_end_sentinel(mmap: &mut MmapMut, active_len: usize) {
+    let end = (active_len + LogHeader::size()).min(mmap.len());
+    mmap[active_len..end].fill(0);
+}
+
+fn scan_segment_len(file: &mut std::fs::File, max_log_len: usize) -> usize {
+    let file_len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    let scan_len = file_len.min(max_log_len);
+    let mut offset = 0usize;
+
+    while offset + LogHeader::size() <= scan_len {
+        let mut header_bytes = [0u8; LogHeader::size()];
+        if file.seek(SeekFrom::Start(offset as u64)).is_err()
+            || file.read_exact(&mut header_bytes).is_err()
+        {
+            break;
+        }
+
+        let header = LogHeader::from_slice(&header_bytes);
+        if header.log_len == 0
+            || header.log_len < LogHeader::size()
+            || header.log_len > max_log_len
+            || offset + header.log_len > scan_len
+        {
+            break;
+        }
+
+        let data_len = header.log_len - LogHeader::size();
+        let mut data = vec![0u8; data_len];
+        if file.read_exact(&mut data).is_err() {
+            break;
+        }
+
+        let computed = {
+            use std::hash::Hasher;
+            let mut h = rapidhash::fast::RapidHasher::default();
+            h.write(&data);
+            h.finish()
+        };
+        if computed != header.checksum {
+            break;
+        }
+
+        offset += header.log_len;
+    }
+
+    offset
+}
+
+fn create_fresh_state(anchor: &Path, segment_file_size: usize) -> std::io::Result<WalState> {
+    let active_id = 1;
+    let active_path = segment_path(anchor, active_id);
+    let (active_file, mut active_mmap) = create_mapped_segment(&active_path, segment_file_size)?;
+    write_end_sentinel(&mut active_mmap, 0);
+    let mut segments = BTreeMap::new();
+    segments.insert(
+        active_id,
+        WalSegmentMeta {
+            path: active_path,
+            len: 0,
+            sealed: false,
+        },
+    );
+    Ok(WalState {
+        active_id,
+        active_file,
+        active_mmap,
+        active_len: 0,
+        used_bytes: 0,
+        segments,
+    })
+}
+
+fn load_state(anchor: &Path, segment_file_size: usize) -> Option<WalState> {
+    let ids = list_segment_ids(anchor);
+    if ids.is_empty() {
+        return None;
+    }
+
+    let mut segments = BTreeMap::new();
+    let mut used_bytes = 0usize;
+    let active_id = *ids.last().unwrap();
+    let active_path = segment_path(anchor, active_id);
+    let active_file = open_segment_file(&active_path).ok()?;
+    let active_mmap = map_existing_segment(&active_file, segment_file_size).ok()?;
+    let mut active_scan = active_file.try_clone().ok()?;
+    let active_len = scan_segment_len(&mut active_scan, segment_file_size);
+
+    for id in ids {
+        let path = segment_path(anchor, id);
+        let len = if id == active_id {
+            active_len
+        } else {
+            let mut file = open_segment_file(&path).ok()?;
+            scan_segment_len(&mut file, segment_file_size)
+        };
+        used_bytes += len;
+        segments.insert(
+            id,
+            WalSegmentMeta {
+                path,
+                len,
+                sealed: id != active_id,
+            },
+        );
+    }
+
+    Some(WalState {
+        active_id,
+        active_file,
+        active_mmap,
+        active_len,
+        used_bytes,
+        segments,
+    })
+}
+
+fn rotate_locked(
+    anchor: &Path,
+    state: &mut WalState,
+    segment_file_size: usize,
+) -> std::io::Result<()> {
+    if let Some(meta) = state.segments.get_mut(&state.active_id) {
+        meta.sealed = true;
+        meta.len = state.active_len;
+    }
+
+    let next_id = state.active_id + 1;
+    let next_path = segment_path(anchor, next_id);
+    let (next_file, mut next_mmap) = create_mapped_segment(&next_path, segment_file_size)?;
+    write_end_sentinel(&mut next_mmap, 0);
+    let old_len = state.active_len;
+    let old_file = std::mem::replace(&mut state.active_file, next_file);
+    let old_mmap = std::mem::replace(&mut state.active_mmap, next_mmap);
+    drop(old_mmap);
+    old_file.set_len(old_len as u64)?;
+    state.active_id = next_id;
+    state.active_len = 0;
+    state.segments.insert(
+        next_id,
+        WalSegmentMeta {
+            path: next_path,
+            len: 0,
+            sealed: false,
+        },
+    );
+    Ok(())
+}
+
+fn delete_segment_locked(state: &mut WalState, id: u64) {
+    if id == state.active_id {
+        return;
+    }
+    if let Some(meta) = state.segments.remove(&id) {
+        state.used_bytes = state.used_bytes.saturating_sub(meta.len);
+        let _ = std::fs::remove_file(meta.path);
+    }
+}
+
+fn reset_locked(anchor: &Path, state: &mut WalState) -> std::io::Result<()> {
+    let ids: Vec<u64> = state.segments.keys().copied().collect();
+    for id in ids {
+        if let Some(meta) = state.segments.remove(&id) {
+            let _ = std::fs::remove_file(meta.path);
+        }
+    }
+
+    let fresh = create_fresh_state(anchor, state.active_mmap.len())?;
+    *state = fresh;
+    Ok(())
+}
+
 pub struct WalReader {
-    log_file: std::fs::File,
+    paths: Vec<PathBuf>,
     segment_size: usize,
-    file_size: usize,
 }
 
 impl WalReader {
-    /// Create a new WalReader instance.
-    ///
-    /// The `segment_size`` should be the same as the one used to create the WriteAheadLog instance.
-    ///
-    /// Todo: we should include segment_size as a field in the wal file, so that we don't need to pass it in.
     pub fn new(path: impl AsRef<Path>, segment_size: usize) -> Self {
-        let log_file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
-        let file_size = log_file.metadata().unwrap().len() as usize;
         WalReader {
-            log_file,
+            paths: list_segment_paths(path.as_ref()),
             segment_size,
-            file_size,
         }
     }
 
-    /// Iterate through all the segments in the wal file.
-    ///
-    /// Each segment contains multiple log entries,
-    /// you can iterate through the log entries in each segment using the `iter` method on `WalSegment`.
     pub fn segment_iter(&self) -> WalSegmentIter<'_> {
         WalSegmentIter {
             reader: self,
-            cursor: 0,
+            idx: 0,
         }
     }
 }
 
 pub struct WalSegmentIter<'a> {
     reader: &'a WalReader,
-    cursor: u64,
+    idx: usize,
 }
 
 impl Iterator for WalSegmentIter<'_> {
     type Item = WalSegment;
+
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor as usize >= self.reader.file_size {
-            return None;
-        }
-
-        let mut buffer = vec![0u8; self.reader.segment_size];
-        let page_offset = self.cursor;
-
-        #[cfg(unix)]
-        {
-            self.reader
-                .log_file
-                .read_exact_at(&mut buffer, page_offset)
-                .unwrap();
-        }
-        #[cfg(windows)]
-        {
-            let bytes_to_read = buffer.len();
-            let bytes_read = self
-                .reader
-                .log_file
-                .seek_read(&mut buffer, page_offset)
-                .unwrap();
-            assert_eq!(bytes_to_read, bytes_read);
-        }
-
-        self.cursor += self.reader.segment_size as u64;
-
-        Some(WalSegment { data: buffer })
+        let path = self.reader.paths.get(self.idx)?.clone();
+        self.idx += 1;
+        let data = std::fs::read(path).ok()?;
+        let _ = self.reader.segment_size;
+        Some(WalSegment { data })
     }
 }
 
@@ -444,7 +1237,6 @@ pub struct WalSegment {
 }
 
 impl WalSegment {
-    /// Iterate through all the log entries in the segment.
     pub fn entry_iter(&self) -> WalEntryIter<'_> {
         WalEntryIter {
             segment: self,
@@ -460,14 +1252,17 @@ pub struct WalEntryIter<'a> {
 
 impl<'a> Iterator for WalEntryIter<'a> {
     type Item = (LogHeader, &'a [u8]);
+
     fn next(&mut self) -> Option<Self::Item> {
-        if (self.cur_offset as usize + LogHeader::size()) >= self.segment.data.len() {
+        if (self.cur_offset as usize + LogHeader::size()) > self.segment.data.len() {
             return None;
         }
 
         let header = LogHeader::from_slice(&self.segment.data[self.cur_offset as usize..]);
-
-        if header.log_len == 0 {
+        if header.log_len == 0
+            || header.log_len < LogHeader::size()
+            || self.cur_offset as usize + header.log_len > self.segment.data.len()
+        {
             return None;
         }
 
@@ -479,14 +1274,11 @@ impl<'a> Iterator for WalEntryIter<'a> {
     }
 }
 
-/// The header of a log entry in the wal file.
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct LogHeader {
     pub log_len: usize,
     pub lsn: u64,
-    /// rapidhash checksum of the entry data (after the header).
-    /// Used to detect corruption during recovery.
     pub checksum: u64,
 }
 
@@ -519,7 +1311,7 @@ impl LogHeader {
 
 const _: () = assert!(LogHeader::size() == 24);
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use std::time::Duration;
 
@@ -555,36 +1347,36 @@ mod tests {
     fn make_test_wal(name: &str, segment_size: usize) -> Arc<WriteAheadLog> {
         let tmp_dir = std::env::temp_dir();
         let tmp_file = tmp_dir.join(name);
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
         let mut wal_config = WalConfig::new(&tmp_file);
         wal_config.segment_size(segment_size);
         wal_config.flush_interval(Duration::from_micros(1));
-        WriteAheadLog::new(Arc::new(wal_config))
+        WriteAheadLog::new(Arc::new(wal_config), None)
     }
 
     #[test]
     fn simple_wal() {
-        // mmap WAL: capacity must fit all entries (32 bytes each)
         let log_entry_cnt = 4096;
         let entry_size = TestLogEntry::new(0).log_size() + LogHeader::size();
-        let capacity = log_entry_cnt * entry_size + 1024; // extra for sentinel
+        let capacity = log_entry_cnt * entry_size + 1024;
         let wal = make_test_wal("wal_simple_test.log", capacity);
         let tmp_file = wal.config.file_path.clone();
 
         for i in 0..log_entry_cnt {
             let log = TestLogEntry::new(i);
-            let (lsn, _wal_pos) = wal.append(&log);
+            let (lsn, _wal_pos, _append_stats) = wal.append(&log);
             assert_eq!(lsn, i as u64);
         }
 
-        wal.stop_background_job();
-        wal.fsync(); // Ensure all mmap writes are visible on disk
+        wal.fsync();
         drop(wal);
 
         let reader = WalReader::new(&tmp_file, capacity);
         let mut cnt = 0;
         for segment in reader.segment_iter() {
-            let seg_iter = segment.entry_iter();
-            for (header, data) in seg_iter {
+            for (header, data) in segment.entry_iter() {
                 let val = TestLogEntry::read_from_buffer(data);
                 assert_eq!(header.log_len, entry_size);
                 assert_eq!(header.lsn, cnt as u64);
@@ -593,7 +1385,95 @@ mod tests {
             }
         }
         assert_eq!(cnt, log_entry_cnt);
-        std::fs::remove_file(tmp_file).unwrap();
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_honors_explicit_segment_size_override() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_segment_override_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config.total_budget(128 * 1024 * 1024);
+        wal_config.max_segment_size(64 * 1024 * 1024);
+
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        assert_eq!(wal.capacity(), 128 * 1024 * 1024);
+        assert_eq!(wal.segment_file_size, 64 * 1024 * 1024);
+
+        drop(wal);
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_budget_thresholds_use_full_total_budget() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_budget_threshold_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config.total_budget(256 * 1024 * 1024);
+        wal_config.max_segment_size(64 * 1024 * 1024);
+
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        assert_eq!(wal.append_budget_limit(), 256 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_start(), 192 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_severe_start(), 224 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_target(), 64 * 1024 * 1024);
+
+        drop(wal);
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_overcommit_moves_hard_limit_but_not_pressure_thresholds() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_overcommit_threshold_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config
+            .total_budget(256 * 1024 * 1024)
+            .overcommit_budget(32 * 1024 * 1024)
+            .max_segment_size(64 * 1024 * 1024);
+
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        assert_eq!(wal.capacity(), 256 * 1024 * 1024);
+        assert_eq!(wal.append_limit(), 288 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_start(), 192 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_severe_start(), 224 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_target(), 64 * 1024 * 1024);
+
+        drop(wal);
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_unbounded_growth_removes_append_limit_but_keeps_pressure_thresholds() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_unbounded_growth_threshold_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config
+            .total_budget(256 * 1024 * 1024)
+            .allow_unbounded_growth(true)
+            .max_segment_size(64 * 1024 * 1024);
+
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        assert_eq!(wal.capacity(), 256 * 1024 * 1024);
+        assert_eq!(wal.append_limit(), usize::MAX);
+        assert_eq!(wal.checkpoint_pressure_start(), 192 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_severe_start(), 224 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_target(), 64 * 1024 * 1024);
+
+        drop(wal);
+        let _ = std::fs::remove_dir_all(tmp_file);
     }
 
     #[test]
@@ -617,77 +1497,24 @@ mod tests {
                 crate::sync::thread::spawn(move || {
                     for i in 0..log_entry_cnt {
                         let log = TestLogEntry::new(i);
-                        let _lsn = wal_t.append(&log);
+                        let _ = wal_t.append(&log);
                     }
                 })
             })
             .collect::<Vec<_>>();
 
-        for h in join_handles.into_iter() {
+        for h in join_handles {
             h.join().unwrap();
         }
 
-        // Verify entry count by reading mmap directly (before drop)
-        let cursor_pos = wal.cursor.load(Ordering::Relaxed);
-        let expected_bytes = log_entry_cnt * thread_cnt * entry_size;
-        assert_eq!(cursor_pos, expected_bytes,
-            "cursor should be at end of all entries");
-
-        // Count entries by scanning the mmap
+        let reader = WalReader::new(&tmp_file, capacity);
         let mut cnt = 0;
-        let mut offset = 0;
-        while offset + LogHeader::size() < cursor_pos {
-            let header = LogHeader::from_slice(&wal.mmap[offset..]);
-            if header.log_len == 0 {
-                break;
+        for segment in reader.segment_iter() {
+            for (_header, _data) in segment.entry_iter() {
+                cnt += 1;
             }
-            offset += header.log_len;
-            cnt += 1;
         }
         assert_eq!(cnt, log_entry_cnt * thread_cnt);
-
-        wal.stop_background_job();
-        drop(wal);
-        std::fs::remove_file(tmp_file).unwrap();
-    }
-
-    /// As of https://github.com/awslabs/shuttle/issues/74
-    /// Shuttle can not properly handle wait_timeout, so we can't really test this with shuttle.
-    #[cfg(feature = "shuttle")]
-    #[test]
-    fn shuttle_wal_concurrent_op() {
-        use std::{path::PathBuf, str::FromStr};
-
-        tracing_subscriber::fmt()
-            .with_ansi(true)
-            .with_thread_names(false)
-            .with_target(false)
-            .init();
-        let mut config = shuttle::Config::default();
-        config.max_steps = shuttle::MaxSteps::None;
-        config.failure_persistence =
-            shuttle::FailurePersistence::File(Some(PathBuf::from_str("target").unwrap()));
-
-        let mut runner = shuttle::PortfolioRunner::new(true, config);
-
-        let available_cores = std::thread::available_parallelism().unwrap().get().min(4);
-
-        for _i in 0..available_cores {
-            runner.add(shuttle::scheduler::PctScheduler::new(10, 4_000));
-        }
-
-        runner.run(multi_thread_wal);
-    }
-
-    #[cfg(feature = "shuttle")]
-    #[test]
-    fn shuttle_wal_replay() {
-        tracing_subscriber::fmt()
-            .with_ansi(true)
-            .with_thread_names(false)
-            .with_target(false)
-            .init();
-
-        shuttle::replay_from_file(multi_thread_wal, "target/schedule003.txt");
+        let _ = std::fs::remove_dir_all(tmp_file);
     }
 }

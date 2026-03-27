@@ -798,23 +798,117 @@ impl CircularBuffer {
     /// let v = unsafe { buffer.acquire_exclusive_dealloc_handle(ptr).unwrap() };
     /// buffer.dealloc(v);
     /// ```
-    pub fn evict_n<T>(&self, n: usize, mut callback: T) -> Result<u32, CircularBufferError>
+    pub fn evict_n<T>(&self, n: usize, callback: T) -> Result<u32, CircularBufferError>
     where
         T: FnMut(TombstoneHandle) -> Result<TombstoneHandle, TombstoneHandle>,
     {
-        let mut cur_n = 0;
-        let mut cur_evicted = 0;
-        while cur_n < n {
-            let evicted = self.evict_one(&mut callback);
-            match evicted {
-                None => return Ok(cur_evicted),
-                Some(v) => {
-                    cur_evicted += v;
-                    cur_n += 1;
+        self.evict_n_with_count(n, callback)
+            .map(|(bytes, _count)| bytes)
+    }
+
+    pub fn evict_n_with_count<T>(
+        &self,
+        n: usize,
+        mut callback: T,
+    ) -> Result<(u32, usize), CircularBufferError>
+    where
+        T: FnMut(TombstoneHandle) -> Result<TombstoneHandle, TombstoneHandle>,
+    {
+        let reserved = match self.reserve_evict_batch(n) {
+            Some(v) => v,
+            None => return Ok((0, 0)),
+        };
+
+        let mut evicted_bytes = 0u32;
+        for start_addr in &reserved {
+            evicted_bytes += self.evict_reserved(*start_addr, &mut callback);
+        }
+
+        let (_lock, states) = self.lock_states();
+        _ = self.try_bump_head_address_to_evicting_addr(states);
+        Ok((evicted_bytes, reserved.len()))
+    }
+
+    fn reserve_evict_batch(&self, n: usize) -> Option<Vec<usize>> {
+        if n == 0 {
+            return None;
+        }
+
+        let (lock, states) = self.lock_states();
+        let mut evicting_addr = states.evicting_addr;
+        let tail_addr = states.tail_addr();
+
+        if evicting_addr == tail_addr {
+            #[cfg(all(feature = "shuttle", test))]
+            {
+                shuttle::thread::yield_now();
+            }
+            return None;
+        }
+
+        let mut reserved = Vec::with_capacity(n.min(64));
+        while reserved.len() < n && evicting_addr != tail_addr {
+            reserved.push(evicting_addr);
+            let evicting_meta = self.get_meta(evicting_addr);
+            let size = evicting_meta.size as usize;
+            evicting_addr += size + CB_ALLOC_META_SIZE;
+        }
+        states.evicting_addr = evicting_addr;
+        drop(lock);
+        Some(reserved)
+    }
+
+    fn evict_reserved<T>(&self, start_addr: usize, callback: &mut T) -> u32
+    where
+        T: FnMut(TombstoneHandle) -> Result<TombstoneHandle, TombstoneHandle>,
+    {
+        let meta = self.get_meta(start_addr);
+        let size = meta.size as usize;
+        let advance = size + CB_ALLOC_META_SIZE;
+        let data_ptr = meta.data_ptr();
+
+        let backoff = Backoff::new();
+
+        loop {
+            let h = unsafe { self.acquire_exclusive_dealloc_handle(data_ptr) };
+            match h {
+                Ok(v) => match callback(v) {
+                    Ok(h) => {
+                        self.dealloc_inner(h, false);
+                        meta.states.tombstone_to_evicted();
+                        break;
+                    }
+                    Err(h) => {
+                        drop(h);
+                        backoff.spin();
+                    }
+                },
+                Err(_) => {
+                    let state = meta.states.state();
+
+                    if state == MetaState::NotReady {
+                        // do nothing and wait for the ptr to be ready.
+                    } else {
+                        if state == MetaState::Tombstone {
+                            meta.states.tombstone_to_evicted();
+                            break;
+                        }
+                        if state == MetaState::FreeListed {
+                            let found =
+                                self.free_list.find_and_remove(data_ptr, meta.size as usize);
+                            if found {
+                                meta.states.free_list_to_tombstone();
+                                meta.states.tombstone_to_evicted();
+                                break;
+                            }
+                        }
+                    }
+                    backoff.spin();
                 }
             }
         }
-        Ok(cur_evicted)
+
+        advance as u32
     }
 
     fn get_meta(&self, logical_address: usize) -> &AllocMeta {
@@ -1000,7 +1094,7 @@ impl<'a> Iterator for AllocatedIter<'a> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
     use crate::{BfTree, Config};

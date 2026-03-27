@@ -52,6 +52,11 @@ pub struct Config {
     pub(crate) cache_only: bool,
     pub(crate) evict_target_size: usize,
     pub(crate) mem_pages_max_bytes: usize,
+    pub(crate) mem_pages_max_pages: usize,
+    pub(crate) defer_mem_page_replay: bool,
+    pub(crate) seal_mem_page_overlay: bool,
+    pub(crate) point_wal_overlay: bool,
+    pub(crate) slow_insert_trace_threshold_ns: u64,
 }
 
 impl Clone for Config {
@@ -76,6 +81,11 @@ impl Clone for Config {
             cache_only: self.cache_only,
             evict_target_size: self.evict_target_size,
             mem_pages_max_bytes: self.mem_pages_max_bytes,
+            mem_pages_max_pages: self.mem_pages_max_pages,
+            defer_mem_page_replay: self.defer_mem_page_replay,
+            seal_mem_page_overlay: self.seal_mem_page_overlay,
+            point_wal_overlay: self.point_wal_overlay,
+            slow_insert_trace_threshold_ns: self.slow_insert_trace_threshold_ns,
         }
     }
 }
@@ -145,6 +155,11 @@ impl Default for Config {
             cache_only: false,
             evict_target_size: 1024,
             mem_pages_max_bytes: 2 * 1024 * 1024 * 1024, // 2GB default
+            mem_pages_max_pages: usize::MAX,
+            defer_mem_page_replay: false,
+            seal_mem_page_overlay: false,
+            point_wal_overlay: false,
+            slow_insert_trace_threshold_ns: 0,
         }
     }
 }
@@ -208,6 +223,11 @@ impl Config {
             cache_only: config_file.cache_only,
             evict_target_size: 1024,
             mem_pages_max_bytes: 2 * 1024 * 1024 * 1024,
+            mem_pages_max_pages: usize::MAX,
+            defer_mem_page_replay: false,
+            seal_mem_page_overlay: false,
+            point_wal_overlay: false,
+            slow_insert_trace_threshold_ns: 0,
         }
     }
 
@@ -302,10 +322,71 @@ impl Config {
     }
 
     /// Maximum bytes for mem_pages (eviction delta store). Default: 2GB.
+    /// This only tracks buffered key/value payload bytes, not map/container overhead.
     /// When exceeded, eviction drops records instead of adding to mem_pages.
     /// Those records are still in the WAL for crash recovery.
     pub fn mem_pages_max_bytes(&mut self, bytes: usize) -> &mut Self {
         self.mem_pages_max_bytes = bytes;
+        self
+    }
+
+    /// Maximum number of mem_pages page entries (eviction delta pages).
+    /// Default: unlimited.
+    ///
+    /// Unlike mem_pages_max_bytes, this is a deterministic cap on the number of
+    /// per-page containers, which is often a better proxy for RSS when many pages
+    /// hold only a few buffered records.
+    pub fn mem_pages_max_pages(&mut self, pages: usize) -> &mut Self {
+        self.mem_pages_max_pages = pages;
+        self
+    }
+
+    /// Default: false
+    ///
+    /// Experimental: leave evicted mem_pages records as an overlay instead of
+    /// eagerly replaying them back into newly merged cache pages. Point reads
+    /// consult the overlay first when this is enabled.
+    pub fn defer_mem_page_replay(&mut self, defer: bool) -> &mut Self {
+        self.defer_mem_page_replay = defer;
+        self
+    }
+
+    /// Default: false
+    ///
+    /// Experimental: checkpoint moves mutable mem_pages batches into a sealed
+    /// in-memory overlay tier instead of merging them back into base pages.
+    /// Point reads consult the sealed overlay after mem_pages. This delays
+    /// base-page materialization but scans are not overlay-aware yet.
+    pub fn seal_mem_page_overlay(&mut self, enable: bool) -> &mut Self {
+        self.seal_mem_page_overlay = enable;
+        self
+    }
+
+    /// Default: false
+    ///
+    /// Experimental: keep exact-key writes queryable directly from a
+    /// WAL-backed key overlay instead of materializing them into the B-tree
+    /// immediately. Point reads stay correct; scans are unsupported.
+    pub fn point_wal_overlay(&mut self, enable: bool) -> &mut Self {
+        self.point_wal_overlay = enable;
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit a structured trace log for any insert that takes at least this many
+    /// milliseconds end-to-end.
+    pub fn slow_insert_trace_ms(&mut self, threshold_ms: u64) -> &mut Self {
+        self.slow_insert_trace_threshold_ns = threshold_ms.saturating_mul(1_000_000);
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit a structured trace log for any insert that takes at least this many
+    /// nanoseconds end-to-end.
+    pub fn slow_insert_trace_threshold_ns(&mut self, threshold_ns: u64) -> &mut Self {
+        self.slow_insert_trace_threshold_ns = threshold_ns;
         self
     }
 
@@ -502,14 +583,17 @@ impl Config {
 pub struct WalConfig {
     pub(crate) file_path: PathBuf,
     pub(crate) flush_interval: Duration,
-    pub(crate) segment_size: usize,
+    pub(crate) total_budget: usize,
+    pub(crate) overcommit_budget: usize,
+    pub(crate) allow_unbounded_growth: bool,
+    pub(crate) max_segment_size: Option<usize>,
     pub(crate) storage_backend: StorageBackend,
 }
 
 impl WalConfig {
     /// Default: same directory as the file_path
     ///
-    /// The path to write the write ahead log.
+    /// The directory path to store the write ahead log segments in.
     /// Advanced users may want to change the WAL to point to a different location
     /// to leverage different storage patterns
     /// (WAL is always sequence write and requires durability).
@@ -517,7 +601,10 @@ impl WalConfig {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
             flush_interval: Duration::from_millis(1),
-            segment_size: 1024 * 1024 * 1024,
+            total_budget: 1024 * 1024 * 1024,
+            overcommit_budget: 0,
+            allow_unbounded_growth: false,
+            max_segment_size: None,
             storage_backend: StorageBackend::Std,
         }
     }
@@ -528,9 +615,46 @@ impl WalConfig {
         self
     }
 
-    /// Default: 1MB
+    /// Total live WAL budget across all segments. Default: 1GiB.
+    ///
+    /// Once unreclaimed WAL usage reaches this budget, appends will backpressure
+    /// until checkpoint/reclaim frees space.
+    pub fn total_budget(&mut self, bytes: usize) -> &mut Self {
+        self.total_budget = bytes;
+        self
+    }
+
+    /// Extra transient WAL headroom beyond `total_budget` before appends block.
+    ///
+    /// Checkpoint pressure still starts from the nominal `total_budget`; this only
+    /// moves the hard stop for writers. Default: 0.
+    pub fn overcommit_budget(&mut self, bytes: usize) -> &mut Self {
+        self.overcommit_budget = bytes;
+        self
+    }
+
+    /// Default: false
+    ///
+    /// When enabled, `total_budget` remains a checkpoint pressure signal, but it
+    /// no longer acts as a hard append stop. WAL usage may grow until disk or
+    /// process limits are reached.
+    pub fn allow_unbounded_growth(&mut self, allow: bool) -> &mut Self {
+        self.allow_unbounded_growth = allow;
+        self
+    }
+
+    /// Maximum size of a single WAL segment file. Default: auto (capped at 16MiB).
+    ///
+    /// This affects rotation/reclaim granularity and the size of the active mmap,
+    /// but not the total WAL capacity.
+    pub fn max_segment_size(&mut self, bytes: usize) -> &mut Self {
+        self.max_segment_size = Some(bytes);
+        self
+    }
+
+    /// Legacy alias for total WAL budget.
     pub fn segment_size(&mut self, size: usize) -> &mut Self {
-        self.segment_size = size;
+        self.total_budget(size);
         self
     }
 
@@ -543,7 +667,7 @@ impl WalConfig {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
 
@@ -575,6 +699,34 @@ mod tests {
         let another_leaf_page_size = 16384;
         config.leaf_page_size(another_leaf_page_size);
         assert_eq!(config.get_leaf_page_size(), another_leaf_page_size);
+    }
+
+    #[test]
+    fn test_wal_config_separates_total_budget_and_max_segment_size() {
+        let mut wal = WalConfig::new("test-wal");
+
+        wal.total_budget(128 * 1024 * 1024)
+            .max_segment_size(64 * 1024 * 1024);
+
+        assert_eq!(wal.total_budget, 128 * 1024 * 1024);
+        assert_eq!(wal.overcommit_budget, 0);
+        assert_eq!(wal.max_segment_size, Some(64 * 1024 * 1024));
+
+        // Legacy alias still means total live WAL budget for compatibility.
+        wal.segment_size(256 * 1024 * 1024);
+        assert_eq!(wal.total_budget, 256 * 1024 * 1024);
+        assert_eq!(wal.overcommit_budget, 0);
+        assert_eq!(wal.max_segment_size, Some(64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn test_wal_config_overcommit_budget() {
+        let mut wal = WalConfig::new("test-wal");
+        wal.total_budget(128 * 1024 * 1024)
+            .overcommit_budget(32 * 1024 * 1024);
+
+        assert_eq!(wal.total_budget, 128 * 1024 * 1024);
+        assert_eq!(wal.overcommit_budget, 32 * 1024 * 1024);
     }
 
     #[test]

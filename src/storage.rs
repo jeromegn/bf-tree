@@ -264,17 +264,30 @@ impl LeafStorage {
     /// Returns the actual n
     pub(crate) fn evict_from_buffer(
         &self,
-        mut callback: impl FnMut(&TombstoneHandle) -> Result<(), TreeError>,
+        callback: impl FnMut(&TombstoneHandle) -> Result<(), TreeError>,
     ) -> Result<u32, TreeError> {
+        let (advanced, _items) = self.evict_from_buffer_batch(1, callback)?;
+        Ok(advanced)
+    }
+
+    pub(crate) fn evict_from_buffer_batch(
+        &self,
+        max_items: usize,
+        mut callback: impl FnMut(&TombstoneHandle) -> Result<(), TreeError>,
+    ) -> Result<(u32, usize), TreeError> {
         let mut callback = |h| -> Result<TombstoneHandle, TombstoneHandle> {
             match callback(&h) {
                 Ok(_) => Ok(h),
                 Err(_e) => Err(h),
             }
         };
-        let advanced = self.circular_buffer.evict_one(&mut callback).unwrap_or(0);
-
-        Ok(advanced)
+        self.circular_buffer
+            .evict_n_with_count(max_items, &mut callback)
+            .map_err(|err| match err {
+                crate::circular_buffer::CircularBufferError::Full
+                | crate::circular_buffer::CircularBufferError::EmptyAlloc
+                | crate::circular_buffer::CircularBufferError::WouldBlock => TreeError::NeedRestart,
+            })
     }
 
     /// Returns the dealloc handle.
@@ -406,7 +419,7 @@ pub(crate) fn make_vfs(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use std::sync::Arc;
 

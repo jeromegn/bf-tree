@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use bf_tree::{BfTree, Config, WalConfig};
+use std::sync::Arc;
 
 fn main() {
     let dir = tempfile::tempdir().unwrap();
@@ -25,10 +25,21 @@ fn main() {
 
     println!("Leaf pages:  {}", leaves);
     println!("Inner nodes: {}", inners);
-    println!("Mapping table: {} entries x 16 bytes = {} KB", leaves, leaves * 16 / 1024);
-    println!("Inner nodes:   {} x 4096 bytes = {} KB", inners, inners * 4096 / 1024);
-    println!("Total index:   {} KB ({:.1} MB)", (leaves * 16 + inners * 4096) / 1024,
-        (leaves * 16 + inners * 4096) as f64 / 1048576.0);
+    println!(
+        "Mapping table: {} entries x 16 bytes = {} KB",
+        leaves,
+        leaves * 16 / 1024
+    );
+    println!(
+        "Inner nodes:   {} x 4096 bytes = {} KB",
+        inners,
+        inners * 4096 / 1024
+    );
+    println!(
+        "Total index:   {} KB ({:.1} MB)",
+        (leaves * 16 + inners * 4096) / 1024,
+        (leaves * 16 + inners * 4096) as f64 / 1048576.0
+    );
 
     let db_size = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     println!("DB file:       {:.1} MB", db_size as f64 / 1048576.0);

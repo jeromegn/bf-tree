@@ -7,11 +7,12 @@ use crate::{
     mini_page_op::{
         upgrade_to_full_page, LeafEntrySLocked, LeafEntryXLocked, LeafOperations, MergeResult,
     },
-    nodes::leaf_node::{GetScanRecordByPosResult, MiniPageNextLevel},
+    nodes::leaf_node::{GetScanRecordByPosResult, MiniPageNextLevel, OpType},
     storage::PageLocation,
     utils::{inner_lock::ReadGuard, Backoff},
     BfTree,
 };
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 pub(crate) enum ScanError {
     NeedMergeMiniPage,
@@ -37,6 +38,114 @@ impl ScanPosition {
             ScanPosition::Full(offset) => *offset += 1,
         }
     }
+}
+
+struct OverlayScanState {
+    records: Vec<(Vec<u8>, Vec<u8>)>,
+    pos: usize,
+}
+
+impl OverlayScanState {
+    fn new(records: Vec<(Vec<u8>, Vec<u8>)>, start_key: &[u8]) -> Self {
+        let pos = records
+            .binary_search_by(|(key, _)| key.as_slice().cmp(start_key))
+            .unwrap_or_else(|pos| pos);
+        Self { records, pos }
+    }
+
+    fn next(
+        &mut self,
+        out_buffer: &mut [u8],
+        return_field: ScanReturnField,
+        end_key: &Option<Vec<u8>>,
+    ) -> GetScanRecordByPosResult {
+        if self.pos >= self.records.len() {
+            return GetScanRecordByPosResult::EndOfLeaf;
+        }
+
+        let (key, value) = &self.records[self.pos];
+        if let Some(bound_key) = end_key {
+            if key.as_slice() > bound_key.as_slice() {
+                return GetScanRecordByPosResult::BoundKeyExceeded;
+            }
+        }
+
+        let key_len = key.len();
+        let value_len = value.len();
+        match return_field {
+            ScanReturnField::Value => {
+                out_buffer[..value_len].copy_from_slice(value);
+            }
+            ScanReturnField::Key => {
+                out_buffer[..key_len].copy_from_slice(key);
+            }
+            ScanReturnField::KeyAndValue => {
+                out_buffer[..key_len].copy_from_slice(key);
+                out_buffer[key_len..key_len + value_len].copy_from_slice(value);
+            }
+        }
+
+        self.pos += 1;
+        GetScanRecordByPosResult::Found(key_len as u32, value_len as u32)
+    }
+}
+
+fn overlay_scan_enabled(tree: &BfTree) -> bool {
+    tree.wal.is_some()
+}
+
+fn build_overlay_scan_state(
+    tree: &BfTree,
+    page_id: usize,
+    leaf: &crate::nodes::leaf_node::LeafNode,
+    start_key: &[u8],
+) -> OverlayScanState {
+    let mut records = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+
+    for (key, value, op_type) in leaf.materialize_records() {
+        match op_type {
+            OpType::Insert | OpType::Cache => {
+                records.insert(key, value);
+            }
+            OpType::Delete | OpType::Phantom => {
+                records.remove(&key);
+            }
+        }
+    }
+
+    if let Some(page_delta_log) = tree.page_delta_log.as_ref() {
+        if let Some(page_records) = page_delta_log.snapshot_page(page_id) {
+            for (key, value, op_type, _) in page_records {
+                match op_type {
+                    OpType::Insert | OpType::Cache => {
+                        records.insert(key, value);
+                    }
+                    OpType::Delete | OpType::Phantom => {
+                        records.remove(&key);
+                    }
+                }
+            }
+        }
+    } else if let Some(mem_pages) = tree.mem_pages.as_ref() {
+        if let Some(page_records) = mem_pages.snapshot_page(page_id) {
+            for (key, value, op_type, _) in page_records {
+                match op_type {
+                    OpType::Insert | OpType::Cache => {
+                        records.insert(key, value);
+                    }
+                    OpType::Delete | OpType::Phantom => {
+                        records.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    if tree.tombstones_maybe_present.load(Ordering::Relaxed) {
+        records.retain(|key, _| !tree.tombstones.contains(key));
+    }
+
+    OverlayScanState::new(records.into_iter().collect(), start_key)
 }
 
 // I think we only need s-lock. but we do x-lock because we can't downgrade a x-lock to s-lock yet.
@@ -71,15 +180,24 @@ impl ScanLock<'_> {
             ScanLock::X(leaf) => leaf.get_right_sibling(),
         }
     }
+
+    fn current_scan_leaf(&self) -> &crate::nodes::leaf_node::LeafNode {
+        match self {
+            ScanLock::S(leaf) => leaf.current_scan_leaf(),
+            ScanLock::X(leaf) => leaf.current_scan_leaf(),
+        }
+    }
 }
 
 pub struct ScanIterMut<'a, 'b: 'a> {
     tree: &'b BfTree,
     scan_cnt: usize,
+    page_id: usize,
 
     scan_position: ScanPosition,
 
     leaf_lock: LeafEntryXLocked<'a>,
+    overlay_state: Option<OverlayScanState>,
 
     return_field: ScanReturnField,
 
@@ -97,30 +215,36 @@ impl<'b> ScanIterMut<'_, 'b> {
         let mut aggressive_split = false;
 
         loop {
-            let (scan_pos, lock) = match move_cursor_to_leaf_mut(tree, start_key, aggressive_split)
-            {
-                Ok((pos, lock)) => (pos, lock),
-                Err(TreeError::Locked) => {
-                    backoff.spin();
-                    continue;
-                }
-                Err(TreeError::NeedRestart) => {
-                    aggressive_split = true;
-                    backoff.spin();
-                    continue;
-                }
-                Err(TreeError::CircularBufferFull) => {
-                    _ = tree.evict_from_circular_buffer();
-                    aggressive_split = true;
-                    continue;
-                }
-            };
+            let (page_id, scan_pos, lock) =
+                match move_cursor_to_leaf_mut(tree, start_key, aggressive_split) {
+                    Ok((page_id, pos, lock)) => (page_id, pos, lock),
+                    Err(TreeError::Locked) => {
+                        backoff.spin();
+                        continue;
+                    }
+                    Err(TreeError::NeedRestart) => {
+                        aggressive_split = true;
+                        backoff.spin();
+                        continue;
+                    }
+                    Err(TreeError::CircularBufferFull) => {
+                        _ = tree.evict_from_circular_buffer();
+                        aggressive_split = true;
+                        continue;
+                    }
+                };
+
+            let overlay_state = overlay_scan_enabled(tree).then(|| {
+                build_overlay_scan_state(tree, page_id, lock.current_scan_leaf(), start_key)
+            });
 
             return Self {
                 tree,
                 scan_cnt,
+                page_id,
                 scan_position: scan_pos,
                 leaf_lock: lock,
+                overlay_state,
                 return_field,
                 end_key: None,
             };
@@ -143,12 +267,17 @@ impl<'b> ScanIterMut<'_, 'b> {
             return None;
         }
 
-        match self.leaf_lock.scan_record_by_pos_with_bound(
-            &self.scan_position,
-            out_buffer,
-            self.return_field,
-            &self.end_key,
-        ) {
+        let next = match self.overlay_state.as_mut() {
+            Some(overlay_state) => overlay_state.next(out_buffer, self.return_field, &self.end_key),
+            None => self.leaf_lock.scan_record_by_pos_with_bound(
+                &self.scan_position,
+                out_buffer,
+                self.return_field,
+                &self.end_key,
+            ),
+        };
+
+        match next {
             GetScanRecordByPosResult::Deleted => {
                 self.scan_position.move_to_next();
                 self.next(out_buffer)
@@ -185,12 +314,12 @@ impl<'b> ScanIterMut<'_, 'b> {
 
                 let mut aggressive_split = false;
                 loop {
-                    let (pos, lock) = match move_cursor_to_leaf_mut(
+                    let (page_id, pos, lock) = match move_cursor_to_leaf_mut(
                         self.tree,
                         &right_sibling,
                         aggressive_split,
                     ) {
-                        Ok((pos, lock)) => (pos, lock),
+                        Ok((page_id, pos, lock)) => (page_id, pos, lock),
                         Err(TreeError::Locked) => {
                             backoff.spin();
                             continue;
@@ -208,8 +337,17 @@ impl<'b> ScanIterMut<'_, 'b> {
                             continue;
                         }
                     };
+                    self.page_id = page_id;
                     self.scan_position = pos;
                     self.leaf_lock = lock;
+                    self.overlay_state = overlay_scan_enabled(self.tree).then(|| {
+                        build_overlay_scan_state(
+                            self.tree,
+                            self.page_id,
+                            self.leaf_lock.current_scan_leaf(),
+                            &right_sibling,
+                        )
+                    });
                     break;
                 }
                 self.next(out_buffer)
@@ -226,10 +364,12 @@ impl<'b> ScanIterMut<'_, 'b> {
 pub struct ScanIter<'a, 'b: 'a> {
     tree: &'b BfTree,
     scan_cnt: usize,
+    page_id: usize,
 
     scan_position: ScanPosition,
 
     leaf_lock: ScanLock<'a>,
+    overlay_state: Option<OverlayScanState>,
 
     return_field: ScanReturnField,
 
@@ -247,29 +387,36 @@ impl<'b> ScanIter<'_, 'b> {
         let mut aggressive_split = false;
 
         loop {
-            let (scan_pos, lock) = match move_cursor_to_leaf(tree, start_key, aggressive_split) {
-                Ok((pos, lock)) => (pos, lock),
-                Err(TreeError::Locked) => {
-                    backoff.spin();
-                    continue;
-                }
-                Err(TreeError::NeedRestart) => {
-                    aggressive_split = true;
-                    backoff.spin();
-                    continue;
-                }
-                Err(TreeError::CircularBufferFull) => {
-                    _ = tree.evict_from_circular_buffer();
-                    aggressive_split = true;
-                    continue;
-                }
-            };
+            let (page_id, scan_pos, lock) =
+                match move_cursor_to_leaf(tree, start_key, aggressive_split) {
+                    Ok((page_id, pos, lock)) => (page_id, pos, lock),
+                    Err(TreeError::Locked) => {
+                        backoff.spin();
+                        continue;
+                    }
+                    Err(TreeError::NeedRestart) => {
+                        aggressive_split = true;
+                        backoff.spin();
+                        continue;
+                    }
+                    Err(TreeError::CircularBufferFull) => {
+                        _ = tree.evict_from_circular_buffer();
+                        aggressive_split = true;
+                        continue;
+                    }
+                };
+
+            let overlay_state = overlay_scan_enabled(tree).then(|| {
+                build_overlay_scan_state(tree, page_id, lock.current_scan_leaf(), start_key)
+            });
 
             return Self {
                 tree,
                 scan_cnt,
+                page_id,
                 scan_position: scan_pos,
                 leaf_lock: lock,
+                overlay_state,
                 return_field,
                 end_key: None,
             };
@@ -296,12 +443,17 @@ impl<'b> ScanIter<'_, 'b> {
             return None;
         }
 
-        match self.leaf_lock.get_record_by_pos_with_bound(
-            &self.scan_position,
-            out_buffer,
-            self.return_field,
-            &self.end_key,
-        ) {
+        let next = match self.overlay_state.as_mut() {
+            Some(overlay_state) => overlay_state.next(out_buffer, self.return_field, &self.end_key),
+            None => self.leaf_lock.get_record_by_pos_with_bound(
+                &self.scan_position,
+                out_buffer,
+                self.return_field,
+                &self.end_key,
+            ),
+        };
+
+        match next {
             GetScanRecordByPosResult::Deleted => {
                 self.scan_position.move_to_next();
                 self.next(out_buffer)
@@ -325,9 +477,9 @@ impl<'b> ScanIter<'_, 'b> {
 
                 let mut aggressive_split = false;
                 loop {
-                    let (pos, lock) =
+                    let (page_id, pos, lock) =
                         match move_cursor_to_leaf(self.tree, &right_sibling, aggressive_split) {
-                            Ok((pos, lock)) => (pos, lock),
+                            Ok((page_id, pos, lock)) => (page_id, pos, lock),
                             Err(TreeError::Locked) => {
                                 backoff.spin();
                                 continue;
@@ -347,8 +499,17 @@ impl<'b> ScanIter<'_, 'b> {
                                 continue;
                             }
                         };
+                    self.page_id = page_id;
                     self.scan_position = pos;
                     self.leaf_lock = lock;
+                    self.overlay_state = overlay_scan_enabled(self.tree).then(|| {
+                        build_overlay_scan_state(
+                            self.tree,
+                            self.page_id,
+                            self.leaf_lock.current_scan_leaf(),
+                            &right_sibling,
+                        )
+                    });
                     break;
                 }
                 self.next(out_buffer)
@@ -364,6 +525,7 @@ impl<'b> ScanIter<'_, 'b> {
 fn promote_or_merge_mini_page<'a>(
     tree: &'a BfTree,
     key: &[u8],
+    pid_id: u64,
     leaf: &mut LeafEntryXLocked<'a>,
     parent: ReadGuard<'a>,
 ) -> Result<ScanPosition, TreeError> {
@@ -381,7 +543,8 @@ fn promote_or_merge_mini_page<'a>(
 
             // Upgrade only if not empty
             if base_page_ref.meta.meta_count_without_fence() > 0 {
-                let full_page_loc = upgrade_to_full_page(&tree.storage, base_page_ref, next_level)?;
+                let full_page_loc =
+                    upgrade_to_full_page(&tree.storage, base_page_ref, next_level, pid_id)?;
 
                 leaf.create_cache_page_loc(full_page_loc);
 
@@ -395,7 +558,16 @@ fn promote_or_merge_mini_page<'a>(
             let mini_page = leaf.load_cache_page_mut(*ptr);
             // acquire the handle so that the eviction process with not contend with us.
             let h = tree.storage.begin_dealloc_mini_page(mini_page)?;
-            let merge_result = leaf.try_merge_mini_page(&h, parent, &tree.storage)?;
+            let merge_result = leaf.try_merge_mini_page(
+                &h,
+                parent,
+                &tree.storage,
+                pid_id,
+                tree.mem_pages.as_ref(),
+                tree.page_delta_log.as_ref(),
+                tree.sealed_overlay.as_ref(),
+                None,
+            )?;
 
             match merge_result {
                 MergeResult::NoSplit => {
@@ -412,8 +584,12 @@ fn promote_or_merge_mini_page<'a>(
                         let base_page_ref = leaf.load_base_page_from_buffer();
                         let pos = base_page_ref.lower_bound(key);
                         if base_page_ref.meta.meta_count_without_fence() > 0 {
-                            let full_page_loc =
-                                upgrade_to_full_page(&tree.storage, base_page_ref, base_offset)?;
+                            let full_page_loc = upgrade_to_full_page(
+                                &tree.storage,
+                                base_page_ref,
+                                base_offset,
+                                pid_id,
+                            )?;
 
                             leaf.create_cache_page_loc(full_page_loc);
                             Ok(ScanPosition::Full(pos as u32))
@@ -448,7 +624,7 @@ fn move_cursor_to_leaf_mut<'a>(
     tree: &'a BfTree,
     key: &[u8],
     aggressive_split: bool,
-) -> Result<(ScanPosition, LeafEntryXLocked<'a>), TreeError> {
+) -> Result<(usize, ScanPosition, LeafEntryXLocked<'a>), TreeError> {
     let (pid, parent) = tree.traverse_to_leaf(key, aggressive_split)?;
 
     let mut leaf = tree.mapping_table().get_mut(&pid);
@@ -459,27 +635,27 @@ fn move_cursor_to_leaf_mut<'a>(
         match pos {
             ScanPosition::Base(_) => {
                 if !tree.should_promote_scan_page() {
-                    return Ok((pos, leaf));
+                    return Ok((pid.as_id() as usize, pos, leaf));
                 }
                 // o.w. fall through and upgrade to full page.
             }
             ScanPosition::Full(_) => {
-                return Ok((pos, leaf));
+                return Ok((pid.as_id() as usize, pos, leaf));
             }
         }
     }
 
     // we need to merge mini page.
 
-    let v = promote_or_merge_mini_page(tree, key, &mut leaf, parent.unwrap())?;
-    Ok((v, leaf))
+    let v = promote_or_merge_mini_page(tree, key, pid.as_id(), &mut leaf, parent.unwrap())?;
+    Ok((pid.as_id() as usize, v, leaf))
 }
 
 fn move_cursor_to_leaf<'a>(
     tree: &'a BfTree,
     key: &[u8],
     aggressive_split: bool,
-) -> Result<(ScanPosition, ScanLock<'a>), TreeError> {
+) -> Result<(usize, ScanPosition, ScanLock<'a>), TreeError> {
     let (pid, parent) = tree.traverse_to_leaf(key, aggressive_split)?;
 
     let mut leaf = tree.mapping_table().get(&pid);
@@ -491,13 +667,13 @@ fn move_cursor_to_leaf<'a>(
             ScanPosition::Base(_) => {
                 counter!(ScanBasePage);
                 if parent.is_none() || !tree.should_promote_scan_page() {
-                    return Ok((pos, ScanLock::S(leaf)));
+                    return Ok((pid.as_id() as usize, pos, ScanLock::S(leaf)));
                 }
                 // o.w. fall through and upgrade to full page.
             }
             ScanPosition::Full(_) => {
                 counter!(ScanFullPage);
-                return Ok((pos, ScanLock::S(leaf)));
+                return Ok((pid.as_id() as usize, pos, ScanLock::S(leaf)));
             }
         }
     }
@@ -505,16 +681,17 @@ fn move_cursor_to_leaf<'a>(
     // we need to merge mini page.
     let mut x_leaf = leaf.try_upgrade().map_err(|_e| TreeError::Locked)?;
 
-    let v = promote_or_merge_mini_page(tree, key, &mut x_leaf, parent.unwrap())?;
-    Ok((v, ScanLock::X(x_leaf)))
+    let v = promote_or_merge_mini_page(tree, key, pid.as_id(), &mut x_leaf, parent.unwrap())?;
+    Ok((pid.as_id() as usize, v, ScanLock::X(x_leaf)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use crate::utils::test_util::install_value_to_buffer;
-    use crate::BfTree;
+    use crate::{config::WalConfig, BfTree, Config};
     use crate::{LeafInsertResult, ScanReturnField};
     use std::mem::size_of;
+    use std::sync::Arc;
 
     #[test]
     fn test_scan_with_count() {
@@ -688,5 +865,77 @@ mod tests {
         let cmp_res = prev_key.as_slice().cmp(end_key);
         assert!(cmp_res == std::cmp::Ordering::Equal);
         assert!(cnt == 40);
+    }
+
+    #[test]
+    fn test_scan_respects_mem_page_overlay_when_replay_deferred() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("scan_overlay.db");
+        let wal_path = dir.path().join("scan_overlay_wal");
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        config.defer_mem_page_replay(true);
+        let mut wal_config = WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.segment_size(4 * 1024 * 1024);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap();
+
+        assert_eq!(tree.insert(b"apple", b"red"), LeafInsertResult::Success);
+        assert_eq!(tree.insert(b"carrot", b"orange"), LeafInsertResult::Success);
+        assert_eq!(tree.insert(b"grape", b"purple"), LeafInsertResult::Success);
+
+        let (pid, _parent) = tree.traverse_to_leaf(b"carrot", false).unwrap();
+        let page_id = pid.as_id() as usize;
+        let mem_pages = tree
+            .mem_pages
+            .as_ref()
+            .expect("WAL-backed tree should expose mem_pages");
+        mem_pages.upsert(
+            page_id,
+            b"banana",
+            b"yellow",
+            crate::nodes::leaf_node::OpType::Insert,
+            1,
+            pid.as_id(),
+        );
+        mem_pages.upsert(
+            page_id,
+            b"carrot",
+            b"orange-2",
+            crate::nodes::leaf_node::OpType::Insert,
+            2,
+            pid.as_id(),
+        );
+        mem_pages.upsert(
+            page_id,
+            b"grape",
+            &[],
+            crate::nodes::leaf_node::OpType::Delete,
+            3,
+            pid.as_id(),
+        );
+
+        let mut scan_iter = tree
+            .scan_with_count(b"apple", 8, ScanReturnField::KeyAndValue)
+            .expect("scan should succeed");
+        let mut output = vec![0u8; 128];
+        let mut actual = Vec::new();
+        while let Some((key_len, value_len)) = scan_iter.next(&mut output) {
+            actual.push((
+                output[..key_len].to_vec(),
+                output[key_len..key_len + value_len].to_vec(),
+            ));
+        }
+
+        assert_eq!(
+            actual,
+            vec![
+                (b"apple".to_vec(), b"red".to_vec()),
+                (b"banana".to_vec(), b"yellow".to_vec()),
+                (b"carrot".to_vec(), b"orange-2".to_vec()),
+            ]
+        );
     }
 }
