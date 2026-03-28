@@ -5744,6 +5744,7 @@ impl BfTree {
             else {
                 continue;
             };
+            let flushed_before_candidate = total_records_flushed;
             let candidate_record_budget = if matches!(selection, FlushSelection::OldestWal) {
                 usize::MAX
             } else {
@@ -5765,6 +5766,13 @@ impl BfTree {
             max_lsn = max_lsn.max(batch_max_lsn);
             if candidate_flushed {
                 flushed_count += 1;
+            } else if total_records_flushed == flushed_before_candidate {
+                // If a selected page-delta candidate makes no durable progress,
+                // immediately stop this pass instead of reselecting the same
+                // oldest page forever. Cooperative assists especially can end
+                // up spinning here under larger values and never return to the
+                // foreground write path.
+                break;
             }
         }
 
@@ -5818,6 +5826,7 @@ impl BfTree {
             else {
                 continue;
             };
+            let flushed_before_candidate = total_records_flushed;
             let candidate_record_budget = max_total_records
                 .saturating_sub(total_records_flushed)
                 .max(1);
@@ -5832,10 +5841,14 @@ impl BfTree {
                     candidate_record_budget,
                     &mut total_records_flushed,
                     &mut leaf_routes,
-                );
+            );
             total_requeued_records += requeued;
             if candidate_flushed {
                 flushed_count += 1;
+            } else if total_records_flushed == flushed_before_candidate {
+                // Avoid pathological reselection of the same page when the
+                // current candidate cannot make durable progress in this pass.
+                break;
             }
         }
 
