@@ -868,14 +868,12 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_respects_mem_page_overlay_when_replay_deferred() {
+    fn test_scan_respects_page_delta_log_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("scan_overlay.db");
         let wal_path = dir.path().join("scan_overlay_wal");
 
         let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
-        config.cb_min_record_size(4);
-        config.defer_mem_page_replay(true);
         let mut wal_config = WalConfig::new(wal_path.to_str().unwrap());
         wal_config.segment_size(4 * 1024 * 1024);
         config.enable_write_ahead_log(Arc::new(wal_config));
@@ -888,33 +886,33 @@ mod tests {
 
         let (pid, _parent) = tree.traverse_to_leaf(b"carrot", false).unwrap();
         let page_id = pid.as_id() as usize;
-        let mem_pages = tree
-            .mem_pages
+        let page_delta_log = tree
+            .page_delta_log
             .as_ref()
-            .expect("WAL-backed tree should expose mem_pages");
-        mem_pages.upsert(
+            .expect("WAL-backed tree should expose page_delta_log");
+        page_delta_log.append_page_records(
             page_id,
-            b"banana",
-            b"yellow",
-            crate::nodes::leaf_node::OpType::Insert,
-            1,
             pid.as_id(),
-        );
-        mem_pages.upsert(
-            page_id,
-            b"carrot",
-            b"orange-2",
-            crate::nodes::leaf_node::OpType::Insert,
-            2,
-            pid.as_id(),
-        );
-        mem_pages.upsert(
-            page_id,
-            b"grape",
-            &[],
-            crate::nodes::leaf_node::OpType::Delete,
-            3,
-            pid.as_id(),
+            vec![
+                (
+                    b"banana".to_vec(),
+                    b"yellow".to_vec(),
+                    crate::nodes::leaf_node::OpType::Insert,
+                    1,
+                ),
+                (
+                    b"carrot".to_vec(),
+                    b"orange-2".to_vec(),
+                    crate::nodes::leaf_node::OpType::Insert,
+                    2,
+                ),
+                (
+                    b"grape".to_vec(),
+                    Vec::new(),
+                    crate::nodes::leaf_node::OpType::Delete,
+                    3,
+                ),
+            ],
         );
 
         let mut scan_iter = tree
