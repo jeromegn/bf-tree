@@ -10,7 +10,6 @@ use crate::{
     fs::{buffer_alloc, buffer_dealloc, VfsImpl},
     histogram, info,
     mem_page_store::MemPageStore,
-    page_delta_log::PageDeltaLog,
     nodes::{
         leaf_node::{
             GetScanRecordByPosResult, LeafNode, LeafReadResult as LeafResult, MiniPageNextLevel,
@@ -18,6 +17,7 @@ use crate::{
         },
         DISK_PAGE_SIZE,
     },
+    page_delta_log::PageDeltaLog,
     range_scan::{ScanError, ScanPosition, ScanReturnField},
     sealed_overlay::SealedOverlayStore,
     storage::{LeafStorage, PageLocation},
@@ -832,9 +832,8 @@ impl<'a> LeafEntryXLocked<'a> {
                                             sibling_page.meta.meta_count_with_fence() > 0
                                         );
                                         if let Some(timing) = leaf_timing.as_mut() {
-                                            timing.cache_merge_ns = timing
-                                                .cache_merge_ns
-                                                .saturating_add(
+                                            timing.cache_merge_ns =
+                                                timing.cache_merge_ns.saturating_add(
                                                     t_branch.elapsed().as_nanos() as u64,
                                                 );
                                         }

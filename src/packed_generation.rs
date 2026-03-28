@@ -215,13 +215,16 @@ impl PackedSealedGeneration {
 
         if records.is_empty() {
             if self.page_index.contains_key(&page_offset) {
-                self.overrides.insert(page_offset, PackedPageOverride::Drained);
+                self.overrides
+                    .insert(page_offset, PackedPageOverride::Drained);
             } else {
                 self.overrides.remove(&page_offset);
             }
         } else if let Some(fragment) = PageFragment::from_page_records(records) {
-            self.overrides
-                .insert(page_offset, PackedPageOverride::Residual { pid_id, fragment });
+            self.overrides.insert(
+                page_offset,
+                PackedPageOverride::Residual { pid_id, fragment },
+            );
         }
 
         let current = self.live_page_state(page_offset);
@@ -265,7 +268,11 @@ impl PackedSealedGeneration {
             }
         }
 
-        if old_records.len() == self.snapshot_page(old_page_offset).map(|r| r.len()).unwrap_or(0)
+        if old_records.len()
+            == self
+                .snapshot_page(old_page_offset)
+                .map(|r| r.len())
+                .unwrap_or(0)
             && new_records.is_empty()
         {
             return;
@@ -441,7 +448,8 @@ impl PackedSealedGeneration {
             }
             (None, Some(cur)) => {
                 self.live_pages.fetch_add(1, Ordering::Relaxed);
-                self.live_bytes.fetch_add(cur.buffered_bytes, Ordering::Relaxed);
+                self.live_bytes
+                    .fetch_add(cur.buffered_bytes, Ordering::Relaxed);
             }
             (None, None) => {}
         }
@@ -454,16 +462,17 @@ fn encode_fragment(fragment: PageFragment) -> Vec<u8> {
 
 fn encode_page_records(records: PageRecords) -> Vec<u8> {
     let record_count = records.len();
-    let key_bytes = records.iter().map(|(key, _, _, _)| key.len()).sum::<usize>();
+    let key_bytes = records
+        .iter()
+        .map(|(key, _, _, _)| key.len())
+        .sum::<usize>();
     let value_bytes = records
         .iter()
         .map(|(_, value, _, _)| value.len())
         .sum::<usize>();
 
-    let total_len = PACKED_PAGE_HEADER_BYTES
-        + record_count * PACKED_PAGE_META_BYTES
-        + key_bytes
-        + value_bytes;
+    let total_len =
+        PACKED_PAGE_HEADER_BYTES + record_count * PACKED_PAGE_META_BYTES + key_bytes + value_bytes;
     let mut out = vec![0u8; total_len];
     write_u32(&mut out[0..4], record_count as u32);
     write_u32(&mut out[4..8], key_bytes as u32);

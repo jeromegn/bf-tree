@@ -1,11 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
-use std::sync::Arc;
+use std::collections::{hash_map::Entry, BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
-use dashmap::mapref::entry::Entry;
-use dashmap::DashMap;
+use crate::sync::RwLock;
 
 use crate::{
     mem_page_store::{MemPageResult, PageFragment, PageFragmentPrune, PageRecords},
@@ -109,7 +108,11 @@ impl PageFragmentList {
 
     fn retain_non_empty(&mut self) {
         let old = std::mem::replace(self, Self::Empty);
-        *self = Self::from_iter(old.into_vec().into_iter().filter(|fragment| !fragment.is_empty()));
+        *self = Self::from_iter(
+            old.into_vec()
+                .into_iter()
+                .filter(|fragment| !fragment.is_empty()),
+        );
     }
 
     fn into_vec(self) -> Vec<PageFragment> {
@@ -143,6 +146,7 @@ pub(crate) struct PageDeltaLogStatsSnapshot {
     pub(crate) total_bytes: usize,
     pub(crate) total_pages: usize,
     pub(crate) total_fragments: usize,
+    pub(crate) oldest_index_entries: usize,
     pub(crate) stacked_pages: usize,
     pub(crate) max_fragments_per_page: usize,
     pub(crate) max_page_bytes: usize,
@@ -185,9 +189,7 @@ impl PageDeltaChain {
         let old_resident_bytes = self.buffered_bytes;
         let shadowed_keys = fragment.key_set();
         let incoming_bytes = fragment.buffered_bytes();
-        self.buffered_bytes = self
-            .buffered_bytes
-            .saturating_add(incoming_bytes);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(incoming_bytes);
         self.fragments.push_back(fragment);
         let mut pruned = PageFragmentPrune::default();
         if !shadowed_keys.is_empty() {
@@ -288,9 +290,7 @@ impl PageDeltaChain {
                 .removed_records
                 .saturating_add(fragment_pruned.removed_records);
         }
-        self.buffered_bytes = self
-            .buffered_bytes
-            .saturating_sub(pruned.removed_bytes);
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(pruned.removed_bytes);
         self.fragments.retain_non_empty();
         pruned
     }
@@ -316,7 +316,7 @@ impl PageDeltaChain {
 }
 
 pub(crate) struct PageDeltaLog {
-    pages: DashMap<usize, PageDeltaChain>,
+    shards: Box<[RwLock<HashMap<usize, PageDeltaChain>>]>,
     oldest_index: Mutex<BinaryHeap<Reverse<OldestIndexEntry>>>,
     total_bytes: AtomicUsize,
     total_pages: AtomicUsize,
@@ -326,9 +326,16 @@ pub(crate) struct PageDeltaLog {
 }
 
 impl PageDeltaLog {
+    const SHARD_COUNT: usize = 64;
+    const OLDEST_INDEX_REBUILD_FACTOR: usize = 8;
+    const OLDEST_INDEX_REBUILD_MIN_EXCESS: usize = 4_096;
+
     pub(crate) fn new() -> Self {
         Self {
-            pages: DashMap::new(),
+            shards: (0..Self::SHARD_COUNT)
+                .map(|_| RwLock::new(HashMap::new()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             oldest_index: Mutex::new(BinaryHeap::new()),
             total_bytes: AtomicUsize::new(0),
             total_pages: AtomicUsize::new(0),
@@ -361,39 +368,42 @@ impl PageDeltaLog {
         let mut snapshot = PageDeltaLogStatsSnapshot {
             total_bytes: self.total_bytes(),
             total_pages: self.page_count(),
+            oldest_index_entries: self.oldest_index_len(),
             ..Default::default()
         };
-        for entry in self.pages.iter() {
-            let chain = entry.value();
-            let fragment_count = chain.fragments.len();
-            snapshot.total_fragments = snapshot.total_fragments.saturating_add(fragment_count);
-            if fragment_count > 1 {
-                snapshot.stacked_pages = snapshot.stacked_pages.saturating_add(1);
-            }
-            if fragment_count > snapshot.max_fragments_per_page {
-                snapshot.max_fragments_per_page = fragment_count;
-            }
-            if chain.buffered_bytes > snapshot.max_page_bytes {
-                snapshot.max_page_bytes = chain.buffered_bytes;
-                snapshot.max_page_fragments = fragment_count;
-            } else if chain.buffered_bytes == snapshot.max_page_bytes
-                && fragment_count > snapshot.max_page_fragments
-            {
-                snapshot.max_page_fragments = fragment_count;
-            }
-            for fragment in chain.fragments.as_slice() {
-                snapshot.resident_key_bytes = snapshot
-                    .resident_key_bytes
-                    .saturating_add(fragment.key_bytes());
-                snapshot.resident_value_bytes = snapshot
-                    .resident_value_bytes
-                    .saturating_add(fragment.resident_value_bytes());
-                snapshot.wal_backed_value_bytes = snapshot
-                    .wal_backed_value_bytes
-                    .saturating_add(fragment.wal_backed_value_bytes());
-                if fragment.has_wal_backed_values() {
-                    snapshot.wal_backed_fragments =
-                        snapshot.wal_backed_fragments.saturating_add(1);
+        for shard in self.shards.iter() {
+            let pages = shard.read().expect("page-delta shard poisoned");
+            for chain in pages.values() {
+                let fragment_count = chain.fragments.len();
+                snapshot.total_fragments = snapshot.total_fragments.saturating_add(fragment_count);
+                if fragment_count > 1 {
+                    snapshot.stacked_pages = snapshot.stacked_pages.saturating_add(1);
+                }
+                if fragment_count > snapshot.max_fragments_per_page {
+                    snapshot.max_fragments_per_page = fragment_count;
+                }
+                if chain.buffered_bytes > snapshot.max_page_bytes {
+                    snapshot.max_page_bytes = chain.buffered_bytes;
+                    snapshot.max_page_fragments = fragment_count;
+                } else if chain.buffered_bytes == snapshot.max_page_bytes
+                    && fragment_count > snapshot.max_page_fragments
+                {
+                    snapshot.max_page_fragments = fragment_count;
+                }
+                for fragment in chain.fragments.as_slice() {
+                    snapshot.resident_key_bytes = snapshot
+                        .resident_key_bytes
+                        .saturating_add(fragment.key_bytes());
+                    snapshot.resident_value_bytes = snapshot
+                        .resident_value_bytes
+                        .saturating_add(fragment.resident_value_bytes());
+                    snapshot.wal_backed_value_bytes = snapshot
+                        .wal_backed_value_bytes
+                        .saturating_add(fragment.wal_backed_value_bytes());
+                    if fragment.has_wal_backed_values() {
+                        snapshot.wal_backed_fragments =
+                            snapshot.wal_backed_fragments.saturating_add(1);
+                    }
                 }
             }
         }
@@ -413,43 +423,46 @@ impl PageDeltaLog {
         }
 
         let bytes = fragment.buffered_bytes();
-        let enqueue_oldest = match self.pages.entry(page_offset) {
-            Entry::Occupied(mut entry) => {
-                let chain = entry.get_mut();
-                let append_stats = chain.append(pid_id, fragment, self.wal.as_deref());
-                let enqueue_oldest = Some(OldestIndexEntry {
-                    min_wal_pos: chain.min_wal_pos,
-                    page_offset,
-                    version: chain.version,
-                });
-                self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
-                let removed_resident_bytes = append_stats
-                    .pruned_bytes
-                    .saturating_add(append_stats.wal_backed_value_bytes);
-                if removed_resident_bytes != 0 {
-                    self.total_bytes
-                        .fetch_sub(removed_resident_bytes, Ordering::Relaxed);
+        let enqueue_oldest = {
+            let mut pages = self.shard_mut(page_offset);
+            match pages.entry(page_offset) {
+                Entry::Occupied(mut entry) => {
+                    let chain = entry.get_mut();
+                    let append_stats = chain.append(pid_id, fragment, self.wal.as_deref());
+                    let enqueue_oldest = Some(OldestIndexEntry {
+                        min_wal_pos: chain.min_wal_pos,
+                        page_offset,
+                        version: chain.version,
+                    });
+                    self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    let removed_resident_bytes = append_stats
+                        .pruned_bytes
+                        .saturating_add(append_stats.wal_backed_value_bytes);
+                    if removed_resident_bytes != 0 {
+                        self.total_bytes
+                            .fetch_sub(removed_resident_bytes, Ordering::Relaxed);
+                    }
+                    if append_stats.pruned_bytes != 0 {
+                        self.pruned_bytes
+                            .fetch_add(append_stats.pruned_bytes as u64, Ordering::Relaxed);
+                    }
+                    if append_stats.pruned_records != 0 {
+                        self.pruned_records
+                            .fetch_add(append_stats.pruned_records as u64, Ordering::Relaxed);
+                    }
+                    enqueue_oldest
                 }
-                if append_stats.pruned_bytes != 0 {
-                    self.pruned_bytes
-                        .fetch_add(append_stats.pruned_bytes as u64, Ordering::Relaxed);
+                Entry::Vacant(entry) => {
+                    let min_wal_pos = fragment.min_wal_pos();
+                    entry.insert(PageDeltaChain::new(pid_id, fragment));
+                    self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    self.total_pages.fetch_add(1, Ordering::Relaxed);
+                    Some(OldestIndexEntry {
+                        min_wal_pos,
+                        page_offset,
+                        version: 0,
+                    })
                 }
-                if append_stats.pruned_records != 0 {
-                    self.pruned_records
-                        .fetch_add(append_stats.pruned_records as u64, Ordering::Relaxed);
-                }
-                enqueue_oldest
-            }
-            Entry::Vacant(entry) => {
-                let min_wal_pos = fragment.min_wal_pos();
-                entry.insert(PageDeltaChain::new(pid_id, fragment));
-                self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
-                self.total_pages.fetch_add(1, Ordering::Relaxed);
-                Some(OldestIndexEntry {
-                    min_wal_pos,
-                    page_offset,
-                    version: 0,
-                })
             }
         };
         if let Some(oldest_entry) = enqueue_oldest {
@@ -471,17 +484,19 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn get(&self, page_offset: usize, key: &[u8]) -> Option<MemPageResult> {
-        self.pages.get(&page_offset).and_then(|page| page.get(key))
+        self.shard(page_offset)
+            .get(&page_offset)
+            .and_then(|page| page.get(key))
     }
 
     pub(crate) fn snapshot_page(&self, page_offset: usize) -> Option<PageRecords> {
-        self.pages
+        self.shard(page_offset)
             .get(&page_offset)
             .map(|page| page.snapshot_page(self.wal.as_deref()))
     }
 
     pub(crate) fn try_acquire_page(&self, page_offset: usize) -> bool {
-        self.pages
+        self.shard(page_offset)
             .get(&page_offset)
             .map(|page| {
                 page.flush_inflight
@@ -495,7 +510,8 @@ impl PageDeltaLog {
         &self,
         page_offset: usize,
     ) -> Option<(u64, u64, u64, PageRecords)> {
-        let page = self.pages.get(&page_offset)?;
+        let pages = self.shard(page_offset);
+        let page = pages.get(&page_offset)?;
         if !page.flush_inflight.load(Ordering::Acquire) {
             return None;
         }
@@ -514,65 +530,72 @@ impl PageDeltaLog {
         pid_id: u64,
         remaining: PageRecords,
     ) {
-        let Some(mut entry) = self.pages.get_mut(&page_offset) else {
-            return;
-        };
         let mut enqueue_oldest = None;
-
-        if entry.version != expected_version {
-            if entry.is_empty() {
-                entry.flush_inflight.store(false, Ordering::Release);
-                drop(entry);
-                self.remove_empty_page(page_offset);
+        let mut should_return = false;
+        let mut remove_page = false;
+        {
+            let mut pages = self.shard_mut(page_offset);
+            let Some(entry) = pages.get_mut(&page_offset) else {
                 return;
-            }
-            if !remaining.is_empty() {
-                let merged = Self::merge_records_prefer_newer(
-                    remaining,
-                    entry.snapshot_page(self.wal.as_deref()),
-                );
+            };
+
+            if entry.version != expected_version {
+                if entry.is_empty() {
+                    entry.flush_inflight.store(false, Ordering::Release);
+                    remove_page = true;
+                    should_return = true;
+                } else {
+                    if !remaining.is_empty() {
+                        let merged = Self::merge_records_prefer_newer(
+                            remaining,
+                            entry.snapshot_page(self.wal.as_deref()),
+                        );
+                        let old_bytes = entry.buffered_bytes;
+                        let current_pid_id = entry.pid_id;
+                        entry.replace_with_records(current_pid_id, merged);
+                        let new_bytes = entry.buffered_bytes;
+                        Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
+                    }
+                    entry.flush_inflight.store(false, Ordering::Release);
+                    if !entry.is_empty() {
+                        enqueue_oldest = Some(OldestIndexEntry {
+                            min_wal_pos: entry.min_wal_pos,
+                            page_offset,
+                            version: entry.version,
+                        });
+                    }
+                    should_return = true;
+                }
+            } else {
                 let old_bytes = entry.buffered_bytes;
-                let current_pid_id = entry.pid_id;
-                entry.replace_with_records(current_pid_id, merged);
+                entry.replace_with_records(pid_id, remaining);
                 let new_bytes = entry.buffered_bytes;
+                entry.flush_inflight.store(false, Ordering::Release);
                 Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
+                let should_remove = entry.is_empty();
+                if !should_remove {
+                    enqueue_oldest = Some(OldestIndexEntry {
+                        min_wal_pos: entry.min_wal_pos,
+                        page_offset,
+                        version: entry.version,
+                    });
+                }
+
+                if should_remove {
+                    remove_page = true;
+                }
             }
-            entry.flush_inflight.store(false, Ordering::Release);
-            if !entry.is_empty() {
-                enqueue_oldest = Some(OldestIndexEntry {
-                    min_wal_pos: entry.min_wal_pos,
-                    page_offset,
-                    version: entry.version,
-                });
-            }
-            drop(entry);
-            if let Some(oldest_entry) = enqueue_oldest {
-                self.push_oldest_index(oldest_entry);
-            }
-            return;
         }
 
-        let old_bytes = entry.buffered_bytes;
-        entry.replace_with_records(pid_id, remaining);
-        let new_bytes = entry.buffered_bytes;
-        entry.flush_inflight.store(false, Ordering::Release);
-        Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
-        let should_remove = entry.is_empty();
-        if !should_remove {
-            enqueue_oldest = Some(OldestIndexEntry {
-                min_wal_pos: entry.min_wal_pos,
-                page_offset,
-                version: entry.version,
-            });
+        if remove_page && self.shard_mut(page_offset).remove(&page_offset).is_some() {
+            self.total_pages.fetch_sub(1, Ordering::Relaxed);
         }
-        drop(entry);
 
         if let Some(oldest_entry) = enqueue_oldest {
             self.push_oldest_index(oldest_entry);
         }
-
-        if should_remove {
-            self.remove_empty_page(page_offset);
+        if should_return {
+            return;
         }
     }
 
@@ -583,39 +606,42 @@ impl PageDeltaLog {
         records: PageRecords,
     ) {
         let mut enqueue_oldest = None;
-        match self.pages.entry(page_offset) {
-            Entry::Occupied(mut entry) => {
-                let chain = entry.get_mut();
-                let old_bytes = chain.buffered_bytes;
-                chain.replace_with_records(pid_id, records);
-                let new_bytes = chain.buffered_bytes;
-                Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
-                let should_remove =
-                    chain.is_empty() && !chain.flush_inflight.load(Ordering::Acquire);
-                if !should_remove {
-                    enqueue_oldest = Some(OldestIndexEntry {
-                        min_wal_pos: chain.min_wal_pos,
-                        page_offset,
-                        version: chain.version,
-                    });
+        {
+            let mut pages = self.shard_mut(page_offset);
+            match pages.entry(page_offset) {
+                Entry::Occupied(mut entry) => {
+                    let chain = entry.get_mut();
+                    let old_bytes = chain.buffered_bytes;
+                    chain.replace_with_records(pid_id, records);
+                    let new_bytes = chain.buffered_bytes;
+                    Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
+                    let should_remove =
+                        chain.is_empty() && !chain.flush_inflight.load(Ordering::Acquire);
+                    if !should_remove {
+                        enqueue_oldest = Some(OldestIndexEntry {
+                            min_wal_pos: chain.min_wal_pos,
+                            page_offset,
+                            version: chain.version,
+                        });
+                    }
+                    if should_remove {
+                        entry.remove();
+                        self.total_pages.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
-                drop(entry);
-                if should_remove {
-                    self.remove_empty_page(page_offset);
-                }
-            }
-            Entry::Vacant(entry) => {
-                if let Some(fragment) = PageFragment::from_page_records(records) {
-                    let bytes = fragment.buffered_bytes();
-                    let min_wal_pos = fragment.min_wal_pos();
-                    entry.insert(PageDeltaChain::new(pid_id, fragment));
-                    self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    self.total_pages.fetch_add(1, Ordering::Relaxed);
-                    enqueue_oldest = Some(OldestIndexEntry {
-                        min_wal_pos,
-                        page_offset,
-                        version: 0,
-                    });
+                Entry::Vacant(entry) => {
+                    if let Some(fragment) = PageFragment::from_page_records(records) {
+                        let bytes = fragment.buffered_bytes();
+                        let min_wal_pos = fragment.min_wal_pos();
+                        entry.insert(PageDeltaChain::new(pid_id, fragment));
+                        self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
+                        self.total_pages.fetch_add(1, Ordering::Relaxed);
+                        enqueue_oldest = Some(OldestIndexEntry {
+                            min_wal_pos,
+                            page_offset,
+                            version: 0,
+                        });
+                    }
                 }
             }
         }
@@ -625,33 +651,38 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn remove_key(&self, page_offset: usize, key: &[u8]) -> bool {
-        let Some(mut entry) = self.pages.get_mut(&page_offset) else {
-            return false;
+        let enqueue_oldest = {
+            let mut pages = self.shard_mut(page_offset);
+            let Some(entry) = pages.get_mut(&page_offset) else {
+                return false;
+            };
+            let pid_id = entry.pid_id;
+            let mut records = entry.snapshot_page(self.wal.as_deref());
+            let before = records.len();
+            records.retain(|(existing_key, _, _, _)| existing_key.as_slice() != key);
+            if records.len() == before {
+                return false;
+            }
+            let old_bytes = entry.buffered_bytes;
+            entry.replace_with_records(pid_id, records);
+            let new_bytes = entry.buffered_bytes;
+            Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
+            let should_remove = entry.is_empty() && !entry.flush_inflight.load(Ordering::Acquire);
+            let enqueue_oldest = (!should_remove).then_some(OldestIndexEntry {
+                min_wal_pos: entry.min_wal_pos,
+                page_offset,
+                version: entry.version,
+            });
+            if should_remove {
+                let _ = entry;
+                if pages.remove(&page_offset).is_some() {
+                    self.total_pages.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            enqueue_oldest
         };
-        let pid_id = entry.pid_id;
-        let mut records = entry.snapshot_page(self.wal.as_deref());
-        let before = records.len();
-        records.retain(|(existing_key, _, _, _)| existing_key.as_slice() != key);
-        if records.len() == before {
-            return false;
-        }
-        let old_bytes = entry.buffered_bytes;
-        entry.replace_with_records(pid_id, records);
-        let new_bytes = entry.buffered_bytes;
-        Self::apply_total_bytes_delta(&self.total_bytes, old_bytes, new_bytes);
-        let should_remove =
-            entry.is_empty() && !entry.flush_inflight.load(Ordering::Acquire);
-        let enqueue_oldest = (!should_remove).then_some(OldestIndexEntry {
-            min_wal_pos: entry.min_wal_pos,
-            page_offset,
-            version: entry.version,
-        });
-        drop(entry);
         if let Some(oldest_entry) = enqueue_oldest {
             self.push_oldest_index(oldest_entry);
-        }
-        if should_remove {
-            self.remove_empty_page(page_offset);
         }
         true
     }
@@ -677,7 +708,9 @@ impl PageDeltaLog {
             }
         }
 
-        let old_pid_id = self.page_pid(old_page_offset).unwrap_or(old_page_offset as u64);
+        let old_pid_id = self
+            .page_pid(old_page_offset)
+            .unwrap_or(old_page_offset as u64);
         self.replace_page_records(old_page_offset, old_pid_id, stay);
         self.replace_page_records(new_page_offset, new_pid_id, move_to_new);
     }
@@ -687,44 +720,90 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn select_largest_candidate(&self) -> Option<PageDeltaCandidate> {
-        self.pages
-            .iter()
-            .filter(|entry| !entry.value().flush_inflight.load(Ordering::Acquire))
-            .map(|entry| PageDeltaCandidate {
-                page_offset: *entry.key(),
-                min_wal_pos: entry.value().min_wal_pos,
-                buffered_bytes: entry.value().buffered_bytes,
-            })
-            .max_by(|a, b| {
-                a.buffered_bytes
-                    .cmp(&b.buffered_bytes)
-                    .then_with(|| b.page_offset.cmp(&a.page_offset))
-            })
+        let mut best = None;
+        for shard in self.shards.iter() {
+            let pages = shard.read().expect("page-delta shard poisoned");
+            for (&page_offset, chain) in pages.iter() {
+                if chain.flush_inflight.load(Ordering::Acquire) {
+                    continue;
+                }
+                let candidate = PageDeltaCandidate {
+                    page_offset,
+                    min_wal_pos: chain.min_wal_pos,
+                    buffered_bytes: chain.buffered_bytes,
+                };
+                if best
+                    .as_ref()
+                    .map(|current: &PageDeltaCandidate| {
+                        candidate.buffered_bytes > current.buffered_bytes
+                            || (candidate.buffered_bytes == current.buffered_bytes
+                                && candidate.page_offset < current.page_offset)
+                    })
+                    .unwrap_or(true)
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best
     }
 
     pub(crate) fn select_smallest_candidate(&self) -> Option<PageDeltaCandidate> {
-        self.pages
-            .iter()
-            .filter(|entry| !entry.value().flush_inflight.load(Ordering::Acquire))
-            .map(|entry| PageDeltaCandidate {
-                page_offset: *entry.key(),
-                min_wal_pos: entry.value().min_wal_pos,
-                buffered_bytes: entry.value().buffered_bytes,
-            })
-            .min_by(|a, b| {
-                a.buffered_bytes
-                    .cmp(&b.buffered_bytes)
-                    .then_with(|| a.page_offset.cmp(&b.page_offset))
-            })
+        let mut best = None;
+        for shard in self.shards.iter() {
+            let pages = shard.read().expect("page-delta shard poisoned");
+            for (&page_offset, chain) in pages.iter() {
+                if chain.flush_inflight.load(Ordering::Acquire) {
+                    continue;
+                }
+                let candidate = PageDeltaCandidate {
+                    page_offset,
+                    min_wal_pos: chain.min_wal_pos,
+                    buffered_bytes: chain.buffered_bytes,
+                };
+                if best
+                    .as_ref()
+                    .map(|current: &PageDeltaCandidate| {
+                        candidate.buffered_bytes < current.buffered_bytes
+                            || (candidate.buffered_bytes == current.buffered_bytes
+                                && candidate.page_offset < current.page_offset)
+                    })
+                    .unwrap_or(true)
+                {
+                    best = Some(candidate);
+                }
+            }
+        }
+        best
     }
 
     fn page_pid(&self, page_offset: usize) -> Option<u64> {
-        self.pages.get(&page_offset).map(|page| page.pid_id)
+        let pages = self.shard(page_offset);
+        pages.get(&page_offset).map(|page| page.pid_id)
     }
 
     fn push_oldest_index(&self, entry: OldestIndexEntry) {
         let mut oldest_index = self.oldest_index.lock().expect("oldest index poisoned");
         oldest_index.push(Reverse(entry));
+    }
+
+    fn oldest_index_len(&self) -> usize {
+        self.oldest_index
+            .lock()
+            .expect("oldest index poisoned")
+            .len()
+    }
+
+    pub(crate) fn maybe_compact_oldest_index(&self) {
+        let page_count = self.page_count();
+        let threshold = page_count
+            .saturating_mul(Self::OLDEST_INDEX_REBUILD_FACTOR)
+            .saturating_add(Self::OLDEST_INDEX_REBUILD_MIN_EXCESS);
+        let mut oldest_index = self.oldest_index.lock().expect("oldest index poisoned");
+        if oldest_index.len() <= threshold {
+            return;
+        }
+        self.rebuild_oldest_index_locked(&mut oldest_index, page_count);
     }
 
     fn oldest_index_candidate(
@@ -738,25 +817,27 @@ impl PageDeltaLog {
                 oldest_index.pop().map(|Reverse(entry)| entry)
             }?;
 
-            let Some(chain) = self.pages.get(&entry.page_offset) else {
-                continue;
-            };
-            if chain.is_empty()
-                || chain.version != entry.version
-                || chain.min_wal_pos != entry.min_wal_pos
-            {
-                continue;
-            }
-            if !include_inflight && chain.flush_inflight.load(Ordering::Acquire) {
-                continue;
-            }
+            let candidate = {
+                let shard = self.shard(entry.page_offset);
+                let Some(chain) = shard.get(&entry.page_offset) else {
+                    continue;
+                };
+                if chain.is_empty()
+                    || chain.version != entry.version
+                    || chain.min_wal_pos != entry.min_wal_pos
+                {
+                    continue;
+                }
+                if !include_inflight && chain.flush_inflight.load(Ordering::Acquire) {
+                    continue;
+                }
 
-            let candidate = PageDeltaCandidate {
-                page_offset: entry.page_offset,
-                min_wal_pos: chain.min_wal_pos,
-                buffered_bytes: chain.buffered_bytes,
+                PageDeltaCandidate {
+                    page_offset: entry.page_offset,
+                    min_wal_pos: chain.min_wal_pos,
+                    buffered_bytes: chain.buffered_bytes,
+                }
             };
-            drop(chain);
 
             if requeue_valid_entry {
                 self.push_oldest_index(entry);
@@ -767,14 +848,36 @@ impl PageDeltaLog {
     }
 
     fn remove_empty_page(&self, page_offset: usize) {
-        let should_remove = self
-            .pages
+        let mut pages = self.shard_mut(page_offset);
+        let should_remove = pages
             .get(&page_offset)
             .map(|page| page.is_empty() && !page.flush_inflight.load(Ordering::Acquire))
             .unwrap_or(false);
-        if should_remove && self.pages.remove(&page_offset).is_some() {
+        if should_remove && pages.remove(&page_offset).is_some() {
             self.total_pages.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    fn shard_index(&self, page_offset: usize) -> usize {
+        page_offset % self.shards.len()
+    }
+
+    fn shard(
+        &self,
+        page_offset: usize,
+    ) -> std::sync::RwLockReadGuard<'_, HashMap<usize, PageDeltaChain>> {
+        self.shards[self.shard_index(page_offset)]
+            .read()
+            .expect("page-delta shard poisoned")
+    }
+
+    fn shard_mut(
+        &self,
+        page_offset: usize,
+    ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, PageDeltaChain>> {
+        self.shards[self.shard_index(page_offset)]
+            .write()
+            .expect("page-delta shard poisoned")
     }
 
     fn apply_total_bytes_delta(total_bytes: &AtomicUsize, old_bytes: usize, new_bytes: usize) {
@@ -801,6 +904,35 @@ impl PageDeltaLog {
             .into_iter()
             .map(|(key, (value, op_type, wal_pos))| (key, value, op_type, wal_pos))
             .collect()
+    }
+
+    #[cfg(test)]
+    fn rebuild_oldest_index(&self) {
+        let page_count = self.page_count();
+        let mut oldest_index = self.oldest_index.lock().expect("oldest index poisoned");
+        self.rebuild_oldest_index_locked(&mut oldest_index, page_count);
+    }
+
+    fn rebuild_oldest_index_locked(
+        &self,
+        oldest_index: &mut BinaryHeap<Reverse<OldestIndexEntry>>,
+        page_count: usize,
+    ) {
+        let mut rebuilt = BinaryHeap::with_capacity(page_count);
+        for shard in self.shards.iter() {
+            let pages = shard.read().expect("page-delta shard poisoned");
+            for (&page_offset, chain) in pages.iter() {
+                if chain.is_empty() {
+                    continue;
+                }
+                rebuilt.push(Reverse(OldestIndexEntry {
+                    min_wal_pos: chain.min_wal_pos,
+                    page_offset,
+                    version: chain.version,
+                }));
+            }
+        }
+        *oldest_index = rebuilt;
     }
 }
 
@@ -841,10 +973,7 @@ mod tests {
     #[test]
     fn page_delta_log_can_read_older_values_from_wal_backed_fragments() {
         let dir = tempfile::tempdir().unwrap();
-        let wal = WriteAheadLog::new(
-            Arc::new(WalConfig::new(dir.path().join("wal"))),
-            None,
-        );
+        let wal = WriteAheadLog::new(Arc::new(WalConfig::new(dir.path().join("wal"))), None);
         let log = PageDeltaLog::new_with_wal(wal);
         log.append_page_records(
             7,
@@ -871,7 +1000,10 @@ mod tests {
 
         match log.get(7, b"a").expect("a should still be readable") {
             crate::mem_page_store::MemPageResult::WalRef { .. } => {}
-            other => panic!("expected WAL-backed lookup, got {:?}", std::mem::discriminant(&other)),
+            other => panic!(
+                "expected WAL-backed lookup, got {:?}",
+                std::mem::discriminant(&other)
+            ),
         }
 
         let page = log.snapshot_page(7).expect("page should materialize");
@@ -1016,5 +1148,32 @@ mod tests {
         assert!(log.snapshot_page(9).is_none());
         assert_eq!(log.page_count(), 0);
         assert!(log.min_oldest_lsn().is_none());
+    }
+
+    #[test]
+    fn page_delta_log_compacts_oldest_index_to_live_pages() {
+        let log = PageDeltaLog::new();
+        for wal_pos in 0..32u64 {
+            log.append_page_records(
+                7,
+                7,
+                vec![(
+                    format!("k{wal_pos}").into_bytes(),
+                    b"v".to_vec(),
+                    OpType::Insert,
+                    wal_pos,
+                )],
+            );
+        }
+
+        let before = log.stats_snapshot();
+        assert!(before.oldest_index_entries > before.total_pages);
+
+        log.rebuild_oldest_index();
+
+        let after = log.stats_snapshot();
+        assert_eq!(after.total_pages, 1);
+        assert_eq!(after.oldest_index_entries, after.total_pages);
+        assert!(after.total_fragments >= 1);
     }
 }

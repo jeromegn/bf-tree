@@ -8,9 +8,9 @@ mod config;
 mod error;
 mod fs;
 mod nodes;
-mod point_overlay;
-mod page_delta_log;
 mod packed_generation;
+mod page_delta_log;
+mod point_overlay;
 mod sealed_overlay;
 mod wal;
 
@@ -44,8 +44,7 @@ pub use nodes::leaf_node::{LeafReadResult, OpType};
 pub use range_scan::{ScanIter, ScanReturnField};
 pub use tree::{
     BfTree, LeafInsertResult, PageDeltaLogPruneStats, PageDeltaLogStats, PointReadHitStats,
-    ScanIterError,
-    WalMetrics,
+    ScanIterError, WalMetrics,
 };
 pub use wal::WalReader;
 

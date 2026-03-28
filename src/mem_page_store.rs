@@ -13,14 +13,6 @@ use crate::{
 /// Type alias for page records: (key, value, op_type, wal_pos) tuples.
 pub(crate) type PageRecords = Vec<(Vec<u8>, Vec<u8>, OpType, u64)>;
 
-#[derive(Clone, Copy)]
-pub(crate) struct PageRecordRef<'a> {
-    pub(crate) key: &'a [u8],
-    pub(crate) value: &'a [u8],
-    pub(crate) op_type: OpType,
-    pub(crate) wal_pos: u64,
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PageFragmentPrune {
     pub(crate) removed_bytes: usize,
@@ -29,8 +21,8 @@ pub(crate) struct PageFragmentPrune {
 
 #[derive(Clone)]
 struct PageRecordMeta {
-    key_offset: u32,
-    key_len: u32,
+    suffix_offset: u32,
+    suffix_len: u32,
     value_offset: u32,
     value_len: u32,
     op_type: OpType,
@@ -38,14 +30,14 @@ struct PageRecordMeta {
 }
 
 impl PageRecordMeta {
-    fn key<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
-        let start = self.key_offset as usize;
-        let end = start + self.key_len as usize;
+    fn suffix<'a>(&self, buffer: &'a [u8], prefix_len: usize) -> &'a [u8] {
+        let start = prefix_len + self.suffix_offset as usize;
+        let end = start + self.suffix_len as usize;
         &buffer[start..end]
     }
 
-    fn value<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
-        let start = self.value_offset as usize;
+    fn value<'a>(&self, buffer: &'a [u8], value_data_offset: usize) -> &'a [u8] {
+        let start = value_data_offset + self.value_offset as usize;
         let end = start + self.value_len as usize;
         &buffer[start..end]
     }
@@ -91,14 +83,16 @@ impl<'a> LogEntryImpl<'a> for PageDeltaValueBlob<'a> {
 
 #[derive(Clone)]
 enum PageFragmentValueBacking {
-    Inline(Vec<u8>),
+    Inline,
     WalBlob { wal_pos: u64 },
 }
 
 #[derive(Clone)]
 pub(crate) struct PageFragment {
     records: Vec<PageRecordMeta>,
-    key_buffer: Vec<u8>,
+    data: Vec<u8>,
+    prefix_len: u32,
+    value_data_offset: u32,
     value_bytes: usize,
     value_backing: PageFragmentValueBacking,
     buffered_bytes: usize,
@@ -111,40 +105,62 @@ impl PageFragment {
             return None;
         }
 
-        let record_count = records.len();
-        let mut key_bytes = 0usize;
+        let prefix_len = common_prefix_len(records.iter().map(|(key, _, _, _)| key.as_slice()));
+        let prefix = records[0].0[..prefix_len].to_vec();
+        let mut suffix_bytes = 0usize;
         let mut value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
         for (key, value, _, wal_pos) in &records {
-            key_bytes += key.len();
+            suffix_bytes += key.len().saturating_sub(prefix_len);
             value_bytes += value.len();
             min_wal_pos = min_wal_pos.min(*wal_pos);
         }
 
-        let mut packed_records = Vec::with_capacity(record_count);
-        let mut key_buffer = Vec::with_capacity(key_bytes);
-        let mut value_buffer = Vec::with_capacity(value_bytes);
-        for (key, value, op_type, wal_pos) in records {
-            let key_offset = key_buffer.len() as u32;
-            key_buffer.extend_from_slice(&key);
-            let value_offset = value_buffer.len() as u32;
-            value_buffer.extend_from_slice(&value);
+        Self::from_records_with_prefix(records, &prefix, suffix_bytes, value_bytes, min_wal_pos)
+    }
+
+    fn from_records_with_prefix(
+        records: PageRecords,
+        prefix: &[u8],
+        suffix_len: usize,
+        value_bytes: usize,
+        min_wal_pos: u64,
+    ) -> Option<Self> {
+        if records.is_empty() {
+            return None;
+        }
+
+        let mut packed_records = Vec::with_capacity(records.len());
+        let mut data = Vec::with_capacity(prefix.len() + suffix_len + value_bytes);
+        data.extend_from_slice(prefix);
+        for (key, _value, op_type, wal_pos) in &records {
+            let suffix = &key[prefix.len()..];
+            let suffix_offset = (data.len() - prefix.len()) as u32;
+            data.extend_from_slice(suffix);
             packed_records.push(PageRecordMeta {
-                key_offset,
-                key_len: key.len() as u32,
-                value_offset,
-                value_len: value.len() as u32,
-                op_type,
-                wal_pos,
+                suffix_offset,
+                suffix_len: suffix.len() as u32,
+                value_offset: 0,
+                value_len: 0,
+                op_type: *op_type,
+                wal_pos: *wal_pos,
             });
+        }
+        let value_data_offset = data.len() as u32;
+        for ((_, value, _, _), record) in records.into_iter().zip(packed_records.iter_mut()) {
+            record.value_offset = (data.len() - value_data_offset as usize) as u32;
+            record.value_len = value.len() as u32;
+            data.extend_from_slice(&value);
         }
 
         Some(Self {
             records: packed_records,
-            key_buffer,
+            data,
+            prefix_len: prefix.len() as u32,
+            value_data_offset,
             value_bytes,
-            value_backing: PageFragmentValueBacking::Inline(value_buffer),
-            buffered_bytes: key_bytes + value_bytes,
+            value_backing: PageFragmentValueBacking::Inline,
+            buffered_bytes: prefix.len() + suffix_len + value_bytes,
             min_wal_pos,
         })
     }
@@ -152,7 +168,7 @@ impl PageFragment {
     pub(crate) fn from_dirty_leaf(node: &LeafNode, wal_pos: u64) -> Option<Self> {
         let prefix = node.get_prefix();
         let mut record_count = 0usize;
-        let mut key_bytes = 0usize;
+        let mut suffix_bytes = 0usize;
         let mut value_bytes = 0usize;
 
         for meta in node.meta_iter() {
@@ -160,9 +176,11 @@ impl PageFragment {
             if !op_type.is_dirty() {
                 continue;
             }
+            let remaining_key = node.get_remaining_key(meta);
+            let value = node.get_value(meta);
+            suffix_bytes += remaining_key.len();
+            value_bytes += value.len();
             record_count += 1;
-            key_bytes += prefix.len() + node.get_remaining_key(meta).len();
-            value_bytes += node.get_value(meta).len();
         }
 
         if record_count == 0 {
@@ -170,39 +188,48 @@ impl PageFragment {
         }
 
         let mut packed_records = Vec::with_capacity(record_count);
-        let mut key_buffer = Vec::with_capacity(key_bytes);
-        let mut value_buffer = Vec::with_capacity(value_bytes);
+        let mut data = Vec::with_capacity(prefix.len() + suffix_bytes + value_bytes);
+        data.extend_from_slice(prefix);
         for meta in node.meta_iter() {
             let op_type = meta.op_type();
             if !op_type.is_dirty() {
                 continue;
             }
-
             let remaining_key = node.get_remaining_key(meta);
-            let value = node.get_value(meta);
-
-            let key_offset = key_buffer.len() as u32;
-            key_buffer.extend_from_slice(prefix);
-            key_buffer.extend_from_slice(remaining_key);
-            let value_offset = value_buffer.len() as u32;
-            value_buffer.extend_from_slice(value);
-
+            let suffix_offset = (data.len() - prefix.len()) as u32;
+            data.extend_from_slice(remaining_key);
             packed_records.push(PageRecordMeta {
-                key_offset,
-                key_len: (prefix.len() + remaining_key.len()) as u32,
-                value_offset,
-                value_len: value.len() as u32,
+                suffix_offset,
+                suffix_len: remaining_key.len() as u32,
+                value_offset: 0,
+                value_len: node.get_value(meta).len() as u32,
                 op_type,
                 wal_pos,
             });
         }
+        let value_data_offset = data.len() as u32;
+        let mut record_idx = 0usize;
+        for meta in node.meta_iter() {
+            let op_type = meta.op_type();
+            if !op_type.is_dirty() {
+                continue;
+            }
+            let value = node.get_value(meta);
+            let record = &mut packed_records[record_idx];
+            record.value_offset = (data.len() - value_data_offset as usize) as u32;
+            record.value_len = value.len() as u32;
+            data.extend_from_slice(value);
+            record_idx += 1;
+        }
 
         Some(Self {
             records: packed_records,
-            key_buffer,
+            data,
+            prefix_len: prefix.len() as u32,
+            value_data_offset,
             value_bytes,
-            value_backing: PageFragmentValueBacking::Inline(value_buffer),
-            buffered_bytes: key_bytes + value_bytes,
+            value_backing: PageFragmentValueBacking::Inline,
+            buffered_bytes: prefix.len() + suffix_bytes + value_bytes,
             min_wal_pos: wal_pos,
         })
     }
@@ -224,19 +251,18 @@ impl PageFragment {
     }
 
     pub(crate) fn key_bytes(&self) -> usize {
-        self.key_buffer.len()
+        self.value_data_offset as usize
     }
 
     pub(crate) fn resident_value_bytes(&self) -> usize {
-        match &self.value_backing {
-            PageFragmentValueBacking::Inline(values) => values.len(),
-            PageFragmentValueBacking::WalBlob { .. } => 0,
-        }
+        matches!(self.value_backing, PageFragmentValueBacking::Inline)
+            .then_some(self.value_bytes)
+            .unwrap_or(0)
     }
 
     pub(crate) fn wal_backed_value_bytes(&self) -> usize {
         match self.value_backing {
-            PageFragmentValueBacking::Inline(_) => 0,
+            PageFragmentValueBacking::Inline => 0,
             PageFragmentValueBacking::WalBlob { .. } => self.value_bytes,
         }
     }
@@ -246,15 +272,23 @@ impl PageFragment {
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<MemPageResult> {
+        if key.len() < self.prefix_len as usize || !key.starts_with(self.prefix()) {
+            return None;
+        }
+        let key_suffix = &key[self.prefix_len as usize..];
         for record in self.records.iter().rev() {
-            if record.key(&self.key_buffer) != key {
+            if record.suffix_len as usize != key_suffix.len()
+                || record.suffix(&self.data, self.prefix_len as usize) != key_suffix
+            {
                 continue;
             }
             return match record.op_type {
                 OpType::Insert | OpType::Cache => Some(match &self.value_backing {
-                    PageFragmentValueBacking::Inline(value_buffer) => {
-                        MemPageResult::Found(record.value(value_buffer).to_vec())
-                    }
+                    PageFragmentValueBacking::Inline => MemPageResult::Found(
+                        record
+                            .value(&self.data, self.value_data_offset as usize)
+                            .to_vec(),
+                    ),
                     PageFragmentValueBacking::WalBlob { wal_pos } => {
                         let (value_offset, value_end) = record.value_bounds();
                         MemPageResult::WalRef {
@@ -271,15 +305,22 @@ impl PageFragment {
     }
 
     pub(crate) fn into_page_records(self) -> PageRecords {
-        let PageFragmentValueBacking::Inline(value_buffer) = self.value_backing else {
+        let PageFragmentValueBacking::Inline = self.value_backing else {
             panic!("into_page_records requires inline fragment values");
         };
-        self.records
+        let PageFragment {
+            records,
+            data,
+            prefix_len,
+            value_data_offset,
+            ..
+        } = self;
+        records
             .into_iter()
             .map(|record| {
                 (
-                    record.key(&self.key_buffer).to_vec(),
-                    record.value(&value_buffer).to_vec(),
+                    materialize_key_from_data(&data, prefix_len as usize, &record),
+                    record.value(&data, value_data_offset as usize).to_vec(),
                     record.op_type,
                     record.wal_pos,
                 )
@@ -287,22 +328,10 @@ impl PageFragment {
             .collect()
     }
 
-    pub(crate) fn record_refs_rev(&self) -> impl Iterator<Item = PageRecordRef<'_>> + '_ {
-        let PageFragmentValueBacking::Inline(value_buffer) = &self.value_backing else {
-            panic!("record_refs_rev requires inline fragment values");
-        };
-        self.records.iter().rev().map(|record| PageRecordRef {
-            key: record.key(&self.key_buffer),
-            value: record.value(value_buffer),
-            op_type: record.op_type,
-            wal_pos: record.wal_pos,
-        })
-    }
-
     pub(crate) fn key_set(&self) -> HashSet<Vec<u8>> {
         self.records
             .iter()
-            .map(|record| record.key(&self.key_buffer).to_vec())
+            .map(|record| self.materialize_key(record))
             .collect()
     }
 
@@ -315,22 +344,35 @@ impl PageFragment {
         let old_record_count = self.records.len();
         let old_min_wal_pos = self.min_wal_pos;
 
-        let inline_values = match &self.value_backing {
-            PageFragmentValueBacking::Inline(value_buffer) => Some(value_buffer.as_slice()),
-            PageFragmentValueBacking::WalBlob { .. } => None,
-        };
+        let prefix = self.prefix().to_vec();
+        let inline_values = matches!(self.value_backing, PageFragmentValueBacking::Inline)
+            .then_some(self.value_data_offset as usize);
+        let shadowed_suffixes: Option<HashSet<&[u8]>> = shadowed
+            .iter()
+            .all(|key| key.starts_with(&prefix))
+            .then(|| {
+                shadowed
+                    .iter()
+                    .map(|key| &key[prefix.len()..])
+                    .collect::<HashSet<&[u8]>>()
+            });
 
         let mut kept_record_count = 0usize;
-        let mut kept_key_bytes = 0usize;
+        let mut kept_suffix_bytes = 0usize;
         let mut kept_value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
         for record in &self.records {
-            let key = record.key(&self.key_buffer);
-            if shadowed.contains(key) {
+            let suffix = record.suffix(&self.data, self.prefix_len as usize);
+            let is_shadowed = if let Some(shadowed_suffixes) = &shadowed_suffixes {
+                shadowed_suffixes.contains(suffix)
+            } else {
+                shadowed.contains(self.materialize_key(record).as_slice())
+            };
+            if is_shadowed {
                 continue;
             }
             kept_record_count += 1;
-            kept_key_bytes += key.len();
+            kept_suffix_bytes += suffix.len();
             kept_value_bytes += record.value_len as usize;
             min_wal_pos = min_wal_pos.min(record.wal_pos);
         }
@@ -340,48 +382,65 @@ impl PageFragment {
         }
 
         let mut kept_records = Vec::with_capacity(kept_record_count);
-        let mut key_buffer = Vec::with_capacity(kept_key_bytes);
-        let mut inline_value_buffer =
-            inline_values.map(|_| Vec::with_capacity(kept_value_bytes));
+        let mut data = Vec::with_capacity(
+            prefix.len() + kept_suffix_bytes + inline_values.map(|_| kept_value_bytes).unwrap_or(0),
+        );
+        data.extend_from_slice(&prefix);
         let mut next_value_offset = 0u32;
+        let mut inline_values_to_copy = Vec::new();
 
         for record in &self.records {
-            let key = record.key(&self.key_buffer);
-            if shadowed.contains(key) {
+            let suffix = record.suffix(&self.data, self.prefix_len as usize);
+            let is_shadowed = if let Some(shadowed_suffixes) = &shadowed_suffixes {
+                shadowed_suffixes.contains(suffix)
+            } else {
+                shadowed.contains(self.materialize_key(record).as_slice())
+            };
+            if is_shadowed {
                 continue;
             }
 
-            let key_offset = key_buffer.len() as u32;
-            key_buffer.extend_from_slice(key);
-            let value_offset = next_value_offset;
-            if let (Some(old_values), Some(new_values)) =
-                (inline_values, inline_value_buffer.as_mut())
-            {
-                new_values.extend_from_slice(record.value(old_values));
-            }
+            let suffix_offset = (data.len() - prefix.len()) as u32;
+            data.extend_from_slice(suffix);
+            let value_offset = if inline_values.is_some() {
+                let offset = next_value_offset;
+                next_value_offset = next_value_offset.saturating_add(record.value_len);
+                inline_values_to_copy.push((record.value_bounds(), record.value_len));
+                offset
+            } else {
+                record.value_offset
+            };
             kept_records.push(PageRecordMeta {
-                key_offset,
-                key_len: key.len() as u32,
+                suffix_offset,
+                suffix_len: suffix.len() as u32,
                 value_offset,
                 value_len: record.value_len,
                 op_type: record.op_type,
                 wal_pos: record.wal_pos,
             });
-            next_value_offset = next_value_offset.saturating_add(record.value_len);
+        }
+
+        let value_data_offset = data.len() as u32;
+        if let Some(old_value_data_offset) = inline_values {
+            for ((value_start, value_end), _) in inline_values_to_copy {
+                let start = old_value_data_offset + value_start;
+                let end = old_value_data_offset + value_end;
+                data.extend_from_slice(&self.data[start..end]);
+            }
         }
 
         self.records = kept_records;
-        self.key_buffer = key_buffer;
+        self.data = data;
+        self.prefix_len = prefix.len() as u32;
+        self.value_data_offset = value_data_offset;
         self.value_bytes = kept_value_bytes;
-        match (&mut self.value_backing, inline_value_buffer) {
-            (PageFragmentValueBacking::Inline(old_value_buffer), Some(value_buffer)) => {
-                *old_value_buffer = value_buffer;
-                self.buffered_bytes = self.key_buffer.len() + old_value_buffer.len();
+        match self.value_backing {
+            PageFragmentValueBacking::Inline => {
+                self.buffered_bytes = self.key_bytes() + self.value_bytes;
             }
-            (PageFragmentValueBacking::WalBlob { .. }, _) => {
-                self.buffered_bytes = self.key_buffer.len();
+            PageFragmentValueBacking::WalBlob { .. } => {
+                self.buffered_bytes = self.key_bytes();
             }
-            _ => {}
         }
         self.min_wal_pos = if self.records.is_empty() {
             u64::MAX
@@ -407,19 +466,20 @@ impl PageFragment {
             return 0;
         }
 
-        let PageFragmentValueBacking::Inline(value_buffer) = &self.value_backing else {
+        let PageFragmentValueBacking::Inline = self.value_backing else {
             return 0;
         };
 
-        let dropped_bytes = value_buffer.len();
+        let dropped_bytes = self.value_bytes;
         let blob = PageDeltaValueBlob {
-            values: value_buffer.as_slice(),
+            values: &self.data[self.value_data_offset as usize..],
         };
         let (_lsn, wal_pos, _append_stats) = wal.append(&blob);
         self.value_backing = PageFragmentValueBacking::WalBlob {
             wal_pos: wal_pos as u64,
         };
-        self.buffered_bytes = self.key_buffer.len();
+        self.data.truncate(self.value_data_offset as usize);
+        self.buffered_bytes = self.key_bytes();
         dropped_bytes
     }
 
@@ -430,8 +490,10 @@ impl PageFragment {
                 let mut value = Vec::new();
                 if matches!(record.op_type, OpType::Insert | OpType::Cache) {
                     match &self.value_backing {
-                        PageFragmentValueBacking::Inline(value_buffer) => {
-                            value.extend_from_slice(record.value(value_buffer));
+                        PageFragmentValueBacking::Inline => {
+                            value.extend_from_slice(
+                                record.value(&self.data, self.value_data_offset as usize),
+                            );
                         }
                         PageFragmentValueBacking::WalBlob { wal_pos } => {
                             let Some(wal) = wal else {
@@ -451,7 +513,7 @@ impl PageFragment {
                     }
                 }
                 (
-                    record.key(&self.key_buffer).to_vec(),
+                    self.materialize_key(record),
                     value,
                     record.op_type,
                     record.wal_pos,
@@ -459,6 +521,43 @@ impl PageFragment {
             })
             .collect()
     }
+
+    fn prefix(&self) -> &[u8] {
+        &self.data[..self.prefix_len as usize]
+    }
+
+    fn materialize_key(&self, record: &PageRecordMeta) -> Vec<u8> {
+        let suffix = record.suffix(&self.data, self.prefix_len as usize);
+        let mut key = Vec::with_capacity(self.prefix_len as usize + suffix.len());
+        key.extend_from_slice(self.prefix());
+        key.extend_from_slice(suffix);
+        key
+    }
+}
+
+fn common_prefix_len<'a>(mut keys: impl Iterator<Item = &'a [u8]>) -> usize {
+    let Some(first) = keys.next() else {
+        return 0;
+    };
+    let mut prefix_len = first.len();
+    for key in keys {
+        prefix_len = prefix_len.min(key.len());
+        while prefix_len > 0 && first[..prefix_len] != key[..prefix_len] {
+            prefix_len -= 1;
+        }
+        if prefix_len == 0 {
+            break;
+        }
+    }
+    prefix_len
+}
+
+fn materialize_key_from_data(data: &[u8], prefix_len: usize, record: &PageRecordMeta) -> Vec<u8> {
+    let suffix = record.suffix(data, prefix_len);
+    let mut key = Vec::with_capacity(prefix_len + suffix.len());
+    key.extend_from_slice(&data[..prefix_len]);
+    key.extend_from_slice(suffix);
+    key
 }
 
 pub(crate) struct ActivePageReplay {
@@ -474,31 +573,25 @@ impl ActivePageReplay {
         }
     }
 
-    pub(crate) fn unique_record_refs_newest_first<'a>(
-        &'a self,
-        skip_key: &'a [u8],
-    ) -> Vec<PageRecordRef<'a>> {
-        let mut seen = HashSet::<&'a [u8]>::new();
+    pub(crate) fn unique_records_newest_first(&self, skip_key: &[u8]) -> PageRecords {
+        let mut seen = HashSet::<Vec<u8>>::new();
         if !skip_key.is_empty() {
-            seen.insert(skip_key);
+            seen.insert(skip_key.to_vec());
         }
 
         let mut out = Vec::new();
         for fragment in self.fragments.iter().rev() {
-            for record in fragment.record_refs_rev() {
-                if seen.insert(record.key) {
-                    out.push(record);
+            for (key, value, op_type, wal_pos) in
+                fragment.materialize_records(None).into_iter().rev()
+            {
+                if seen.insert(key.clone()) {
+                    out.push((key, value, op_type, wal_pos));
                 }
             }
         }
         for (key, (value, op_type, wal_pos)) in self.records.iter().rev() {
-            if seen.insert(key.as_slice()) {
-                out.push(PageRecordRef {
-                    key,
-                    value,
-                    op_type: *op_type,
-                    wal_pos: *wal_pos,
-                });
+            if seen.insert(key.clone()) {
+                out.push((key.clone(), value.clone(), *op_type, *wal_pos));
             }
         }
         out
@@ -1560,10 +1653,7 @@ impl MemPageStore {
         sealed
     }
 
-    fn try_collapse_small_sealed_generations_locked(
-        &self,
-        sealed: &mut VecDeque<u64>,
-    ) -> bool {
+    fn try_collapse_small_sealed_generations_locked(&self, sealed: &mut VecDeque<u64>) -> bool {
         if sealed.len() < 2 || sealed.len() < self.max_sealed_generations {
             return false;
         }
@@ -1742,7 +1832,10 @@ impl MemPageStore {
     pub fn active_generation_stats(&self) -> (usize, usize) {
         let _guard = self.generation_gate.read().unwrap();
         let active_generation = self.active_generation_store_locked();
-        (active_generation.total_bytes(), active_generation.page_count())
+        (
+            active_generation.total_bytes(),
+            active_generation.page_count(),
+        )
     }
 
     pub fn generation_stats(&self) -> MemPageGenerationStats {
@@ -1793,8 +1886,8 @@ impl MemPageStore {
                     return true;
                 }
 
-                let sealed_full = self.sealed_generations.lock().unwrap().len()
-                    >= self.max_sealed_generations;
+                let sealed_full =
+                    self.sealed_generations.lock().unwrap().len() >= self.max_sealed_generations;
                 if sealed_full {
                     drop(active_generation);
                     drop(_guard);
@@ -1836,12 +1929,11 @@ impl MemPageStore {
 
                     let inflight = self.active_flush_counter_locked(active_id);
                     if inflight.load(Ordering::Acquire) == 0 {
-                        let packed =
-                            self.seal_active_generation_locked(active_id, active_generation.value());
+                        let packed = self
+                            .seal_active_generation_locked(active_id, active_generation.value());
                         drop(active_generation);
 
-                        let new_generation_id =
-                            self.next_generation.fetch_add(1, Ordering::AcqRel);
+                        let new_generation_id = self.next_generation.fetch_add(1, Ordering::AcqRel);
                         self.generations
                             .insert(new_generation_id, Arc::new(MemPageGeneration::new()));
                         self.active_flush_counters
@@ -2155,8 +2247,14 @@ impl MemPageStore {
         pid_id: u64,
     ) {
         let _guard = self.generation_gate.read().unwrap();
-        self.active_generation_store_locked()
-            .upsert(page_offset, key, value, op_type, wal_pos, pid_id);
+        self.active_generation_store_locked().upsert(
+            page_offset,
+            key,
+            value,
+            op_type,
+            wal_pos,
+            pid_id,
+        );
     }
 
     pub fn upsert_page(
@@ -2193,10 +2291,7 @@ impl MemPageStore {
             .upsert_packed_fragment(page_offset, fragment, pid_id);
     }
 
-    pub(crate) fn upsert_packed_fragments_batch(
-        &self,
-        fragments: Vec<(usize, u64, PageFragment)>,
-    ) {
+    pub(crate) fn upsert_packed_fragments_batch(&self, fragments: Vec<(usize, u64, PageFragment)>) {
         let _guard = self.generation_gate.read().unwrap();
         self.active_generation_store_locked()
             .upsert_packed_fragments_batch(fragments);
@@ -2253,7 +2348,10 @@ impl MemPageStore {
 
         {
             let _guard = self.generation_gate.read().unwrap();
-            if self.active_generation_store_locked().contains_page(page_offset) {
+            if self
+                .active_generation_store_locked()
+                .contains_page(page_offset)
+            {
                 return true;
             }
         }
@@ -2265,7 +2363,8 @@ impl MemPageStore {
 
     pub(crate) fn contains_active_page(&self, page_offset: usize) -> bool {
         let _guard = self.generation_gate.read().unwrap();
-        self.active_generation_store_locked().contains_page(page_offset)
+        self.active_generation_store_locked()
+            .contains_page(page_offset)
     }
 
     pub(crate) fn snapshot_page(&self, page_offset: usize) -> Option<PageRecords> {
@@ -2285,7 +2384,10 @@ impl MemPageStore {
 
         {
             let _guard = self.generation_gate.read().unwrap();
-            if let Some(records) = self.active_generation_store_locked().snapshot_page(page_offset) {
+            if let Some(records) = self
+                .active_generation_store_locked()
+                .snapshot_page(page_offset)
+            {
                 found = true;
                 Self::merge_page_records(&mut merged, records);
             }
@@ -2383,7 +2485,8 @@ impl MemPageStore {
         }
         {
             let _guard = self.generation_gate.read().unwrap();
-            self.active_generation_store_locked().remove_page(page_offset);
+            self.active_generation_store_locked()
+                .remove_page(page_offset);
         }
         self.cleanup_empty_sealed_generations();
     }
@@ -2397,7 +2500,9 @@ impl MemPageStore {
         let mut removed = false;
         {
             let _guard = self.generation_gate.read().unwrap();
-            removed |= self.active_generation_store_locked().remove_key(page_offset, key);
+            removed |= self
+                .active_generation_store_locked()
+                .remove_key(page_offset, key);
         }
         for (_, generation) in sealed_generations {
             removed |= generation.remove_key(page_offset, key);
@@ -2520,7 +2625,8 @@ impl MemPageStore {
 
     pub(crate) fn take_active_page(&self, page_offset: usize) -> Option<ActivePageReplay> {
         let _guard = self.generation_gate.read().unwrap();
-        self.active_generation_store_locked().take_page_replay(page_offset)
+        self.active_generation_store_locked()
+            .take_page_replay(page_offset)
     }
 
     pub(crate) fn take_active_batch(
@@ -2864,18 +2970,8 @@ mod tests {
         );
 
         let replay = store.take_active_page(0).expect("active page should exist");
-        let replayed: Vec<(Vec<u8>, Vec<u8>, OpType, u64)> = replay
-            .unique_record_refs_newest_first(b"")
-            .into_iter()
-            .map(|record| {
-                (
-                    record.key.to_vec(),
-                    record.value.to_vec(),
-                    record.op_type,
-                    record.wal_pos,
-                )
-            })
-            .collect();
+        let replayed: Vec<(Vec<u8>, Vec<u8>, OpType, u64)> =
+            replay.unique_records_newest_first(b"");
 
         assert_eq!(store.generation_stats().active_pages, 0);
         assert_eq!(replayed.len(), 3);
@@ -2913,7 +3009,9 @@ mod tests {
         let oldest = store.select_oldest(1);
         assert_eq!(oldest, vec![(0, 100, 100)]);
 
-        let taken = store.take_batch(0, 8).expect("sealed page should flush first");
+        let taken = store
+            .take_batch(0, 8)
+            .expect("sealed page should flush first");
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].0, b"sealed");
 
@@ -3058,14 +3156,20 @@ mod tests {
         for i in 0..DEFAULT_MAX_SEALED_GENERATIONS {
             let key = format!("sealed{i}");
             let value = format!("value{i}");
-            match store.get(i, key.as_bytes()).expect("sealed key should remain readable") {
+            match store
+                .get(i, key.as_bytes())
+                .expect("sealed key should remain readable")
+            {
                 MemPageResult::Found(found) => assert_eq!(found, value.as_bytes()),
                 MemPageResult::WalRef { .. } => panic!("expected inline sealed value"),
                 MemPageResult::Deleted => panic!("expected live sealed value"),
             }
         }
 
-        match store.get(99, b"active").expect("newly sealed active page should be readable") {
+        match store
+            .get(99, b"active")
+            .expect("newly sealed active page should be readable")
+        {
             MemPageResult::Found(found) => assert_eq!(found, b"live"),
             MemPageResult::WalRef { .. } => panic!("expected inline active value"),
             MemPageResult::Deleted => panic!("expected live active value"),
@@ -3085,12 +3189,22 @@ mod tests {
 
         store.upsert_page_with_wal_records(
             2,
-            vec![(b"active-small".to_vec(), vec![b'a'; 32], OpType::Insert, 200)],
+            vec![(
+                b"active-small".to_vec(),
+                vec![b'a'; 32],
+                OpType::Insert,
+                200,
+            )],
             200,
         );
         store.upsert_page_with_wal_records(
             3,
-            vec![(b"active-large".to_vec(), vec![b'b'; 512], OpType::Insert, 300)],
+            vec![(
+                b"active-large".to_vec(),
+                vec![b'b'; 512],
+                OpType::Insert,
+                300,
+            )],
             300,
         );
 
@@ -3155,28 +3269,24 @@ mod tests {
         ])
         .expect("fragment should exist");
 
-        let before_key_capacity = fragment.key_buffer.capacity();
-        let before_value_capacity = match &fragment.value_backing {
-            PageFragmentValueBacking::Inline(values) => values.capacity(),
-            PageFragmentValueBacking::WalBlob { .. } => unreachable!(),
-        };
+        let before_data_capacity = fragment.data.capacity();
 
         let shadowed = HashSet::from([b"a".to_vec()]);
         let pruned = fragment.prune_shadowed(&shadowed);
 
         assert_eq!(pruned.removed_records, 1);
         assert_eq!(fragment.records.len(), 1);
-        assert_eq!(fragment.key_buffer, b"b".to_vec());
-        match &fragment.value_backing {
-            PageFragmentValueBacking::Inline(values) => {
-                assert_eq!(values.as_slice(), b"keep");
-                assert_eq!(values.capacity(), values.len());
-                assert!(values.capacity() < before_value_capacity);
-            }
-            PageFragmentValueBacking::WalBlob { .. } => unreachable!(),
-        }
-        assert_eq!(fragment.key_buffer.capacity(), fragment.key_buffer.len());
-        assert!(fragment.key_buffer.capacity() < before_key_capacity);
+        assert_eq!(fragment.prefix(), b"");
+        assert_eq!(
+            fragment.materialize_key(&fragment.records[0]),
+            b"b".to_vec()
+        );
+        assert_eq!(
+            fragment.records[0].value(&fragment.data, fragment.value_data_offset as usize),
+            b"keep"
+        );
+        assert_eq!(fragment.data.capacity(), fragment.data.len());
+        assert!(fragment.data.capacity() < before_data_capacity);
         assert_eq!(fragment.buffered_bytes, b"b".len() + b"keep".len());
     }
 }

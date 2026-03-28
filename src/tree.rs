@@ -688,15 +688,15 @@ impl WalMetrics {
         } else {
             String::new()
         };
-        let pressure_flush_info = if inline_pressure_flush_calls > 0 || inline_pressure_flush_pages > 0
-        {
-            format!(
-                " pressure_flush={}/{}",
-                inline_pressure_flush_calls, inline_pressure_flush_pages
-            )
-        } else {
-            String::new()
-        };
+        let pressure_flush_info =
+            if inline_pressure_flush_calls > 0 || inline_pressure_flush_pages > 0 {
+                format!(
+                    " pressure_flush={}/{}",
+                    inline_pressure_flush_calls, inline_pressure_flush_pages
+                )
+            } else {
+                String::new()
+            };
 
         format!(
             "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/gap/bk={:.1}/{:.1}/{:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
@@ -920,6 +920,7 @@ pub struct PageDeltaLogStats {
     pub total_bytes: usize,
     pub total_pages: usize,
     pub total_fragments: usize,
+    pub oldest_index_entries: usize,
     pub stacked_pages: usize,
     pub max_fragments_per_page: usize,
     pub max_page_bytes: usize,
@@ -1701,13 +1702,15 @@ impl BfTree {
         if let Some(mem_pages) = self.mem_pages.as_ref() {
             Some(mem_pages.generation_stats())
         } else {
-            self.page_delta_log.as_ref().map(|page_delta_log| MemPageGenerationStats {
-                active_bytes: page_delta_log.total_bytes(),
-                active_pages: page_delta_log.page_count(),
-                sealed_bytes: 0,
-                sealed_pages: 0,
-                sealed_generations: 0,
-            })
+            self.page_delta_log
+                .as_ref()
+                .map(|page_delta_log| MemPageGenerationStats {
+                    active_bytes: page_delta_log.total_bytes(),
+                    active_pages: page_delta_log.page_count(),
+                    sealed_bytes: 0,
+                    sealed_pages: 0,
+                    sealed_generations: 0,
+                })
         }
     }
 
@@ -1719,6 +1722,7 @@ impl BfTree {
                     total_bytes,
                     total_pages,
                     total_fragments,
+                    oldest_index_entries,
                     stacked_pages,
                     max_fragments_per_page,
                     max_page_bytes,
@@ -1731,6 +1735,7 @@ impl BfTree {
                     total_bytes,
                     total_pages,
                     total_fragments,
+                    oldest_index_entries,
                     stacked_pages,
                     max_fragments_per_page,
                     max_page_bytes,
@@ -1744,9 +1749,8 @@ impl BfTree {
     }
 
     pub fn page_delta_log_prune_stats_and_reset(&self) -> Option<PageDeltaLogPruneStats> {
-        self.page_delta_log
-            .as_ref()
-            .map(|page_delta_log| match page_delta_log.take_prune_window() {
+        self.page_delta_log.as_ref().map(|page_delta_log| {
+            match page_delta_log.take_prune_window() {
                 PageDeltaLogPruneWindow {
                     pruned_bytes,
                     pruned_records,
@@ -1754,7 +1758,8 @@ impl BfTree {
                     pruned_bytes,
                     pruned_records,
                 },
-            })
+            }
+        })
     }
 
     pub fn point_read_hit_stats_and_reset(&self) -> PointReadHitStats {
@@ -2426,12 +2431,10 @@ impl BfTree {
         self.wal_metrics
             .write_leaf_cleanup_ns
             .fetch_add(timing.leaf_cleanup_ns, std::sync::atomic::Ordering::Relaxed);
-        self.wal_metrics
-            .write_leaf_insert_root_base_ns
-            .fetch_add(
-                timing.leaf_insert_root_base_ns,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        self.wal_metrics.write_leaf_insert_root_base_ns.fetch_add(
+            timing.leaf_insert_root_base_ns,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.wal_metrics
             .write_leaf_insert_base_to_cache_ns
             .fetch_add(
@@ -2450,27 +2453,21 @@ impl BfTree {
                 timing.leaf_insert_cache_upgrade_ns,
                 std::sync::atomic::Ordering::Relaxed,
             );
-        self.wal_metrics
-            .write_leaf_insert_cache_merge_ns
-            .fetch_add(
-                timing.leaf_insert_cache_merge_ns,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        self.wal_metrics.write_leaf_insert_cache_merge_ns.fetch_add(
+            timing.leaf_insert_cache_merge_ns,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.wal_metrics
             .write_leaf_replay_ns
             .fetch_add(timing.leaf_replay_ns, std::sync::atomic::Ordering::Relaxed);
-        self.wal_metrics
-            .write_leaf_replay_take_ns
-            .fetch_add(
-                timing.leaf_replay_take_ns,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        self.wal_metrics
-            .write_leaf_replay_apply_ns
-            .fetch_add(
-                timing.leaf_replay_apply_ns,
-                std::sync::atomic::Ordering::Relaxed,
-            );
+        self.wal_metrics.write_leaf_replay_take_ns.fetch_add(
+            timing.leaf_replay_take_ns,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.wal_metrics.write_leaf_replay_apply_ns.fetch_add(
+            timing.leaf_replay_apply_ns,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.wal_metrics
             .write_evict_ns
             .fetch_add(timing.evict_ns, std::sync::atomic::Ordering::Relaxed);
@@ -3520,9 +3517,10 @@ impl BfTree {
                             // avoids dragging large sealed page histories back
                             // into the foreground write path.
                             let t_take = std::time::Instant::now();
-                            if let Some(records) = mem_pages
-                                .take_active_batch(pid.as_id() as usize, ACTIVE_REPLAY_RECORD_BUDGET)
-                            {
+                            if let Some(records) = mem_pages.take_active_batch(
+                                pid.as_id() as usize,
+                                ACTIVE_REPLAY_RECORD_BUDGET,
+                            ) {
                                 timing.leaf_replay_take_ns = timing
                                     .leaf_replay_take_ns
                                     .saturating_add(t_take.elapsed().as_nanos() as u64);
@@ -3800,7 +3798,8 @@ impl BfTree {
             return true;
         }
 
-        let new_pages = mem_pages.count_missing_active_pages(batch.iter().map(|(page_offset, _, _)| *page_offset));
+        let new_pages = mem_pages
+            .count_missing_active_pages(batch.iter().map(|(page_offset, _, _)| *page_offset));
 
         if self.config.mem_pages_max_pages != usize::MAX {
             let soft_page_limit = (self.config.mem_pages_max_pages / 4)
@@ -3839,10 +3838,7 @@ impl BfTree {
         // has plenty of byte headroom left. Treat the page cap as advisory until
         // the byte budget is also meaningfully pressured.
         if byte_limit != usize::MAX
-            && mem_pages
-                .active_total_bytes()
-                .saturating_add(batch_bytes)
-                <= byte_limit
+            && mem_pages.active_total_bytes().saturating_add(batch_bytes) <= byte_limit
         {
             let overflow_limit = self.config.mem_pages_max_pages.saturating_mul(2);
             return projected_pages <= overflow_limit;
@@ -3928,13 +3924,12 @@ impl BfTree {
         }
 
         if self.config.mem_pages_max_pages != usize::MAX {
-            let new_pages =
-                mem_pages.count_missing_active_pages(batch.iter().map(|(page_offset, _, _)| *page_offset));
-            flush_pages = flush_pages.max(
-                new_pages.clamp(INLINE_FLUSH_MIN_PAGES, INLINE_FLUSH_MAX_PAGES),
-            );
-            page_cap_pressure =
-                mem_pages.active_page_count().saturating_add(new_pages) > self.config.mem_pages_max_pages;
+            let new_pages = mem_pages
+                .count_missing_active_pages(batch.iter().map(|(page_offset, _, _)| *page_offset));
+            flush_pages =
+                flush_pages.max(new_pages.clamp(INLINE_FLUSH_MIN_PAGES, INLINE_FLUSH_MAX_PAGES));
+            page_cap_pressure = mem_pages.active_page_count().saturating_add(new_pages)
+                > self.config.mem_pages_max_pages;
             if page_cap_pressure {
                 flush_pages = flush_pages.max(4_096);
                 records_per_page = records_per_page.max(INLINE_FLUSH_RECORDS_PER_PAGE_HIGH);
@@ -4774,7 +4769,8 @@ impl BfTree {
             return;
         };
 
-        for (pid_id, batch) in self.reroute_page_record_batch(fallback_pid_id, records, leaf_routes) {
+        for (pid_id, batch) in self.reroute_page_record_batch(fallback_pid_id, records, leaf_routes)
+        {
             mem_pages.upsert_page_with_wal_records_into_generation(
                 candidate,
                 pid_id as usize,
@@ -5094,7 +5090,9 @@ impl BfTree {
             let _ = self.maybe_seal_active_mem_pages_for_flush(mem_pages);
 
             let candidate = match selection {
-                FlushSelection::OldestWal => mem_pages.select_oldest_candidates(1).into_iter().next(),
+                FlushSelection::OldestWal => {
+                    mem_pages.select_oldest_candidates(1).into_iter().next()
+                }
                 FlushSelection::LargestBuffered => {
                     mem_pages.select_largest_candidates(1).into_iter().next()
                 }
@@ -5128,7 +5126,8 @@ impl BfTree {
 
             if self.config.seal_mem_page_overlay {
                 if let Some(sealed_overlay) = &self.sealed_overlay {
-                    let sealed = sealed_overlay.append_page_records(candidate.page_offset, to_flush);
+                    let sealed =
+                        sealed_overlay.append_page_records(candidate.page_offset, to_flush);
                     total_records_flushed += sealed;
                     if sealed > 0 {
                         flushed_count += 1;
@@ -5187,7 +5186,12 @@ impl BfTree {
         leaf_routes: &mut Option<Vec<LeafRouteEntry>>,
     ) -> (bool, usize, u64) {
         if to_flush.is_empty() {
-            page_delta_log.finish_flush(page_offset, candidate_version, candidate_pid_id, Vec::new());
+            page_delta_log.finish_flush(
+                page_offset,
+                candidate_version,
+                candidate_pid_id,
+                Vec::new(),
+            );
             return (false, 0, 0);
         }
 
@@ -5198,12 +5202,7 @@ impl BfTree {
         let remaining_budget = max_total_records.saturating_sub(*total_records_flushed);
         if remaining_budget == 0 {
             total_requeued_records = to_flush.len();
-            page_delta_log.finish_flush(
-                page_offset,
-                candidate_version,
-                candidate_pid_id,
-                to_flush,
-            );
+            page_delta_log.finish_flush(page_offset, candidate_version, candidate_pid_id, to_flush);
             return (false, total_requeued_records, 0);
         }
 
@@ -5253,11 +5252,7 @@ impl BfTree {
         (candidate_flushed, total_requeued_records, max_lsn)
     }
 
-    fn maybe_compact_page_delta_on_read(
-        &self,
-        page_delta_log: &PageDeltaLog,
-        page_offset: usize,
-    ) {
+    fn maybe_compact_page_delta_on_read(&self, page_delta_log: &PageDeltaLog, page_offset: usize) {
         let _ = (page_delta_log, page_offset);
         // Keep page-mode reads strictly lookup-oriented. Read-triggered
         // compaction turned into an expensive hidden maintenance path that
@@ -5305,17 +5300,18 @@ impl BfTree {
             } else {
                 max_total_records
             };
-            let (candidate_flushed, requeued, batch_max_lsn) = self.materialize_page_delta_snapshot(
-                page_delta_log,
-                candidate.page_offset,
-                candidate_pid_id,
-                candidate_version,
-                oldest_lsn.max(candidate.min_wal_pos),
-                to_flush,
-                candidate_record_budget,
-                &mut total_records_flushed,
-                &mut leaf_routes,
-            );
+            let (candidate_flushed, requeued, batch_max_lsn) = self
+                .materialize_page_delta_snapshot(
+                    page_delta_log,
+                    candidate.page_offset,
+                    candidate_pid_id,
+                    candidate_version,
+                    oldest_lsn.max(candidate.min_wal_pos),
+                    to_flush,
+                    candidate_record_budget,
+                    &mut total_records_flushed,
+                    &mut leaf_routes,
+                );
             total_requeued_records += requeued;
             max_lsn = max_lsn.max(batch_max_lsn);
             if candidate_flushed {
@@ -5352,6 +5348,7 @@ impl BfTree {
         max_flush_pages: usize,
         checkpoint_start: std::time::Instant,
     ) -> (usize, usize) {
+        page_delta_log.maybe_compact_oldest_index();
         let base_flush_pages = max_flush_pages.max(1);
         let backlog_pages = page_delta_log.page_count();
         let backlog_bytes = page_delta_log.total_bytes();
@@ -5386,8 +5383,7 @@ impl BfTree {
                     .max(base_flush_pages.saturating_mul(if severe { 8 } else { 4 }))
                     .min(256);
                 max_passes = max_passes.max(if severe { 4 } else { 2 });
-                records_per_page_hint =
-                    records_per_page_hint.max(if severe { 256 } else { 192 });
+                records_per_page_hint = records_per_page_hint.max(if severe { 256 } else { 192 });
                 deadline_ms = deadline_ms.max(if severe { 16 } else { 10 });
                 target_used = Some(wal.checkpoint_pressure_target());
             }
@@ -5442,10 +5438,9 @@ impl BfTree {
         let _checkpoint_guard = InflightMetricGuard::new(&self.wal_metrics.checkpoint_inflight);
         let t_checkpoint = std::time::Instant::now();
         if self.mem_pages.is_none()
-            && self
-                .page_delta_log
-                .as_ref()
-                .is_some_and(|_| !self.point_overlay_affects_reads() && !self.sealed_overlay_affects_reads())
+            && self.page_delta_log.as_ref().is_some_and(|_| {
+                !self.point_overlay_affects_reads() && !self.sealed_overlay_affects_reads()
+            })
         {
             let (total_flushed, passes_ran) = self.checkpoint_page_delta_log_only(
                 self.page_delta_log
@@ -6822,7 +6817,11 @@ mod tests {
 
         // Verify page_delta_log starts empty
         let page_delta_log = bftree.page_delta_log.as_ref().unwrap();
-        assert_eq!(page_delta_log.page_count(), 0, "page_delta_log should start empty");
+        assert_eq!(
+            page_delta_log.page_count(),
+            0,
+            "page_delta_log should start empty"
+        );
         assert_eq!(
             page_delta_log.total_bytes(),
             0,
@@ -6863,8 +6862,7 @@ mod tests {
         let wal_config = WalConfig::new(wal_path);
         config.enable_write_ahead_log(Arc::new(wal_config));
 
-        let bftree =
-            BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
+        let bftree = BfTree::with_config(config, None).expect("BfTree::with_config should succeed");
         let page_delta_log = bftree
             .page_delta_log
             .as_ref()
@@ -7240,7 +7238,10 @@ mod tests {
         let page_offset = pid.as_id() as usize;
         let pid_id = pid.as_id();
 
-        assert_eq!(bftree.insert(key, b"base"), crate::LeafInsertResult::Success);
+        assert_eq!(
+            bftree.insert(key, b"base"),
+            crate::LeafInsertResult::Success
+        );
         page_delta_log.append_page_records(
             page_offset,
             pid_id,
@@ -7490,7 +7491,14 @@ mod tests {
         for i in 0..80u64 {
             let key = format!("seal-threshold-{i:03}");
             let value = vec![b'v'; 4096];
-            mem_pages.upsert(page_offset, key.as_bytes(), &value, OpType::Insert, i + 1, pid_id);
+            mem_pages.upsert(
+                page_offset,
+                key.as_bytes(),
+                &value,
+                OpType::Insert,
+                i + 1,
+                pid_id,
+            );
         }
 
         let stats_before = mem_pages.generation_stats();
