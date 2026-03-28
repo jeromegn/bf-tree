@@ -45,7 +45,7 @@ use crate::{
         Arc,
     },
     utils::{get_rng, inner_lock::ReadGuard, Backoff, BfsVisitor, NodeInfo},
-    wal::{WriteAheadLog, WriteOp},
+    wal::{BatchMarker, WriteAheadLog, WriteOp},
     Config, StorageBackend,
 };
 use std::{
@@ -962,6 +962,7 @@ pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
     pub(crate) storage: LeafStorage,
     pub(crate) wal: Option<Arc<WriteAheadLog>>,
+    pub(crate) commit_visibility_lock: std::sync::RwLock<()>,
     pub mem_pages: Option<MemPageStore>,
     pub(crate) page_delta_log: Option<PageDeltaLog>,
     pub(crate) sealed_overlay: Option<SealedOverlayStore>,
@@ -997,6 +998,98 @@ unsafe impl Send for BfTree {}
 pub enum LeafInsertResult {
     Success,
     InvalidKV(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteBatchError {
+    InvalidKV(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteBatchOp {
+    Insert { key: Vec<u8>, value: Vec<u8> },
+    Delete { key: Vec<u8> },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WriteBatch {
+    ops: Vec<WriteBatchOp>,
+}
+
+impl WriteBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            ops: Vec::with_capacity(capacity),
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> &mut Self {
+        self.ops.push(WriteBatchOp::Insert {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        });
+        self
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> &mut Self {
+        self.ops.push(WriteBatchOp::Delete { key: key.to_vec() });
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+}
+
+pub struct OwnedWriteBatch {
+    tree: Arc<BfTree>,
+    batch: WriteBatch,
+}
+
+impl OwnedWriteBatch {
+    fn new(tree: Arc<BfTree>) -> Self {
+        Self {
+            tree,
+            batch: WriteBatch::new(),
+        }
+    }
+
+    pub fn with_capacity(tree: Arc<BfTree>, capacity: usize) -> Self {
+        Self {
+            tree,
+            batch: WriteBatch::with_capacity(capacity),
+        }
+    }
+
+    pub fn insert(&mut self, key: &[u8], value: &[u8]) -> &mut Self {
+        self.batch.insert(key, value);
+        self
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> &mut Self {
+        self.batch.delete(key);
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.batch.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.batch.len()
+    }
+
+    pub fn commit(self) -> Result<(), WriteBatchError> {
+        self.tree.write_batch(self.batch)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1081,6 +1174,14 @@ struct LeafRouteEntry {
 }
 
 impl BfTree {
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    pub fn batch(self: &Arc<Self>) -> OwnedWriteBatch {
+        OwnedWriteBatch::new(Arc::clone(self))
+    }
+
     pub(crate) const ROOT_IS_LEAF_MASK: u64 = 0x8000_0000_0000_0000; // This is quite error-prone, make sure the mask is not conflicting with the page id definition.
 
     /// Create the size classes of all memory pages in acending order based on the record size (key + value) and the leaf page size
@@ -1490,6 +1591,7 @@ impl BfTree {
                 root_page_id: AtomicU64::new(root_id),
                 storage: leaf_storage,
                 wal,
+                commit_visibility_lock: std::sync::RwLock::new(()),
                 mem_pages: None,
                 page_delta_log: None,
                 sealed_overlay: None,
@@ -1566,6 +1668,7 @@ impl BfTree {
             root_page_id: AtomicU64::new(root_id),
             storage: leaf_storage,
             wal,
+            commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
             sealed_overlay,
@@ -4323,6 +4426,46 @@ impl BfTree {
         stats
     }
 
+    fn validate_insert_request(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
+            return Err(format!("Key too large {}", key.len()));
+        }
+
+        if key.is_empty() {
+            return Err(format!("Key too small {}, at least one byte", key.len()));
+        }
+
+        if value.len() > MAX_VALUE_LEN || key.len() + value.len() > self.config.cb_max_record_size {
+            return Err(format!(
+                "Record too large {}, {}, please adjust cb_max_record_size in config",
+                key.len(),
+                value.len()
+            ));
+        }
+
+        if key.len() + value.len() < self.config.cb_min_record_size {
+            return Err(format!(
+                "Record too small {}, {}, please adjust cb_min_record_size in config",
+                key.len(),
+                value.len()
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_delete_request(&self, key: &[u8]) -> Result<(), String> {
+        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
+            return Err(format!("Key too large {}", key.len()));
+        }
+
+        if key.is_empty() {
+            return Err(format!("Key too small {}, at least one byte", key.len()));
+        }
+
+        Ok(())
+    }
+
     /// Insert a key-value pair to the system, overrides existing value if present.
     ///
     /// ```
@@ -4340,37 +4483,11 @@ impl BfTree {
     /// assert_eq!(&buffer[..5], b"value");
     /// ```
     pub fn insert(&self, key: &[u8], value: &[u8]) -> LeafInsertResult {
-        // The input key cannot exceed the configured max key length
-        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
-            return LeafInsertResult::InvalidKV(format!("Key too large {}", key.len()));
+        if let Err(err) = self.validate_insert_request(key, value) {
+            return LeafInsertResult::InvalidKV(err);
         }
 
-        // The input key has to be one byte at least
-        if key.is_empty() {
-            return LeafInsertResult::InvalidKV(format!(
-                "Key too small {}, at least one byte",
-                key.len()
-            ));
-        }
-
-        // The input key value pair cannot exceed the configured max record size
-        if value.len() > MAX_VALUE_LEN || key.len() + value.len() > self.config.cb_max_record_size {
-            return LeafInsertResult::InvalidKV(format!(
-                "Record too large {}, {}, please adjust cb_max_record_size in config",
-                key.len(),
-                value.len()
-            ));
-        }
-
-        // The input key value pair cannot be smaller than the configured min record size
-        if key.len() + value.len() < self.config.cb_min_record_size {
-            return LeafInsertResult::InvalidKV(format!(
-                "Record too small {}, {}, please adjust cb_min_record_size in config",
-                key.len(),
-                value.len()
-            ));
-        }
-
+        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
         let aggressive_split = false;
         let _insert_guard = InflightMetricGuard::new(&self.wal_metrics.insert_inflight);
@@ -4444,13 +4561,7 @@ impl BfTree {
     /// Insert without WAL append. Used during WAL recovery to avoid
     /// re-logging entries that are already being replayed from the WAL.
     fn insert_no_wal(&self, key: &[u8], value: &[u8]) -> LeafInsertResult {
-        if key.len() > self.config.max_fence_len / 2
-            || key.len() > MAX_KEY_LEN
-            || key.is_empty()
-            || value.len() > MAX_VALUE_LEN
-            || key.len() + value.len() > self.config.cb_max_record_size
-            || key.len() + value.len() < self.config.cb_min_record_size
-        {
+        if self.validate_insert_request(key, value).is_err() {
             return LeafInsertResult::InvalidKV("Invalid key/value during recovery".to_string());
         }
 
@@ -4852,16 +4963,11 @@ impl BfTree {
     /// assert_eq!(&buffer[..5], b"value");
     /// ```
     pub fn read(&self, key: &[u8], out_buffer: &mut [u8]) -> LeafReadResult {
-        // The input key cannot exceed the configured max key length
-        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
+        if self.validate_delete_request(key).is_err() {
             return LeafReadResult::InvalidKey;
         }
 
-        // The input key has to be one byte at least
-        if key.is_empty() {
-            return LeafReadResult::InvalidKey;
-        }
-
+        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
 
         info!(key_len = key.len(), "read");
@@ -4913,16 +5019,11 @@ impl BfTree {
     /// assert_eq!(rt, LeafReadResult::Deleted);
     /// ```
     pub fn delete(&self, key: &[u8]) {
-        // The input key cannot exceed the configured max key length
-        if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
+        if self.validate_delete_request(key).is_err() {
             return;
         }
 
-        // The input key has to be one byte at least
-        if key.is_empty() {
-            return;
-        }
-
+        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
         // Mark as tombstone — prevents stale base page Inserts from
         // being returned after page splits with WAL eviction.
         if self.wal.is_some() {
@@ -4972,6 +5073,112 @@ impl BfTree {
                 }
             }
         }
+    }
+
+    pub fn write_batch(&self, batch: WriteBatch) -> Result<(), WriteBatchError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        for op in &batch.ops {
+            match op {
+                WriteBatchOp::Insert { key, value } => {
+                    if let Err(err) = self.validate_insert_request(key, value) {
+                        return Err(WriteBatchError::InvalidKV(err));
+                    }
+                }
+                WriteBatchOp::Delete { key } => {
+                    if let Err(err) = self.validate_delete_request(key) {
+                        return Err(WriteBatchError::InvalidKV(err));
+                    }
+                }
+            }
+        }
+
+        let _visibility_guard = self.commit_visibility_lock.write().unwrap();
+        let ops = batch.ops;
+
+        if let Some(wal) = &self.wal {
+            self.maybe_relieve_wal_pressure_before_append(None);
+            let _ = wal.append(&BatchMarker::begin());
+
+            let mut overlay_updates = if self.point_overlay_writes_enabled() {
+                Some(Vec::with_capacity(ops.len()))
+            } else {
+                None
+            };
+
+            for op in &ops {
+                self.maybe_relieve_wal_pressure_before_append(None);
+                match op {
+                    WriteBatchOp::Insert { key, value } => {
+                        let (_lsn, wal_pos, _stats) = wal.append(&WriteOp::make_insert(key, value));
+                        if let Some(updates) = overlay_updates.as_mut() {
+                            updates.push((
+                                key.clone(),
+                                wal_pos as u64,
+                                value.len(),
+                                OpType::Insert,
+                            ));
+                        }
+                    }
+                    WriteBatchOp::Delete { key } => {
+                        let (_lsn, wal_pos, _stats) = wal.append(&WriteOp::make_delete(key));
+                        if let Some(updates) = overlay_updates.as_mut() {
+                            updates.push((key.clone(), wal_pos as u64, 0usize, OpType::Delete));
+                        }
+                    }
+                }
+            }
+
+            self.maybe_relieve_wal_pressure_before_append(None);
+            let _ = wal.append(&BatchMarker::commit());
+
+            if let Some(overlay_updates) = overlay_updates {
+                for (key, wal_pos, value_len, op_type) in overlay_updates {
+                    match op_type {
+                        OpType::Insert => {
+                            if self
+                                .tombstones_maybe_present
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                if self.tombstones.remove(&key).is_some()
+                                    && self.tombstones.is_empty()
+                                {
+                                    self.tombstones_maybe_present
+                                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        OpType::Delete => {
+                            self.tombstones.insert(key.clone());
+                            self.tombstones_maybe_present
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                    self.apply_point_overlay_wal_ref(&key, wal_pos, value_len, op_type);
+                }
+                return Ok(());
+            }
+        }
+
+        for op in ops {
+            match op {
+                WriteBatchOp::Insert { key, value } => {
+                    let result = self.insert_materialized_no_wal(&key, &value);
+                    debug_assert!(matches!(result, LeafInsertResult::Success));
+                    if let LeafInsertResult::InvalidKV(err) = result {
+                        return Err(WriteBatchError::InvalidKV(err));
+                    }
+                }
+                WriteBatchOp::Delete { key } => {
+                    let _ = self.delete_materialized_no_wal(&key);
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn requeue_mem_page_records<I>(&self, records: I, fallback_pid_id: u64)
@@ -6993,9 +7200,10 @@ pub(crate) fn eviction_callback(
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
-    use super::{CooperativeAssistTier, FlushSelection};
+    use super::{CooperativeAssistTier, FlushSelection, LeafInsertResult, WriteBatch};
     use crate::error::ConfigError;
     use crate::sync::Arc;
+    use crate::wal::{BatchMarker, WriteOp};
     use crate::{BfTree, Config, OpType};
 
     #[test]
@@ -8252,6 +8460,188 @@ mod tests {
                 "missing key should not be found, got {:?}",
                 result
             );
+        }
+    }
+
+    #[test]
+    fn test_write_batch_applies_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.segment_size(4 * 1024 * 1024);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap();
+        assert!(matches!(
+            tree.insert(b"base", b"old"),
+            LeafInsertResult::Success
+        ));
+        assert!(matches!(
+            tree.insert(b"gone", b"value"),
+            LeafInsertResult::Success
+        ));
+
+        let mut batch = WriteBatch::new();
+        batch
+            .insert(b"base", b"new")
+            .insert(b"fresh", b"value2")
+            .delete(b"gone");
+        tree.write_batch(batch).unwrap();
+
+        let mut buf = [0u8; 1024];
+        let result = tree.read(b"base", &mut buf);
+        assert!(matches!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Found(3)
+        ));
+        assert_eq!(&buf[..3], b"new");
+
+        let result = tree.read(b"fresh", &mut buf);
+        assert!(matches!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Found(6)
+        ));
+        assert_eq!(&buf[..6], b"value2");
+
+        let result = tree.read(b"gone", &mut buf);
+        assert!(matches!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Deleted
+                | crate::nodes::leaf_node::LeafReadResult::NotFound
+        ));
+    }
+
+    #[test]
+    fn test_owned_write_batch_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.segment_size(4 * 1024 * 1024);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap().into_shared();
+        let mut batch = tree.batch();
+        batch
+            .insert(b"batch-key", b"batch-value")
+            .insert(b"drop-me", b"value")
+            .delete(b"drop-me");
+        batch.commit().unwrap();
+
+        let mut buf = [0u8; 1024];
+        let result = tree.read(b"batch-key", &mut buf);
+        assert!(matches!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Found(11)
+        ));
+        assert_eq!(&buf[..11], b"batch-value");
+
+        let result = tree.read(b"drop-me", &mut buf);
+        assert!(matches!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Deleted
+                | crate::nodes::leaf_node::LeafReadResult::NotFound
+        ));
+    }
+
+    #[test]
+    fn test_write_batch_recovery_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            let mut batch = WriteBatch::new();
+            batch
+                .insert(b"key1", b"value1")
+                .insert(b"key2", b"value2")
+                .delete(b"missing");
+            tree.write_batch(batch).unwrap();
+        }
+
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            let mut buf = [0u8; 1024];
+            let result = tree.read(b"key1", &mut buf);
+            assert!(matches!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::Found(6)
+            ));
+            assert_eq!(&buf[..6], b"value1");
+
+            let result = tree.read(b"key2", &mut buf);
+            assert!(matches!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::Found(6)
+            ));
+            assert_eq!(&buf[..6], b"value2");
+        }
+    }
+
+    #[test]
+    fn test_write_batch_recovery_ignores_uncommitted_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.db");
+        let wal_path = dir.path().join("test_wal");
+
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            assert!(matches!(
+                tree.insert(b"stable", b"value"),
+                LeafInsertResult::Success
+            ));
+            let wal = tree.wal.as_ref().unwrap();
+            let _ = wal.append(&BatchMarker::begin());
+            let _ = wal.append(&WriteOp::make_insert(b"partial", b"value"));
+        }
+
+        {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+
+            let tree = BfTree::with_config(config, None).unwrap();
+            let mut buf = [0u8; 1024];
+            let result = tree.read(b"stable", &mut buf);
+            assert!(matches!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::Found(5)
+            ));
+            assert_eq!(&buf[..5], b"value");
+
+            let result = tree.read(b"partial", &mut buf);
+            assert!(matches!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::NotFound
+            ));
         }
     }
 

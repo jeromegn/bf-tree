@@ -5,6 +5,62 @@ use crate::nodes::leaf_node::OpType;
 
 use super::LogEntryImpl;
 
+pub(crate) const BATCH_MARKER_OP_TYPE: u8 = 0xFE;
+const BATCH_MARKER_MAGIC: &[u8; 8] = b"BFTBATCH";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchMarkerKind {
+    Begin = 1,
+    Commit = 2,
+}
+
+impl BatchMarkerKind {
+    fn from_byte(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Begin),
+            2 => Some(Self::Commit),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct BatchMarker {
+    kind: BatchMarkerKind,
+}
+
+impl BatchMarker {
+    pub(crate) fn begin() -> Self {
+        Self {
+            kind: BatchMarkerKind::Begin,
+        }
+    }
+
+    pub(crate) fn commit() -> Self {
+        Self {
+            kind: BatchMarkerKind::Commit,
+        }
+    }
+}
+
+pub(crate) fn parse_batch_marker(buffer: &[u8]) -> Option<BatchMarkerKind> {
+    if buffer.len() != 5 + BATCH_MARKER_MAGIC.len() + 1 {
+        return None;
+    }
+
+    let key_size = u16::from_le_bytes(buffer[0..2].try_into().ok()?) as usize;
+    let value_size = u16::from_le_bytes(buffer[2..4].try_into().ok()?) as usize;
+    if key_size != 0 || value_size != BATCH_MARKER_MAGIC.len() + 1 {
+        return None;
+    }
+    if buffer[4] != BATCH_MARKER_OP_TYPE {
+        return None;
+    }
+    if &buffer[5..5 + BATCH_MARKER_MAGIC.len()] != BATCH_MARKER_MAGIC {
+        return None;
+    }
+    BatchMarkerKind::from_byte(buffer[5 + BATCH_MARKER_MAGIC.len()])
+}
+
 pub(crate) struct WriteOp<'a> {
     pub(crate) key: &'a [u8],
     pub(crate) value: &'a [u8],
@@ -70,6 +126,27 @@ impl<'a> LogEntryImpl<'a> for WriteOp<'a> {
             value,
             op_type,
         }
+    }
+}
+
+impl<'a> LogEntryImpl<'a> for BatchMarker {
+    fn log_size(&self) -> usize {
+        5 + BATCH_MARKER_MAGIC.len() + 1
+    }
+
+    fn write_to_buffer(&self, buffer: &mut [u8]) {
+        debug_assert_eq!(buffer.len(), self.log_size());
+        let value_len = (BATCH_MARKER_MAGIC.len() + 1) as u16;
+        buffer[0..2].copy_from_slice(0u16.to_le_bytes().as_ref());
+        buffer[2..4].copy_from_slice(value_len.to_le_bytes().as_ref());
+        buffer[4] = BATCH_MARKER_OP_TYPE;
+        buffer[5..5 + BATCH_MARKER_MAGIC.len()].copy_from_slice(BATCH_MARKER_MAGIC);
+        buffer[5 + BATCH_MARKER_MAGIC.len()] = self.kind as u8;
+    }
+
+    fn read_from_buffer(buffer: &'a [u8]) -> Self {
+        let kind = parse_batch_marker(buffer).expect("invalid batch marker encoding");
+        Self { kind }
     }
 }
 

@@ -23,7 +23,9 @@ use crate::sync::Condvar;
 use crate::sync::Mutex;
 use crate::tree::WalMetrics;
 
-pub(crate) use operations::{LogEntry, WriteOp};
+pub(crate) use operations::{BatchMarker, BatchMarkerKind, LogEntry, WriteOp};
+
+use operations::parse_batch_marker;
 
 const NO_LIVE_POS: u64 = 0;
 const MIN_SEGMENT_FILE_SIZE: usize = 1024 * 1024;
@@ -113,7 +115,12 @@ impl WriteAheadLog {
     fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
         use operations::WriteOp;
 
-        let mut entries: Vec<(u64, Vec<u8>, Vec<u8>, OpType)> = Vec::new();
+        enum RecoveryEntry {
+            Write(Vec<u8>, Vec<u8>, OpType),
+            BatchMarker(BatchMarkerKind),
+        }
+
+        let mut entries: Vec<(u64, RecoveryEntry)> = Vec::new();
         let mut skipped_checksum = 0usize;
 
         {
@@ -165,13 +172,18 @@ impl WriteAheadLog {
                     break;
                 }
 
-                if header.lsn >= min_lsn && data_len >= 5 {
+                if let Some(kind) = parse_batch_marker(&data) {
+                    entries.push((header.lsn, RecoveryEntry::BatchMarker(kind)));
+                } else if header.lsn >= min_lsn && data_len >= 5 {
                     let key_size = u16::from_le_bytes([data[0], data[1]]) as usize;
                     let value_size = u16::from_le_bytes([data[2], data[3]]) as usize;
 
                     if 5 + key_size + value_size == data_len && key_size > 0 {
                         let op = WriteOp::read_from_buffer(&data);
-                        entries.push((header.lsn, op.key.to_vec(), op.value.to_vec(), op.op_type));
+                        entries.push((
+                            header.lsn,
+                            RecoveryEntry::Write(op.key.to_vec(), op.value.to_vec(), op.op_type),
+                        ));
                     }
                 }
 
@@ -189,8 +201,30 @@ impl WriteAheadLog {
         entries.sort_unstable_by_key(|e| e.0);
         let mut deduped: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, OpType)> =
             std::collections::BTreeMap::new();
-        for (_lsn, key, value, op) in entries {
-            deduped.insert(key, (value, op));
+        let mut pending_batch: Vec<(Vec<u8>, Vec<u8>, OpType)> = Vec::new();
+        let mut batch_active = false;
+        for (_lsn, entry) in entries {
+            match entry {
+                RecoveryEntry::Write(key, value, op) => {
+                    if batch_active {
+                        pending_batch.push((key, value, op));
+                    } else {
+                        deduped.insert(key, (value, op));
+                    }
+                }
+                RecoveryEntry::BatchMarker(BatchMarkerKind::Begin) => {
+                    pending_batch.clear();
+                    batch_active = true;
+                }
+                RecoveryEntry::BatchMarker(BatchMarkerKind::Commit) => {
+                    if batch_active {
+                        for (key, value, op) in pending_batch.drain(..) {
+                            deduped.insert(key, (value, op));
+                        }
+                        batch_active = false;
+                    }
+                }
+            }
         }
 
         deduped
@@ -495,35 +529,49 @@ impl WriteAheadLog {
         &self,
         wal_pos: u64,
     ) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
-        let segment_id = wal_segment_id(wal_pos);
-        let offset = wal_offset(wal_pos);
+        let mut current_pos = wal_pos;
 
-        let (segment_path, segment_len) = {
-            let state = self.state.lock().unwrap();
-            let meta = state.segments.get(&segment_id).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "WAL segment {} not found for wal_pos {}",
-                        segment_id, wal_pos
-                    ),
-                )
-            })?;
+        loop {
+            let segment_id = wal_segment_id(current_pos);
+            let offset = wal_offset(current_pos);
 
-            if segment_id == state.active_id {
-                return read_entry_from_segment_slice(
-                    &state.active_mmap,
-                    segment_id,
-                    offset,
-                    state.active_len,
-                );
-            } else {
-                (meta.path.clone(), meta.len)
+            let decoded = {
+                let state = self.state.lock().unwrap();
+                let meta = state.segments.get(&segment_id).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "WAL segment {} not found for wal_pos {}",
+                            segment_id, current_pos
+                        ),
+                    )
+                })?;
+
+                if segment_id == state.active_id {
+                    read_entry_from_segment_slice(
+                        &state.active_mmap,
+                        segment_id,
+                        offset,
+                        state.active_len,
+                    )
+                } else {
+                    let file = self.cached_sealed_segment_file(segment_id, &meta.path)?;
+                    read_entry_from_segment_file(&file, segment_id, offset, meta.len)
+                }
+            }?;
+
+            match decoded {
+                DecodedWalEntry::Write {
+                    key,
+                    value,
+                    op_type,
+                    next_wal_pos,
+                } => return Ok((key, value, op_type, next_wal_pos)),
+                DecodedWalEntry::BatchMarker { next_wal_pos, .. } => {
+                    current_pos = next_wal_pos;
+                }
             }
-        };
-
-        let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
-        read_entry_from_segment_file(&file, segment_id, offset, segment_len)
+        }
     }
 
     pub(crate) fn read_page_delta_value_blob_at(
@@ -798,12 +846,24 @@ fn read_value_from_segment_file(
     Ok((value_len, op_type))
 }
 
+enum DecodedWalEntry {
+    Write {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        op_type: OpType,
+        next_wal_pos: u64,
+    },
+    BatchMarker {
+        next_wal_pos: u64,
+    },
+}
+
 fn read_entry_from_segment_slice(
     segment_data: &[u8],
     segment_id: u64,
     offset: usize,
     segment_len: usize,
-) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+) -> std::io::Result<DecodedWalEntry> {
     if offset + LogHeader::size() > segment_len || offset + LogHeader::size() > segment_data.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -836,7 +896,7 @@ fn read_entry_from_segment_file(
     segment_id: u64,
     offset: usize,
     segment_len: usize,
-) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+) -> std::io::Result<DecodedWalEntry> {
     if offset + LogHeader::size() > segment_len {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -935,7 +995,13 @@ fn read_entry_from_data(
     segment_id: u64,
     offset: usize,
     data: &[u8],
-) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+) -> std::io::Result<DecodedWalEntry> {
+    let next_wal_pos = encode_wal_pos(segment_id, offset + LogHeader::size() + data.len());
+
+    if parse_batch_marker(data).is_some() {
+        return Ok(DecodedWalEntry::BatchMarker { next_wal_pos });
+    }
+
     if data.len() < 5 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -959,8 +1025,12 @@ fn read_entry_from_data(
     let value_end = key_end + value_len;
     let key = data[key_start..key_end].to_vec();
     let value = data[key_end..value_end].to_vec();
-    let next_wal_pos = encode_wal_pos(segment_id, offset + LogHeader::size() + data.len());
-    Ok((key, value, op_type, next_wal_pos))
+    Ok(DecodedWalEntry::Write {
+        key,
+        value,
+        op_type,
+        next_wal_pos,
+    })
 }
 
 fn read_page_delta_value_from_segment_slice(

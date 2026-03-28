@@ -5,7 +5,7 @@ use criterion::{
     black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
 };
 
-use bf_tree::{BfTree, Config, WalAppendBench, WalConfig};
+use bf_tree::{BfTree, Config, WalAppendBench, WalConfig, WriteBatch};
 
 const CACHE_SIZE: usize = 64 * 1024 * 1024;
 const WAL_BUDGET: usize = 256 * 1024 * 1024;
@@ -319,7 +319,12 @@ fn bench_tree_insert_batch(c: &mut Criterion) {
     let mut group = c.benchmark_group("tree_insert_batch");
     group.sample_size(20);
 
-    for &(name, with_wal) in &[("no_wal", false), ("with_wal", true)] {
+    for &(name, with_wal) in &[
+        ("insert_loop_no_wal", false),
+        ("insert_loop_with_wal", true),
+        ("write_batch_no_wal", false),
+        ("write_batch_with_wal", true),
+    ] {
         for &input in &[
             BenchInput {
                 batch: 256,
@@ -354,8 +359,16 @@ fn bench_tree_insert_batch(c: &mut Criterion) {
                             (dir, tree, keys, value)
                         },
                         |(dir, tree, keys, value)| {
-                            for key in &keys {
-                                black_box(tree.insert(black_box(key), black_box(&value)));
+                            if name.starts_with("write_batch") {
+                                let mut batch = WriteBatch::with_capacity(keys.len());
+                                for key in &keys {
+                                    batch.insert(key, &value);
+                                }
+                                tree.write_batch(black_box(batch)).unwrap();
+                            } else {
+                                for key in &keys {
+                                    black_box(tree.insert(black_box(key), black_box(&value)));
+                                }
                             }
                             drop(tree);
                             drop(dir);

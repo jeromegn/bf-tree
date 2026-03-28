@@ -191,6 +191,7 @@ impl ScanLock<'_> {
 
 pub struct ScanIterMut<'a, 'b: 'a> {
     tree: &'b BfTree,
+    _visibility_guard: std::sync::RwLockReadGuard<'b, ()>,
     scan_cnt: usize,
     page_id: usize,
 
@@ -211,6 +212,7 @@ impl<'b> ScanIterMut<'_, 'b> {
         scan_cnt: usize,
         return_field: ScanReturnField,
     ) -> Self {
+        let visibility_guard = tree.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
         let mut aggressive_split = false;
 
@@ -240,6 +242,7 @@ impl<'b> ScanIterMut<'_, 'b> {
 
             return Self {
                 tree,
+                _visibility_guard: visibility_guard,
                 scan_cnt,
                 page_id,
                 scan_position: scan_pos,
@@ -363,6 +366,7 @@ impl<'b> ScanIterMut<'_, 'b> {
 /// The scan iterator obtained from [BfTree::scan].
 pub struct ScanIter<'a, 'b: 'a> {
     tree: &'b BfTree,
+    _visibility_guard: std::sync::RwLockReadGuard<'b, ()>,
     scan_cnt: usize,
     page_id: usize,
 
@@ -383,6 +387,7 @@ impl<'b> ScanIter<'_, 'b> {
         scan_cnt: usize,
         return_field: ScanReturnField,
     ) -> Self {
+        let visibility_guard = tree.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
         let mut aggressive_split = false;
 
@@ -412,6 +417,7 @@ impl<'b> ScanIter<'_, 'b> {
 
             return Self {
                 tree,
+                _visibility_guard: visibility_guard,
                 scan_cnt,
                 page_id,
                 scan_position: scan_pos,
