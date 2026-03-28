@@ -56,6 +56,7 @@ pub struct Config {
     pub(crate) defer_mem_page_replay: bool,
     pub(crate) seal_mem_page_overlay: bool,
     pub(crate) point_wal_overlay: bool,
+    pub(crate) cooperative_checkpoint: bool,
     pub(crate) slow_insert_trace_threshold_ns: u64,
 }
 
@@ -85,6 +86,7 @@ impl Clone for Config {
             defer_mem_page_replay: self.defer_mem_page_replay,
             seal_mem_page_overlay: self.seal_mem_page_overlay,
             point_wal_overlay: self.point_wal_overlay,
+            cooperative_checkpoint: self.cooperative_checkpoint,
             slow_insert_trace_threshold_ns: self.slow_insert_trace_threshold_ns,
         }
     }
@@ -159,6 +161,7 @@ impl Default for Config {
             defer_mem_page_replay: false,
             seal_mem_page_overlay: false,
             point_wal_overlay: false,
+            cooperative_checkpoint: false,
             slow_insert_trace_threshold_ns: 0,
         }
     }
@@ -227,6 +230,7 @@ impl Config {
             defer_mem_page_replay: false,
             seal_mem_page_overlay: false,
             point_wal_overlay: false,
+            cooperative_checkpoint: false,
             slow_insert_trace_threshold_ns: 0,
         }
     }
@@ -369,6 +373,15 @@ impl Config {
     /// immediately. Point reads stay correct; scans are unsupported.
     pub fn point_wal_overlay(&mut self, enable: bool) -> &mut Self {
         self.point_wal_overlay = enable;
+        self
+    }
+
+    /// Default: false
+    ///
+    /// Enable bounded cooperative page-delta checkpoint assists in the
+    /// foreground write path. Intended for zero-worker page mode.
+    pub fn cooperative_checkpoint(&mut self, enable: bool) -> &mut Self {
+        self.cooperative_checkpoint = enable;
         self
     }
 

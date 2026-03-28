@@ -461,6 +461,119 @@ impl PageFragment {
         }
     }
 
+    pub(crate) fn remove_key(&mut self, key: &[u8]) -> PageFragmentPrune {
+        if self.records.is_empty()
+            || key.len() < self.prefix_len as usize
+            || !key.starts_with(self.prefix())
+        {
+            return PageFragmentPrune::default();
+        }
+
+        let key_suffix = &key[self.prefix_len as usize..];
+        let old_bytes = self.buffered_bytes;
+        let old_record_count = self.records.len();
+        let old_min_wal_pos = self.min_wal_pos;
+        let prefix = self.prefix().to_vec();
+        let inline_values = matches!(self.value_backing, PageFragmentValueBacking::Inline)
+            .then_some(self.value_data_offset as usize);
+
+        let mut kept_record_count = 0usize;
+        let mut kept_suffix_bytes = 0usize;
+        let mut kept_value_bytes = 0usize;
+        let mut min_wal_pos = u64::MAX;
+        let mut removed_any = false;
+
+        for record in &self.records {
+            let suffix = record.suffix(&self.data, self.prefix_len as usize);
+            if suffix == key_suffix {
+                removed_any = true;
+                continue;
+            }
+            kept_record_count += 1;
+            kept_suffix_bytes += suffix.len();
+            kept_value_bytes += record.value_len as usize;
+            min_wal_pos = min_wal_pos.min(record.wal_pos);
+        }
+
+        if !removed_any {
+            return PageFragmentPrune::default();
+        }
+
+        let mut kept_records = Vec::with_capacity(kept_record_count);
+        let mut data = Vec::with_capacity(
+            prefix.len() + kept_suffix_bytes + inline_values.map(|_| kept_value_bytes).unwrap_or(0),
+        );
+        data.extend_from_slice(&prefix);
+        let mut next_value_offset = 0u32;
+        let mut inline_values_to_copy = Vec::new();
+
+        for record in &self.records {
+            let suffix = record.suffix(&self.data, self.prefix_len as usize);
+            if suffix == key_suffix {
+                continue;
+            }
+
+            let suffix_offset = (data.len() - prefix.len()) as u32;
+            data.extend_from_slice(suffix);
+            let value_offset = if inline_values.is_some() {
+                let offset = next_value_offset;
+                next_value_offset = next_value_offset.saturating_add(record.value_len);
+                inline_values_to_copy.push((record.value_bounds(), record.value_len));
+                offset
+            } else {
+                record.value_offset
+            };
+            kept_records.push(PageRecordMeta {
+                suffix_offset,
+                suffix_len: suffix.len() as u32,
+                value_offset,
+                value_len: record.value_len,
+                op_type: record.op_type,
+                wal_pos: record.wal_pos,
+            });
+        }
+
+        let value_data_offset = data.len() as u32;
+        if let Some(old_value_data_offset) = inline_values {
+            for ((value_start, value_end), _) in inline_values_to_copy {
+                let start = old_value_data_offset + value_start;
+                let end = old_value_data_offset + value_end;
+                data.extend_from_slice(&self.data[start..end]);
+            }
+        }
+
+        self.records = kept_records;
+        self.data = data;
+        self.prefix_len = prefix.len() as u32;
+        self.value_data_offset = value_data_offset;
+        self.value_bytes = kept_value_bytes;
+        match self.value_backing {
+            PageFragmentValueBacking::Inline => {
+                self.buffered_bytes = self.key_bytes() + self.value_bytes;
+            }
+            PageFragmentValueBacking::WalBlob { .. } => {
+                self.buffered_bytes = self.key_bytes();
+            }
+        }
+        self.min_wal_pos = if self.records.is_empty() {
+            u64::MAX
+        } else {
+            min_wal_pos
+        };
+
+        debug_assert!(self.buffered_bytes <= old_bytes);
+        if self.records.is_empty() {
+            debug_assert!(self.min_wal_pos == u64::MAX);
+        } else if old_min_wal_pos != u64::MAX {
+            debug_assert!(self.min_wal_pos >= old_min_wal_pos);
+        }
+
+        PageFragmentPrune {
+            removed_bytes: old_bytes.saturating_sub(self.buffered_bytes),
+            removed_records: old_record_count.saturating_sub(self.records.len()),
+        }
+    }
+
     pub(crate) fn ensure_values_wal_backed(&mut self, wal: &WriteAheadLog) -> usize {
         if self.records.is_empty() || self.value_bytes == 0 {
             return 0;

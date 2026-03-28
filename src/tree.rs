@@ -229,6 +229,14 @@ pub struct WalMetrics {
     pub deferred_pressure_wait_loops: AtomicU64,
     pub inline_pressure_flush_calls: AtomicU64,
     pub inline_pressure_flush_pages: AtomicU64,
+    pub cooperative_checkpoint_calls: AtomicU64,
+    pub cooperative_checkpoint_pages: AtomicU64,
+    pub cooperative_checkpoint_records: AtomicU64,
+    pub cooperative_checkpoint_ns: AtomicU64,
+    pub cooperative_checkpoint_skipped_busy: AtomicU64,
+    pub cooperative_checkpoint_skipped_idle: AtomicU64,
+    pub cooperative_checkpoint_from_debt: AtomicU64,
+    pub cooperative_checkpoint_from_wal_hot: AtomicU64,
     pub need_restart_count: AtomicU64,
     pub insert_inflight: AtomicU64,
     pub post_wal_inflight: AtomicU64,
@@ -274,6 +282,8 @@ pub struct WalMetrics {
     pub write_leaf_replay_apply_ns: AtomicU64,
     pub write_evict_ns: AtomicU64,
     pub write_evict_max_ns: AtomicU64,
+    pub write_coop_ns: AtomicU64,
+    pub write_coop_max_ns: AtomicU64,
     pub write_gap_ns: AtomicU64,
     pub write_gap_max_ns: AtomicU64,
     pub write_backoff_ns: AtomicU64,
@@ -302,6 +312,7 @@ pub struct WalMetrics {
     pub slowest_write_traverse_ns: AtomicU64,
     pub slowest_write_leaf_ns: AtomicU64,
     pub slowest_write_evict_ns: AtomicU64,
+    pub slowest_write_coop_ns: AtomicU64,
     pub slowest_write_gap_ns: AtomicU64,
     pub slowest_write_backoff_ns: AtomicU64,
     pub slowest_write_wal_wait_ns: AtomicU64,
@@ -352,6 +363,14 @@ impl WalMetrics {
             deferred_pressure_wait_loops: AtomicU64::new(0),
             inline_pressure_flush_calls: AtomicU64::new(0),
             inline_pressure_flush_pages: AtomicU64::new(0),
+            cooperative_checkpoint_calls: AtomicU64::new(0),
+            cooperative_checkpoint_pages: AtomicU64::new(0),
+            cooperative_checkpoint_records: AtomicU64::new(0),
+            cooperative_checkpoint_ns: AtomicU64::new(0),
+            cooperative_checkpoint_skipped_busy: AtomicU64::new(0),
+            cooperative_checkpoint_skipped_idle: AtomicU64::new(0),
+            cooperative_checkpoint_from_debt: AtomicU64::new(0),
+            cooperative_checkpoint_from_wal_hot: AtomicU64::new(0),
             need_restart_count: AtomicU64::new(0),
             insert_inflight: AtomicU64::new(0),
             post_wal_inflight: AtomicU64::new(0),
@@ -397,6 +416,8 @@ impl WalMetrics {
             write_leaf_replay_apply_ns: AtomicU64::new(0),
             write_evict_ns: AtomicU64::new(0),
             write_evict_max_ns: AtomicU64::new(0),
+            write_coop_ns: AtomicU64::new(0),
+            write_coop_max_ns: AtomicU64::new(0),
             write_gap_ns: AtomicU64::new(0),
             write_gap_max_ns: AtomicU64::new(0),
             write_backoff_ns: AtomicU64::new(0),
@@ -425,6 +446,7 @@ impl WalMetrics {
             slowest_write_traverse_ns: AtomicU64::new(0),
             slowest_write_leaf_ns: AtomicU64::new(0),
             slowest_write_evict_ns: AtomicU64::new(0),
+            slowest_write_coop_ns: AtomicU64::new(0),
             slowest_write_gap_ns: AtomicU64::new(0),
             slowest_write_backoff_ns: AtomicU64::new(0),
             slowest_write_wal_wait_ns: AtomicU64::new(0),
@@ -511,6 +533,30 @@ impl WalMetrics {
         let inline_pressure_flush_pages = self
             .inline_pressure_flush_pages
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_calls = self
+            .cooperative_checkpoint_calls
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_pages = self
+            .cooperative_checkpoint_pages
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_records = self
+            .cooperative_checkpoint_records
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_ns = self
+            .cooperative_checkpoint_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_skipped_busy = self
+            .cooperative_checkpoint_skipped_busy
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_skipped_idle = self
+            .cooperative_checkpoint_skipped_idle
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_from_debt = self
+            .cooperative_checkpoint_from_debt
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let cooperative_checkpoint_from_wal_hot = self
+            .cooperative_checkpoint_from_wal_hot
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
         let restarts = self
             .need_restart_count
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -577,6 +623,12 @@ impl WalMetrics {
         let write_evict_ns = self
             .write_evict_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_coop_ns = self
+            .write_coop_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let _write_coop_max_ns = self
+            .write_coop_max_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
         let write_gap_ns = self
             .write_gap_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -600,6 +652,9 @@ impl WalMetrics {
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let slowest_write_evict_ns = self
             .slowest_write_evict_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let slowest_write_coop_ns = self
+            .slowest_write_coop_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
         let slowest_write_gap_ns = self
             .slowest_write_gap_ns
@@ -660,11 +715,12 @@ impl WalMetrics {
         };
         let slowest = if slowest_write_total_ns > 0 {
             format!(
-                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} gap={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} deferred={:.1}MB/{} wal_live={:.0}MB flags={}]",
+                "{:.1}us[tv={:.1} leaf={:.1} ev={:.1} coop={:.1} gap={:.1} bk={:.1} wal={:.1} pl={:.1} inner={} deferred={:.1}MB/{} wal_live={:.0}MB flags={}]",
                 us(slowest_write_total_ns),
                 us(slowest_write_traverse_ns),
                 us(slowest_write_leaf_ns),
                 us(slowest_write_evict_ns),
+                us(slowest_write_coop_ns),
                 us(slowest_write_gap_ns),
                 us(slowest_write_backoff_ns),
                 us(slowest_write_wal_wait_ns),
@@ -697,15 +753,27 @@ impl WalMetrics {
             } else {
                 String::new()
             };
+        let coop_info = format!(
+            " coop_calls={} coop_avg={:.2}ms coop_pages={} coop_recs={} coop_skip={}/{} coop_from={}/{}",
+            cooperative_checkpoint_calls,
+            ms(avg(cooperative_checkpoint_ns, cooperative_checkpoint_calls)),
+            cooperative_checkpoint_pages,
+            cooperative_checkpoint_records,
+            cooperative_checkpoint_skipped_busy,
+            cooperative_checkpoint_skipped_idle,
+            cooperative_checkpoint_from_debt,
+            cooperative_checkpoint_from_wal_hot
+        );
 
         format!(
-            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/gap/bk={:.1}/{:.1}/{:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms restarts={} slow(>100us/>1ms)={}/{} worst={}",
+            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/coop/gap/bk={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms{} restarts={} slow(>100us/>1ms)={}/{} worst={}",
             inserts_done,
             appends,
             us(avg(write_total_ns, inserts_done)),
             us(write_total_max_ns),
             us(avg(write_leaf_ns, inserts_done)),
             us(avg(write_evict_ns, inserts_done)),
+            us(avg(write_coop_ns, inserts_done)),
             us(avg(write_gap_ns, inserts_done)),
             us(avg(write_backoff_ns, inserts_done)),
             us(avg(write_leaf_insert_ns, inserts_done)),
@@ -744,6 +812,7 @@ impl WalMetrics {
             flush_requeued_records,
             checkpoints_done,
             ms(avg(checkpoint_ns, checkpoints_done)),
+            coop_info,
             restarts,
             slow_write_over_100us_count,
             slow_write_over_1ms_count,
@@ -779,11 +848,13 @@ struct WritePathTiming {
     evict_ns: u64,
     evict_buffer_ns: u64,
     evict_deferred_ns: u64,
+    evict_deferred_upserts: u64,
     evict_admission_ns: u64,
     evict_pressure_ns: u64,
     evict_pressure_flush_ns: u64,
     evict_pressure_wait_ns: u64,
     evict_pressure_wait_loops: u64,
+    cooperative_assist_ns: u64,
     backoff_ns: u64,
     wal_append_ns: u64,
     wal_wait_ns: u64,
@@ -1034,6 +1105,7 @@ pub struct BfTree {
     pub(crate) foreground_evict_epoch: AtomicU64,
     pub(crate) foreground_evict_wait: ForegroundEvictWait,
     pub(crate) foreground_checkpoint_assist_active: AtomicBool,
+    pub(crate) cooperative_checkpoint_seq: AtomicU64,
     /// Tombstone set: keys with pending Deletes that may not yet be
     /// reflected on all base pages (due to change_to_base_loc eviction
     /// + page splits). Checked during reads to prevent stale Inserts
@@ -1110,6 +1182,23 @@ enum FlushSelection {
     SmallestBuffered,
     ActiveLargestBuffered,
     ActiveSmallestBuffered,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CooperativeAssistTier {
+    Start,
+    Medium,
+    High,
+    Severe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CooperativeAssistPlan {
+    tier: CooperativeAssistTier,
+    selection: FlushSelection,
+    max_pages: usize,
+    max_total_records: usize,
+    from_wal_hot: bool,
 }
 
 #[derive(Debug)]
@@ -1550,6 +1639,7 @@ impl BfTree {
                 foreground_evict_epoch: AtomicU64::new(0),
                 foreground_evict_wait: ForegroundEvictWait::new(),
                 foreground_checkpoint_assist_active: AtomicBool::new(false),
+                cooperative_checkpoint_seq: AtomicU64::new(0),
                 tombstones: dashmap::DashSet::new(),
                 tombstones_maybe_present: AtomicBool::new(false),
                 point_read_hit_counters: PointReadHitCounters::default(),
@@ -1625,6 +1715,7 @@ impl BfTree {
             foreground_evict_epoch: AtomicU64::new(0),
             foreground_evict_wait: ForegroundEvictWait::new(),
             foreground_checkpoint_assist_active: AtomicBool::new(false),
+            cooperative_checkpoint_seq: AtomicU64::new(0),
             tombstones: dashmap::DashSet::new(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: PointReadHitCounters::default(),
@@ -2024,8 +2115,24 @@ impl BfTree {
         records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
         leaf_routes: &mut Option<Vec<LeafRouteEntry>>,
     ) -> Vec<(u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>)> {
+        const REROUTE_SNAPSHOT_MIN_BATCH: usize = 32;
+
         if records.is_empty() {
             return Vec::new();
+        }
+
+        if records.len() < REROUTE_SNAPSHOT_MIN_BATCH {
+            let mut batches =
+                std::collections::BTreeMap::<u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>>::new();
+            for record in records {
+                let pid_id = self
+                    .traverse_to_leaf(&record.0, true)
+                    .ok()
+                    .map(|(pid, _parent)| pid.as_id())
+                    .unwrap_or(pid_id_hint);
+                batches.entry(pid_id).or_default().push(record);
+            }
+            return batches.into_iter().collect();
         }
 
         let routes = leaf_routes.get_or_insert_with(|| self.build_leaf_route_snapshot());
@@ -2471,6 +2578,10 @@ impl BfTree {
         self.wal_metrics
             .write_evict_ns
             .fetch_add(timing.evict_ns, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics.write_coop_ns.fetch_add(
+            timing.cooperative_assist_ns,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.wal_metrics
             .write_gap_ns
             .fetch_add(timing.attempt_gap_ns, std::sync::atomic::Ordering::Relaxed);
@@ -2613,6 +2724,10 @@ impl BfTree {
                         self.wal_metrics
                             .slowest_write_evict_ns
                             .store(timing.evict_ns, std::sync::atomic::Ordering::Relaxed);
+                        self.wal_metrics.slowest_write_coop_ns.store(
+                            timing.cooperative_assist_ns,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         self.wal_metrics
                             .slowest_write_gap_ns
                             .store(timing.attempt_gap_ns, std::sync::atomic::Ordering::Relaxed);
@@ -2652,6 +2767,10 @@ impl BfTree {
         update_metric_max(&self.wal_metrics.write_traverse_max_ns, timing.traverse_ns);
         update_metric_max(&self.wal_metrics.write_leaf_max_ns, timing.leaf_ns);
         update_metric_max(&self.wal_metrics.write_evict_max_ns, timing.evict_ns);
+        update_metric_max(
+            &self.wal_metrics.write_coop_max_ns,
+            timing.cooperative_assist_ns,
+        );
         update_metric_max(&self.wal_metrics.write_gap_max_ns, timing.attempt_gap_ns);
         update_metric_max(&self.wal_metrics.write_backoff_max_ns, timing.backoff_ns);
         self.wal_metrics
@@ -2695,7 +2814,7 @@ impl BfTree {
             .saturating_sub(timing.evict_pressure_flush_ns)
             .saturating_sub(timing.evict_pressure_wait_ns);
         eprintln!(
-            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} wal_append={:.1}us wal_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
+            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} wal_append={:.1}us wal_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us coop={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
             to_us(total_ns),
             to_us(threshold_ns),
             key_len,
@@ -2722,6 +2841,7 @@ impl BfTree {
             to_us(timing.leaf_insert_cache_upgrade_ns),
             to_us(timing.leaf_insert_cache_merge_ns),
             to_us(timing.evict_ns),
+            to_us(timing.cooperative_assist_ns),
             to_us(timing.evict_buffer_ns),
             to_us(timing.evict_deferred_ns),
             to_us(timing.evict_admission_ns),
@@ -2788,7 +2908,223 @@ impl BfTree {
             .min()
     }
 
-    fn maybe_relieve_wal_pressure_before_append(&self) {
+    fn cooperative_checkpoint_enabled(&self) -> bool {
+        self.config.cooperative_checkpoint
+            && self.mem_pages.is_none()
+            && self.page_delta_log.is_some()
+            && !self.point_overlay_affects_reads()
+            && !self.sealed_overlay_affects_reads()
+    }
+
+    fn cooperative_page_pressure_threshold(
+        pages_cap: usize,
+        numerator: usize,
+        denominator: usize,
+    ) -> usize {
+        if pages_cap == usize::MAX {
+            usize::MAX
+        } else {
+            pages_cap
+                .saturating_mul(numerator)
+                .checked_div(denominator)
+                .unwrap_or(usize::MAX)
+                .max(1)
+        }
+    }
+
+    fn cooperative_checkpoint_plan_for_limits(
+        page_cap: usize,
+        admitted_deferred_debt: bool,
+        page_count: usize,
+        wal_used: usize,
+        wal_pressure_start: usize,
+        wal_pressure_severe: usize,
+    ) -> Option<CooperativeAssistPlan> {
+        let wal_hot = wal_used >= wal_pressure_start;
+        let wal_severe = wal_used >= wal_pressure_severe;
+        if !admitted_deferred_debt && !wal_severe {
+            return None;
+        }
+
+        let page_start = Self::cooperative_page_pressure_threshold(page_cap, 1, 8);
+        let page_medium = Self::cooperative_page_pressure_threshold(page_cap, 1, 4);
+        let page_high = Self::cooperative_page_pressure_threshold(page_cap, 3, 8);
+        let page_severe = Self::cooperative_page_pressure_threshold(page_cap, 1, 2);
+
+        let tier = if wal_severe || page_count >= page_severe {
+            CooperativeAssistTier::Severe
+        } else if wal_hot || page_count >= page_high {
+            CooperativeAssistTier::High
+        } else if page_count >= page_medium {
+            CooperativeAssistTier::Medium
+        } else if admitted_deferred_debt || page_count >= page_start {
+            CooperativeAssistTier::Start
+        } else {
+            return None;
+        };
+
+        let (max_pages, max_total_records) = match tier {
+            CooperativeAssistTier::Start => (4, 2_048),
+            CooperativeAssistTier::Medium => (8, 4_096),
+            CooperativeAssistTier::High => (12, 8_192),
+            CooperativeAssistTier::Severe => (16, 16_384),
+        };
+        let selection = if wal_hot {
+            FlushSelection::OldestWal
+        } else if page_count >= page_medium {
+            FlushSelection::LargestBuffered
+        } else {
+            FlushSelection::OldestWal
+        };
+
+        Some(CooperativeAssistPlan {
+            tier,
+            selection,
+            max_pages,
+            max_total_records,
+            from_wal_hot: wal_severe && !admitted_deferred_debt,
+        })
+    }
+
+    fn should_sample_cooperative_wal_hot(&self, wal: &WriteAheadLog, wal_used: usize) -> bool {
+        let severe = wal.checkpoint_pressure_severe_start();
+        if wal_used < severe {
+            return false;
+        }
+
+        let segment = wal.segment_file_size().max(1);
+        let cadence = if wal_used >= severe.saturating_add(segment.saturating_mul(2)) {
+            1u64
+        } else if wal_used >= severe.saturating_add(segment) {
+            4u64
+        } else if wal_used >= severe.saturating_add(segment / 2) {
+            8u64
+        } else {
+            32u64
+        };
+        let seq = self
+            .cooperative_checkpoint_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        seq % cadence == 0
+    }
+
+    fn run_cooperative_checkpoint_assist(
+        &self,
+        plan: CooperativeAssistPlan,
+        timing: Option<&mut WritePathTiming>,
+    ) -> usize {
+        let Some(page_delta_log) = &self.page_delta_log else {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
+        if page_delta_log.page_count() == 0 {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        if self.wal_metrics.checkpoint_inflight.load(Ordering::Relaxed) > 0 {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_busy
+                .fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+        if self
+            .foreground_checkpoint_assist_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_busy
+                .fetch_add(1, Ordering::Relaxed);
+            return 0;
+        }
+
+        let _assist_guard =
+            ForegroundCheckpointAssistGuard::new(&self.foreground_checkpoint_assist_active);
+        let _checkpoint_guard = InflightMetricGuard::new(&self.wal_metrics.checkpoint_inflight);
+        page_delta_log.maybe_compact_oldest_index();
+
+        let t_assist = std::time::Instant::now();
+        let (flushed, records_flushed) = self.flush_page_delta_log_with_record_budget_bounded(
+            page_delta_log,
+            plan.max_pages,
+            plan.max_total_records,
+            plan.selection,
+        );
+        if let Some(wal) = &self.wal {
+            wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
+        }
+        let elapsed_ns = t_assist.elapsed().as_nanos() as u64;
+        self.wal_metrics
+            .cooperative_checkpoint_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.wal_metrics
+            .cooperative_checkpoint_pages
+            .fetch_add(flushed as u64, Ordering::Relaxed);
+        self.wal_metrics
+            .cooperative_checkpoint_records
+            .fetch_add(records_flushed as u64, Ordering::Relaxed);
+        self.wal_metrics
+            .cooperative_checkpoint_ns
+            .fetch_add(elapsed_ns, Ordering::Relaxed);
+        if plan.from_wal_hot {
+            self.wal_metrics
+                .cooperative_checkpoint_from_wal_hot
+                .fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.wal_metrics
+                .cooperative_checkpoint_from_debt
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(timing) = timing {
+            timing.cooperative_assist_ns = timing.cooperative_assist_ns.saturating_add(elapsed_ns);
+        }
+        flushed
+    }
+
+    fn maybe_run_cooperative_checkpoint_after_write(
+        &self,
+        admitted_deferred_debt: bool,
+        timing: &mut WritePathTiming,
+    ) {
+        if !self.cooperative_checkpoint_enabled() {
+            return;
+        }
+        if !admitted_deferred_debt {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Some(wal) = &self.wal else {
+            return;
+        };
+        let Some(page_delta_log) = &self.page_delta_log else {
+            return;
+        };
+        let page_count = page_delta_log.page_count();
+        let wal_used = wal.used_bytes();
+        let Some(plan) = Self::cooperative_checkpoint_plan_for_limits(
+            self.config.mem_pages_max_pages,
+            admitted_deferred_debt,
+            page_count,
+            wal_used,
+            wal.checkpoint_pressure_start(),
+            wal.checkpoint_pressure_severe_start(),
+        ) else {
+            self.wal_metrics
+                .cooperative_checkpoint_skipped_idle
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let _ = self.run_cooperative_checkpoint_assist(plan, Some(timing));
+    }
+
+    fn maybe_relieve_wal_pressure_before_append(&self, timing: Option<&mut WritePathTiming>) {
         let Some(wal) = &self.wal else {
             return;
         };
@@ -2800,6 +3136,27 @@ impl BfTree {
         }
 
         let used = wal.used_bytes();
+        if self.cooperative_checkpoint_enabled() {
+            if !self.should_sample_cooperative_wal_hot(wal, used) {
+                self.wal_metrics
+                    .cooperative_checkpoint_skipped_idle
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(plan) = Self::cooperative_checkpoint_plan_for_limits(
+                self.config.mem_pages_max_pages,
+                false,
+                page_delta_log.page_count(),
+                used,
+                wal.checkpoint_pressure_start(),
+                wal.checkpoint_pressure_severe_start(),
+            ) else {
+                return;
+            };
+            let _ = self.run_cooperative_checkpoint_assist(plan, timing);
+            return;
+        }
+
         let pressure_start = wal.checkpoint_pressure_start();
         if used < pressure_start {
             return;
@@ -4166,7 +4523,7 @@ impl BfTree {
 
         // WAL append ONCE before the retry loop — not under page lock.
         if let Some(wal) = &self.wal {
-            self.maybe_relieve_wal_pressure_before_append();
+            self.maybe_relieve_wal_pressure_before_append(Some(&mut timing));
             let t_wal = std::time::Instant::now();
             let (_lsn, wal_pos, wal_append_stats) = wal.append(&WriteOp::make_insert(key, value));
             let wal_ns = t_wal.elapsed().as_nanos() as u64;
@@ -4201,6 +4558,10 @@ impl BfTree {
         let _post_wal_guard = InflightMetricGuard::new(&self.wal_metrics.post_wal_inflight);
         let result = self.insert_inner(key, value, &backoff, aggressive_split, &mut timing);
         if matches!(result, LeafInsertResult::Success) {
+            self.maybe_run_cooperative_checkpoint_after_write(
+                timing.evict_deferred_upserts > 0,
+                &mut timing,
+            );
             let total_ns = t_write.elapsed().as_nanos() as u64;
             self.record_write_success_metrics(total_ns, &timing);
             self.maybe_log_slow_insert(key.len(), value.len(), total_ns, &timing);
@@ -4477,6 +4838,9 @@ impl BfTree {
                         timing.evict_deferred_ns = timing
                             .evict_deferred_ns
                             .saturating_add(evict_stats.deferred.total_ns);
+                        timing.evict_deferred_upserts = timing
+                            .evict_deferred_upserts
+                            .saturating_add(evict_stats.deferred.upserts);
                         timing.evict_admission_ns = timing
                             .evict_admission_ns
                             .saturating_add(evict_stats.deferred.admission_ns);
@@ -4715,7 +5079,13 @@ impl BfTree {
         loop {
             let result = self.write_inner(WriteOp::make_delete(key), aggressive_split, &mut timing);
             match result {
-                Ok(_) => return,
+                Ok(_) => {
+                    self.maybe_run_cooperative_checkpoint_after_write(
+                        timing.evict_deferred_upserts > 0,
+                        &mut timing,
+                    );
+                    return;
+                }
                 Err(TreeError::CircularBufferFull) => {
                     info!("delete failed, started evict from circular buffer");
                     aggressive_split = true;
@@ -5332,6 +5702,77 @@ impl BfTree {
         );
 
         (flushed_count, max_lsn)
+    }
+
+    fn flush_page_delta_log_with_record_budget_bounded(
+        &self,
+        page_delta_log: &PageDeltaLog,
+        max_pages: usize,
+        max_total_records: usize,
+        selection: FlushSelection,
+    ) -> (usize, usize) {
+        let mut flushed_count = 0usize;
+        let mut total_records_flushed = 0usize;
+        let mut total_requeued_records = 0usize;
+        let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
+
+        while flushed_count < max_pages && total_records_flushed < max_total_records {
+            let candidate = match selection {
+                FlushSelection::OldestWal => page_delta_log.select_oldest_candidate(),
+                FlushSelection::LargestBuffered | FlushSelection::ActiveLargestBuffered => {
+                    page_delta_log.select_largest_candidate()
+                }
+                FlushSelection::SmallestBuffered | FlushSelection::ActiveSmallestBuffered => {
+                    page_delta_log.select_smallest_candidate()
+                }
+            };
+            let Some(candidate) = candidate else {
+                break;
+            };
+
+            if !page_delta_log.try_acquire_page(candidate.page_offset) {
+                continue;
+            }
+
+            let Some((candidate_pid_id, candidate_version, oldest_lsn, to_flush)) =
+                page_delta_log.snapshot_page_for_flush(candidate.page_offset)
+            else {
+                continue;
+            };
+            let candidate_record_budget = max_total_records
+                .saturating_sub(total_records_flushed)
+                .max(1);
+            let (candidate_flushed, requeued, _batch_max_lsn) = self
+                .materialize_page_delta_snapshot(
+                    page_delta_log,
+                    candidate.page_offset,
+                    candidate_pid_id,
+                    candidate_version,
+                    oldest_lsn.max(candidate.min_wal_pos),
+                    to_flush,
+                    candidate_record_budget,
+                    &mut total_records_flushed,
+                    &mut leaf_routes,
+                );
+            total_requeued_records += requeued;
+            if candidate_flushed {
+                flushed_count += 1;
+            }
+        }
+
+        self.wal_metrics
+            .flush_pages
+            .fetch_add(flushed_count as u64, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics.flush_records.fetch_add(
+            total_records_flushed as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.wal_metrics.flush_requeued_records.fetch_add(
+            total_requeued_records as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+
+        (flushed_count, total_records_flushed)
     }
 
     /// Checkpoint: flush pending mem_pages to disk, then reclaim sealed WAL segments.
@@ -6680,10 +7121,59 @@ pub(crate) fn eviction_callback(
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
-    use super::FlushSelection;
+    use super::{CooperativeAssistTier, FlushSelection};
     use crate::error::ConfigError;
     use crate::sync::Arc;
     use crate::{BfTree, Config, OpType};
+
+    #[test]
+    fn cooperative_checkpoint_plan_requires_debt_or_severe_wal() {
+        let plan = BfTree::cooperative_checkpoint_plan_for_limits(
+            512 * 1024,
+            false,
+            0,
+            32 * 1024 * 1024,
+            192 * 1024 * 1024,
+            224 * 1024 * 1024,
+        );
+        assert!(plan.is_none());
+    }
+
+    #[test]
+    fn cooperative_checkpoint_plan_starts_on_debtful_write() {
+        let plan = BfTree::cooperative_checkpoint_plan_for_limits(
+            512 * 1024,
+            true,
+            1024,
+            0,
+            192 * 1024 * 1024,
+            224 * 1024 * 1024,
+        )
+        .expect("debtful write should schedule a cheap assist");
+        assert_eq!(plan.tier, CooperativeAssistTier::Start);
+        assert_eq!(plan.selection, FlushSelection::OldestWal);
+        assert_eq!(plan.max_pages, 4);
+        assert_eq!(plan.max_total_records, 2_048);
+        assert!(!plan.from_wal_hot);
+    }
+
+    #[test]
+    fn cooperative_checkpoint_plan_prioritizes_severe_wal_pressure() {
+        let plan = BfTree::cooperative_checkpoint_plan_for_limits(
+            512 * 1024,
+            false,
+            128,
+            240 * 1024 * 1024,
+            192 * 1024 * 1024,
+            224 * 1024 * 1024,
+        )
+        .expect("severe wal pressure should trigger the escape hatch");
+        assert_eq!(plan.tier, CooperativeAssistTier::Severe);
+        assert_eq!(plan.selection, FlushSelection::OldestWal);
+        assert_eq!(plan.max_pages, 16);
+        assert_eq!(plan.max_total_records, 16_384);
+        assert!(plan.from_wal_hot);
+    }
 
     #[test]
     fn test_mini_page_size_classes() {

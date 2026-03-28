@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -62,6 +66,7 @@ struct WalState {
 
 pub(crate) struct WriteAheadLog {
     state: Mutex<WalState>,
+    sealed_segment_files: Mutex<BTreeMap<u64, Arc<std::fs::File>>>,
     space_available: Condvar,
     next_lsn: AtomicU64,
     total_appended_bytes: AtomicU64,
@@ -90,6 +95,7 @@ impl WriteAheadLog {
         });
         Arc::new(Self {
             state: Mutex::new(state),
+            sealed_segment_files: Mutex::new(BTreeMap::new()),
             space_available: Condvar::new(),
             next_lsn: AtomicU64::new(0),
             total_appended_bytes: AtomicU64::new(0),
@@ -196,6 +202,7 @@ impl WriteAheadLog {
         let mut state = self.state.lock().unwrap();
         reset_locked(&self.config.file_path, &mut state).expect("Failed to reset WAL");
         drop(state);
+        self.clear_cached_segment_files();
         self.oldest_live_pos.store(NO_LIVE_POS, Ordering::Release);
         self.total_appended_bytes.store(0, Ordering::Release);
         self.next_lsn.store(0, Ordering::Release);
@@ -479,7 +486,8 @@ impl WriteAheadLog {
             }
         };
 
-        read_value_from_segment_file(&segment_path, offset, segment_len, key_len, out_buffer)
+        let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
+        read_value_from_segment_file(&file, offset, segment_len, key_len, out_buffer)
     }
 
     pub(crate) fn read_write_op_at(
@@ -513,7 +521,8 @@ impl WriteAheadLog {
             }
         };
 
-        read_entry_from_segment_file(&segment_path, segment_id, offset, segment_len)
+        let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
+        read_entry_from_segment_file(&file, segment_id, offset, segment_len)
     }
 
     pub(crate) fn read_page_delta_value_blob_at(
@@ -552,8 +561,9 @@ impl WriteAheadLog {
             }
         };
 
+        let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
         read_page_delta_value_from_segment_file(
-            &segment_path,
+            &file,
             offset,
             segment_len,
             value_offset,
@@ -593,6 +603,7 @@ impl WriteAheadLog {
                 .filter_map(|(id, meta)| meta.sealed.then_some(*id))
                 .collect();
             for id in sealed_ids {
+                self.remove_cached_segment_file(id);
                 delete_segment_locked(state, id);
             }
             if allow_active_reset && state.active_len > 0 {
@@ -613,9 +624,44 @@ impl WriteAheadLog {
             .filter_map(|(id, meta)| (*id < live_segment_id && meta.sealed).then_some(*id))
             .collect();
         for id in reclaimable {
+            self.remove_cached_segment_file(id);
             delete_segment_locked(state, id);
         }
         state.used_bytes < used_before
+    }
+
+    fn cached_sealed_segment_file(
+        &self,
+        segment_id: u64,
+        path: &Path,
+    ) -> std::io::Result<Arc<std::fs::File>> {
+        if let Some(file) = self
+            .sealed_segment_files
+            .lock()
+            .unwrap()
+            .get(&segment_id)
+            .cloned()
+        {
+            return Ok(file);
+        }
+
+        let opened = Arc::new(std::fs::OpenOptions::new().read(true).open(path)?);
+        let mut cache = self.sealed_segment_files.lock().unwrap();
+        Ok(cache
+            .entry(segment_id)
+            .or_insert_with(|| Arc::clone(&opened))
+            .clone())
+    }
+
+    fn remove_cached_segment_file(&self, segment_id: u64) {
+        self.sealed_segment_files
+            .lock()
+            .unwrap()
+            .remove(&segment_id);
+    }
+
+    fn clear_cached_segment_files(&self) {
+        self.sealed_segment_files.lock().unwrap().clear();
     }
 
     fn append_budget_limit(&self) -> usize {
@@ -695,7 +741,7 @@ fn read_value_from_segment_slice(
 }
 
 fn read_value_from_segment_file(
-    path: &Path,
+    file: &std::fs::File,
     offset: usize,
     segment_len: usize,
     key_len: usize,
@@ -708,11 +754,8 @@ fn read_value_from_segment_file(
         ));
     }
 
-    let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
-    file.seek(SeekFrom::Start(offset as u64))?;
-
     let mut header_bytes = [0u8; LogHeader::size()];
-    file.read_exact(&mut header_bytes)?;
+    read_exact_at(file, offset as u64, &mut header_bytes)?;
     let header = LogHeader::from_slice(&header_bytes);
     if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
         return Err(std::io::Error::new(
@@ -722,7 +765,7 @@ fn read_value_from_segment_file(
     }
 
     let mut prefix = [0u8; 5];
-    file.read_exact(&mut prefix)?;
+    read_exact_at(file, (offset + LogHeader::size()) as u64, &mut prefix)?;
     let stored_key_len = u16::from_le_bytes(prefix[0..2].try_into().unwrap()) as usize;
     let value_len = u16::from_le_bytes(prefix[2..4].try_into().unwrap()) as usize;
     let op_type = decode_op_type(prefix[4])?;
@@ -749,8 +792,8 @@ fn read_value_from_segment_file(
         ));
     }
 
-    file.seek(SeekFrom::Current(stored_key_len as i64))?;
-    file.read_exact(&mut out_buffer[..value_len])?;
+    let value_offset = offset + LogHeader::size() + 5 + stored_key_len;
+    read_exact_at(file, value_offset as u64, &mut out_buffer[..value_len])?;
     Ok((value_len, op_type))
 }
 
@@ -788,7 +831,7 @@ fn read_entry_from_segment_slice(
 }
 
 fn read_entry_from_segment_file(
-    path: &Path,
+    file: &std::fs::File,
     segment_id: u64,
     offset: usize,
     segment_len: usize,
@@ -800,11 +843,8 @@ fn read_entry_from_segment_file(
         ));
     }
 
-    let mut file = std::fs::OpenOptions::new().read(true).open(path)?;
-    file.seek(SeekFrom::Start(offset as u64))?;
-
     let mut header_bytes = [0u8; LogHeader::size()];
-    file.read_exact(&mut header_bytes)?;
+    read_exact_at(file, offset as u64, &mut header_bytes)?;
     let header = LogHeader::from_slice(&header_bytes);
     if header.log_len < LogHeader::size() || offset + header.log_len > segment_len {
         return Err(std::io::Error::new(
@@ -815,7 +855,7 @@ fn read_entry_from_segment_file(
 
     let data_len = header.log_len - LogHeader::size();
     let mut data = vec![0u8; data_len];
-    file.read_exact(&mut data)?;
+    read_exact_at(file, (offset + LogHeader::size()) as u64, &mut data)?;
     read_entry_from_data(segment_id, offset, &data)
 }
 
@@ -861,6 +901,33 @@ fn read_value_from_data(
     let value_end = value_start + value_len;
     out_buffer[..value_len].copy_from_slice(&data[value_start..value_end]);
     Ok((value_len, op_type))
+}
+
+fn read_exact_at(file: &std::fs::File, mut offset: u64, mut out: &mut [u8]) -> std::io::Result<()> {
+    while !out.is_empty() {
+        #[cfg(unix)]
+        let read = file.read_at(out, offset)?;
+        #[cfg(windows)]
+        let read = file.seek_read(out, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            let mut cloned = file.try_clone()?;
+            cloned.seek(SeekFrom::Start(offset))?;
+            cloned.read(out)?
+        };
+
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short WAL segment read",
+            ));
+        }
+
+        offset = offset.saturating_add(read as u64);
+        let (_, rest) = out.split_at_mut(read);
+        out = rest;
+    }
+    Ok(())
 }
 
 fn read_entry_from_data(
@@ -952,7 +1019,7 @@ fn read_page_delta_value_from_segment_slice(
 }
 
 fn read_page_delta_value_from_segment_file(
-    segment_path: &Path,
+    file: &std::fs::File,
     offset: usize,
     segment_len: usize,
     value_offset: usize,
@@ -966,10 +1033,8 @@ fn read_page_delta_value_from_segment_file(
         ));
     }
 
-    let mut file = std::fs::OpenOptions::new().read(true).open(segment_path)?;
-    file.seek(SeekFrom::Start((offset + LogHeader::size()) as u64))?;
     let mut header = [0u8; PAGE_DELTA_VALUE_BLOB_HEADER_LEN];
-    file.read_exact(&mut header)?;
+    read_exact_at(file, (offset + LogHeader::size()) as u64, &mut header)?;
 
     let key_len = u16::from_le_bytes(header[0..2].try_into().unwrap());
     let value_len_field = u16::from_le_bytes(header[2..4].try_into().unwrap());
@@ -995,10 +1060,11 @@ fn read_page_delta_value_from_segment_file(
         ));
     }
 
-    file.seek(SeekFrom::Start(
+    read_exact_at(
+        file,
         (offset + LogHeader::size() + PAGE_DELTA_VALUE_BLOB_HEADER_LEN + value_offset) as u64,
-    ))?;
-    file.read_exact(&mut out_buffer[..value_len])?;
+        &mut out_buffer[..value_len],
+    )?;
     Ok(value_len)
 }
 
@@ -1671,5 +1737,23 @@ mod tests {
         }
         assert_eq!(cnt, log_entry_cnt * thread_cnt);
         let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn sealed_segment_file_cache_reuses_and_clears_handles() {
+        let wal = make_test_wal("wal_segment_cache_test.log", 4096);
+        let segment_path = wal.config.file_path.join(segment_file_name(42));
+        std::fs::write(&segment_path, b"cached").unwrap();
+
+        let first = wal.cached_sealed_segment_file(42, &segment_path).unwrap();
+        let second = wal.cached_sealed_segment_file(42, &segment_path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+
+        wal.remove_cached_segment_file(42);
+        let third = wal.cached_sealed_segment_file(42, &segment_path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+
+        wal.clear_cached_segment_files();
+        let _ = std::fs::remove_dir_all(&wal.config.file_path);
     }
 }
