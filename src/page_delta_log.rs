@@ -1173,7 +1173,10 @@ mod tests {
         assert!(log.get(17, b"a").is_none());
 
         let page = log.snapshot_page(17).expect("page should still exist");
-        let keys = page.into_iter().map(|(key, _, _, _)| key).collect::<Vec<_>>();
+        let keys = page
+            .into_iter()
+            .map(|(key, _, _, _)| key)
+            .collect::<Vec<_>>();
         assert_eq!(keys, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
     }
 

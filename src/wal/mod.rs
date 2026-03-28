@@ -17,6 +17,7 @@ use memmap2::MmapMut;
 mod operations;
 
 use crate::config::WalConfig;
+use crate::internal_metrics::MetricU64;
 use crate::nodes::leaf_node::OpType;
 use crate::sync::Condvar;
 use crate::sync::Mutex;
@@ -682,7 +683,7 @@ fn compute_segment_file_size(total_budget: usize) -> usize {
     target.min(total_budget)
 }
 
-fn update_metric_max(metric: &AtomicU64, value: u64) {
+fn update_metric_max(metric: &MetricU64, value: u64) {
     let mut cur = metric.load(Ordering::Relaxed);
     while value > cur {
         match metric.compare_exchange_weak(cur, value, Ordering::Relaxed, Ordering::Relaxed) {
