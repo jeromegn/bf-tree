@@ -7,6 +7,7 @@ use dashmap::DashMap;
 use crate::mem_page_store::{MemPageResult, PageRecords};
 use crate::nodes::leaf_node::OpType;
 use crate::sync::RwLock;
+use crate::value_log::{DurableValueRef, StoredValue};
 
 #[derive(Clone)]
 enum SealedKey {
@@ -50,6 +51,7 @@ struct SealedRecord {
     key: SealedKey,
     value_offset: u32,
     value_len: u32,
+    external_value_ref: bool,
     op_type: OpType,
     wal_pos: u64,
 }
@@ -75,9 +77,17 @@ impl SealedBatch {
             let new_bytes = key.len() + value.len();
             let old_bytes = latest
                 .get(&key)
-                .map(|old: &(Vec<u8>, OpType, u64)| key.len() + old.0.len())
+                .map(|old: &(StoredValue, bool, OpType, u64)| key.len() + old.0.len())
                 .unwrap_or(0);
-            latest.insert(key, (value, op_type, wal_pos));
+            latest.insert(
+                key,
+                (
+                    value.clone(),
+                    matches!(value, StoredValue::DurableRef(_)),
+                    op_type,
+                    wal_pos,
+                ),
+            );
             buffered_bytes = buffered_bytes + new_bytes - old_bytes;
             min_wal_pos = min_wal_pos.min(wal_pos);
         }
@@ -88,14 +98,15 @@ impl SealedBatch {
 
         let mut value_buffer = Vec::new();
         let mut compact_records = Vec::with_capacity(latest.len());
-        for (key, (value, op_type, wal_pos)) in latest {
+        for (key, (value, external_value_ref, op_type, wal_pos)) in latest {
             let value_offset = value_buffer.len() as u32;
             let value_len = value.len() as u32;
-            value_buffer.extend_from_slice(&value);
+            value_buffer.extend_from_slice(&value.to_physical_bytes());
             compact_records.push(SealedRecord {
                 key: SealedKey::from_vec(key),
                 value_offset,
                 value_len,
+                external_value_ref,
                 op_type,
                 wal_pos,
             });
@@ -112,9 +123,14 @@ impl SealedBatch {
     fn get(&self, key: &[u8]) -> Option<MemPageResult> {
         let record = self.records.get(self.find_key(key)?)?;
         match record.op_type {
-            OpType::Insert | OpType::Cache => {
-                Some(MemPageResult::Found(self.value_slice(record).to_vec()))
-            }
+            OpType::Insert | OpType::Cache => Some(if record.external_value_ref {
+                MemPageResult::DurableValueRef(
+                    DurableValueRef::decode(self.value_slice(record))
+                        .expect("invalid sealed durable value ref"),
+                )
+            } else {
+                MemPageResult::Found(self.value_slice(record).to_vec())
+            }),
             OpType::Delete | OpType::Phantom => Some(MemPageResult::Deleted),
         }
     }
@@ -150,7 +166,11 @@ impl SealedBatch {
             let end = start + record.value_len as usize;
             page_records.push((
                 record.key.to_vec(),
-                value_buffer[start..end].to_vec(),
+                StoredValue::from_physical_bytes(
+                    &value_buffer[start..end],
+                    record.external_value_ref,
+                )
+                .expect("invalid sealed stored value"),
                 record.op_type,
                 record.wal_pos,
             ));
@@ -233,7 +253,7 @@ impl SealedWalRefBatch {
                 .get(&key)
                 .map(|_: &(u32, OpType, u64)| key.len() + WAL_REF_RECORD_BYTES)
                 .unwrap_or(0);
-            latest.insert(key, (value.len() as u32, op_type, wal_pos));
+            latest.insert(key, (value.logical_len() as u32, op_type, wal_pos));
             buffered_bytes = buffered_bytes + new_bytes - old_bytes;
             min_wal_pos = min_wal_pos.min(wal_pos);
         }
@@ -693,7 +713,7 @@ impl SealedOverlayStore {
                 bucketed_inline
                     .entry(hashed_bucket_index(&key))
                     .or_default()
-                    .push((inline_key, value.len() as u32, op_type, wal_pos));
+                    .push((inline_key, value.logical_len() as u32, op_type, wal_pos));
             } else {
                 bucketed
                     .entry(hashed_bucket_index(&key))
@@ -1356,11 +1376,21 @@ fn hashed_bucket_index(key: &[u8]) -> usize {
 mod tests {
     use super::*;
 
+    fn inline(value: impl Into<Vec<u8>>) -> StoredValue {
+        StoredValue::inline(value)
+    }
+
     #[test]
     fn sealed_overlay_reads_latest_batch_first() {
         let overlay = SealedOverlayStore::new();
-        overlay.append_page_records(7, vec![(b"k".to_vec(), b"v1".to_vec(), OpType::Insert, 10)]);
-        overlay.append_page_records(7, vec![(b"k".to_vec(), b"v2".to_vec(), OpType::Insert, 20)]);
+        overlay.append_page_records(
+            7,
+            vec![(b"k".to_vec(), inline(b"v1".to_vec()), OpType::Insert, 10)],
+        );
+        overlay.append_page_records(
+            7,
+            vec![(b"k".to_vec(), inline(b"v2".to_vec()), OpType::Insert, 20)],
+        );
 
         match overlay.get(7, b"k") {
             Some(MemPageResult::Found(v)) => assert_eq!(v, b"v2"),
@@ -1374,8 +1404,8 @@ mod tests {
         overlay.append_page_records(
             1,
             vec![
-                (b"a".to_vec(), b"1".to_vec(), OpType::Insert, 10),
-                (b"z".to_vec(), b"2".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"1".to_vec()), OpType::Insert, 10),
+                (b"z".to_vec(), inline(b"2".to_vec()), OpType::Insert, 11),
             ],
         );
 
@@ -1396,13 +1426,13 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             1u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![(
             1u64.to_le_bytes().to_vec(),
-            b"v2".to_vec(),
+            inline(b"v2".to_vec()),
             OpType::Insert,
             20,
         )]);
@@ -1420,13 +1450,13 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             5u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![(
             5u64.to_le_bytes().to_vec(),
-            b"v2".to_vec(),
+            inline(b"v2".to_vec()),
             OpType::Insert,
             20,
         )]);
@@ -1441,20 +1471,20 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             13u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![
             (
                 13u64.to_le_bytes().to_vec(),
-                b"v2".to_vec(),
+                inline(b"v2".to_vec()),
                 OpType::Insert,
                 20,
             ),
             (
                 14u64.to_le_bytes().to_vec(),
-                b"v3".to_vec(),
+                inline(b"v3".to_vec()),
                 OpType::Insert,
                 30,
             ),
@@ -1478,7 +1508,7 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             7u64.to_le_bytes().to_vec(),
-            b"value".to_vec(),
+            inline(b"value".to_vec()),
             OpType::Insert,
             44,
         )]);
@@ -1492,13 +1522,13 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             9u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![(
             9u64.to_le_bytes().to_vec(),
-            b"v2".to_vec(),
+            inline(b"v2".to_vec()),
             OpType::Insert,
             20,
         )]);
@@ -1512,13 +1542,13 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             11u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![(
             11u64.to_le_bytes().to_vec(),
-            b"v2".to_vec(),
+            inline(b"v2".to_vec()),
             OpType::Insert,
             20,
         )]);
@@ -1539,7 +1569,7 @@ mod tests {
         for wal_pos in 1u64..=16 {
             overlay.append_hashed_wal_refs(vec![(
                 key.clone(),
-                wal_pos.to_le_bytes().to_vec(),
+                inline(wal_pos.to_le_bytes().to_vec()),
                 OpType::Insert,
                 wal_pos,
             )]);
@@ -1572,7 +1602,7 @@ mod tests {
         for wal_pos in 1u64..=16 {
             overlay.append_hashed_wal_refs(vec![(
                 key.clone(),
-                wal_pos.to_le_bytes().to_vec(),
+                inline(wal_pos.to_le_bytes().to_vec()),
                 OpType::Insert,
                 wal_pos,
             )]);
@@ -1601,20 +1631,20 @@ mod tests {
         let overlay = SealedOverlayStore::new();
         overlay.append_hashed_wal_refs(vec![(
             31u64.to_le_bytes().to_vec(),
-            b"v1".to_vec(),
+            inline(b"v1".to_vec()),
             OpType::Insert,
             10,
         )]);
         overlay.append_hashed_wal_refs(vec![
             (
                 31u64.to_le_bytes().to_vec(),
-                b"v2".to_vec(),
+                inline(b"v2".to_vec()),
                 OpType::Insert,
                 20,
             ),
             (
                 32u64.to_le_bytes().to_vec(),
-                b"v3".to_vec(),
+                inline(b"v3".to_vec()),
                 OpType::Insert,
                 30,
             ),

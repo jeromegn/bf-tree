@@ -38,6 +38,12 @@ impl ScanPosition {
             ScanPosition::Full(offset) => *offset += 1,
         }
     }
+
+    fn pos(&self) -> u32 {
+        match self {
+            ScanPosition::Base(offset) | ScanPosition::Full(offset) => *offset,
+        }
+    }
 }
 
 struct OverlayScanState {
@@ -102,7 +108,7 @@ fn build_overlay_scan_state(
 ) -> OverlayScanState {
     let mut records = BTreeMap::<Vec<u8>, Vec<u8>>::new();
 
-    for (key, value, op_type) in leaf.materialize_records() {
+    for (key, value, op_type) in tree.materialize_leaf_records_resolved(leaf) {
         match op_type {
             OpType::Insert | OpType::Cache => {
                 records.insert(key, value);
@@ -118,7 +124,7 @@ fn build_overlay_scan_state(
             for (key, value, op_type, _) in page_records {
                 match op_type {
                     OpType::Insert | OpType::Cache => {
-                        records.insert(key, value);
+                        records.insert(key, tree.materialize_stored_value_owned(&value));
                     }
                     OpType::Delete | OpType::Phantom => {
                         records.remove(&key);
@@ -131,7 +137,7 @@ fn build_overlay_scan_state(
             for (key, value, op_type, _) in page_records {
                 match op_type {
                     OpType::Insert | OpType::Cache => {
-                        records.insert(key, value);
+                        records.insert(key, tree.materialize_stored_value_owned(&value));
                     }
                     OpType::Delete | OpType::Phantom => {
                         records.remove(&key);
@@ -146,6 +152,27 @@ fn build_overlay_scan_state(
     }
 
     OverlayScanState::new(records.into_iter().collect(), start_key)
+}
+
+fn resolve_scan_value_log_ref(
+    tree: &BfTree,
+    leaf: &crate::nodes::leaf_node::LeafNode,
+    scan_position: &ScanPosition,
+    return_field: ScanReturnField,
+    out_buffer: &mut [u8],
+    key_len: u32,
+    value_len: u32,
+) -> u32 {
+    if matches!(return_field, ScanReturnField::Key) {
+        return value_len;
+    }
+
+    let value_offset = match return_field {
+        ScanReturnField::KeyAndValue => key_len as usize,
+        ScanReturnField::Value | ScanReturnField::Key => 0,
+    };
+    tree.resolve_leaf_value_ref_by_pos(leaf, scan_position.pos(), out_buffer, value_offset)
+        .unwrap_or(value_len)
 }
 
 // I think we only need s-lock. but we do x-lock because we can't downgrade a x-lock to s-lock yet.
@@ -286,6 +313,15 @@ impl<'b> ScanIterMut<'_, 'b> {
                 self.next(out_buffer)
             }
             GetScanRecordByPosResult::Found(key_len, value_len) => {
+                let value_len = resolve_scan_value_log_ref(
+                    self.tree,
+                    self.leaf_lock.current_scan_leaf(),
+                    &self.scan_position,
+                    self.return_field,
+                    out_buffer,
+                    key_len,
+                    value_len,
+                );
                 self.scan_position.move_to_next();
                 self.scan_cnt -= 1;
 
@@ -465,6 +501,15 @@ impl<'b> ScanIter<'_, 'b> {
                 self.next(out_buffer)
             }
             GetScanRecordByPosResult::Found(key_len, value_len) => {
+                let value_len = resolve_scan_value_log_ref(
+                    self.tree,
+                    self.leaf_lock.current_scan_leaf(),
+                    &self.scan_position,
+                    self.return_field,
+                    out_buffer,
+                    key_len,
+                    value_len,
+                );
                 self.scan_position.move_to_next();
                 self.scan_cnt -= 1;
                 Some((key_len as usize, value_len as usize))
@@ -571,6 +616,7 @@ fn promote_or_merge_mini_page<'a>(
                 pid_id,
                 tree.mem_pages.as_ref(),
                 tree.page_delta_log.as_ref(),
+                tree.durable_value_log.as_deref(),
                 tree.sealed_overlay.as_ref(),
                 None,
             )?;
@@ -902,19 +948,19 @@ mod tests {
             vec![
                 (
                     b"banana".to_vec(),
-                    b"yellow".to_vec(),
+                    crate::value_log::StoredValue::inline(b"yellow".to_vec()),
                     crate::nodes::leaf_node::OpType::Insert,
                     1,
                 ),
                 (
                     b"carrot".to_vec(),
-                    b"orange-2".to_vec(),
+                    crate::value_log::StoredValue::inline(b"orange-2".to_vec()),
                     crate::nodes::leaf_node::OpType::Insert,
                     2,
                 ),
                 (
                     b"grape".to_vec(),
-                    Vec::new(),
+                    crate::value_log::StoredValue::inline(Vec::new()),
                     crate::nodes::leaf_node::OpType::Delete,
                     3,
                 ),

@@ -26,6 +26,7 @@ use crate::{
     internal_metrics::MetricU64,
     mem_page_store::{
         MemPageFlushCandidate, MemPageGenerationStats, MemPageResult, MemPageStore, PageFragment,
+        PageRecords,
     },
     mini_page_op::{
         upgrade_to_full_page, LeafEntryXLocked, LeafInsertPathTiming, LeafOperations, ReadResult,
@@ -45,6 +46,7 @@ use crate::{
         Arc,
     },
     utils::{get_rng, inner_lock::ReadGuard, Backoff, BfsVisitor, NodeInfo},
+    value_log::{DurableValueRef, StoredValue, StoredValueRef, ValueLog},
     wal::{BatchMarker, WriteAheadLog, WriteOp},
     Config, StorageBackend,
 };
@@ -872,6 +874,8 @@ pub struct PageDeltaLogStats {
     pub resident_value_bytes: usize,
     pub wal_backed_value_bytes: usize,
     pub wal_backed_fragments: usize,
+    pub value_log_backed_value_bytes: usize,
+    pub value_log_backed_fragments: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -962,6 +966,8 @@ pub struct BfTree {
     pub(crate) root_page_id: AtomicU64,
     pub(crate) storage: LeafStorage,
     pub(crate) wal: Option<Arc<WriteAheadLog>>,
+    pub(crate) page_delta_value_log: Option<Arc<ValueLog>>,
+    pub(crate) durable_value_log: Option<Arc<ValueLog>>,
     pub(crate) commit_visibility_lock: std::sync::RwLock<()>,
     pub mem_pages: Option<MemPageStore>,
     pub(crate) page_delta_log: Option<PageDeltaLog>,
@@ -1370,6 +1376,27 @@ impl BfTree {
         );
     }
 
+    fn mem_pages_upsert_stored_timed(
+        &self,
+        mem_pages: &MemPageStore,
+        page_offset: usize,
+        key: &[u8],
+        value: StoredValue,
+        op_type: OpType,
+        wal_pos: u64,
+        pid_id: u64,
+    ) {
+        let t_upsert = std::time::Instant::now();
+        mem_pages.upsert_stored(page_offset, key, value, op_type, wal_pos, pid_id);
+        self.wal_metrics
+            .mem_pages_upserts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.wal_metrics.mem_pages_upsert_ns.fetch_add(
+            t_upsert.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     fn mem_pages_upsert_page_timed(
         &self,
         mem_pages: &MemPageStore,
@@ -1435,7 +1462,7 @@ impl BfTree {
         &self,
         mem_pages: &MemPageStore,
         page_offset: usize,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         pid_id: u64,
     ) {
         let count = records.len() as u64;
@@ -1535,7 +1562,7 @@ impl BfTree {
                             match op_type {
                                 crate::nodes::leaf_node::OpType::Insert
                                 | crate::nodes::leaf_node::OpType::Cache => {
-                                    tree.insert_no_wal(&key, &value);
+                                    tree.insert_stored_no_wal(&key, value.as_ref());
                                 }
                                 crate::nodes::leaf_node::OpType::Delete
                                 | crate::nodes::leaf_node::OpType::Phantom => {
@@ -1551,6 +1578,7 @@ impl BfTree {
                                 }
                             }
                         }
+                        tree.externalize_current_leaf_values();
                         eprintln!("bf-tree: fast restart — {} WAL entries replayed", count);
                     }
                 }
@@ -1591,6 +1619,8 @@ impl BfTree {
                 root_page_id: AtomicU64::new(root_id),
                 storage: leaf_storage,
                 wal,
+                page_delta_value_log: None,
+                durable_value_log: None,
                 commit_visibility_lock: std::sync::RwLock::new(()),
                 mem_pages: None,
                 page_delta_log: None,
@@ -1630,14 +1660,44 @@ impl BfTree {
 
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
+        let page_delta_value_log =
+            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("page mode WAL must exist")
+                            .dir_path()
+                            .join("page_delta_values.log"),
+                    )
+                    .expect("failed to initialize page-delta value log"),
+                ))
+            } else {
+                None
+            };
+        let durable_value_log =
+            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("durable value log requires WAL")
+                            .dir_path()
+                            .join("values.log"),
+                    )
+                    .expect("failed to initialize durable value log"),
+                ))
+            } else {
+                None
+            };
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             Some(crate::mem_page_store::MemPageStore::new())
         } else {
             None
         };
         let page_delta_log = if use_page_delta_log {
-            Some(PageDeltaLog::new_with_wal(
+            Some(PageDeltaLog::new_with_backing(
                 wal.as_ref().expect("page mode WAL must exist").clone(),
+                page_delta_value_log.clone(),
+                config.page_delta_value_log_threshold,
             ))
         } else {
             None
@@ -1668,6 +1728,8 @@ impl BfTree {
             root_page_id: AtomicU64::new(root_id),
             storage: leaf_storage,
             wal,
+            page_delta_value_log,
+            durable_value_log,
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
@@ -1705,7 +1767,7 @@ impl BfTree {
                 match op_type {
                     crate::nodes::leaf_node::OpType::Insert
                     | crate::nodes::leaf_node::OpType::Cache => {
-                        tree.insert_no_wal(&key, &value);
+                        tree.insert_stored_no_wal(&key, value.as_ref());
                     }
                     crate::nodes::leaf_node::OpType::Delete
                     | crate::nodes::leaf_node::OpType::Phantom => {
@@ -1721,10 +1783,9 @@ impl BfTree {
                     }
                 }
             }
-            // Evict CB → mem_pages → flush to disk, leaving CB empty for hot data.
+            // Evict CB -> mem_pages -> flush to disk, leaving CB empty for hot data.
             loop {
-                match tree
-                    .evict_from_circular_buffer_with_policy(EvictMemPagesPolicy::AllowOverflow)
+                match tree.evict_from_circular_buffer_with_policy(EvictMemPagesPolicy::AllowOverflow)
                 {
                     Ok(n) if n > 0 => continue,
                     _ => break,
@@ -1740,6 +1801,37 @@ impl BfTree {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    fn externalize_current_leaf_values(&self) {
+        let Some(value_log) = self.durable_value_log.as_ref() else {
+            return;
+        };
+        let threshold = self.config.page_delta_value_log_threshold;
+        if threshold == usize::MAX {
+            return;
+        }
+
+        let page_ids: Vec<PageID> = self
+            .mapping_table()
+            .iter()
+            .filter_map(|(_, pid)| pid.is_id().then_some(pid))
+            .collect();
+
+        for pid in page_ids {
+            let mut leaf_entry = self.mapping_table().get_mut(&pid);
+            match leaf_entry.get_page_location().clone() {
+                PageLocation::Base(_offset) => {
+                    let leaf = leaf_entry.load_base_page_mut();
+                    let _ = leaf.externalize_inline_values(threshold, value_log);
+                }
+                PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                    let leaf = leaf_entry.load_cache_page_mut(ptr);
+                    let _ = leaf.externalize_inline_values(threshold, value_log);
+                }
+                PageLocation::Null => {}
+            }
+        }
     }
 
     /// Returns (used_bytes, capacity, total_bytes_written) of the WAL ring buffer, or None if no WAL.
@@ -1797,6 +1889,8 @@ impl BfTree {
                     resident_value_bytes,
                     wal_backed_value_bytes,
                     wal_backed_fragments,
+                    value_log_backed_value_bytes,
+                    value_log_backed_fragments,
                 } => PageDeltaLogStats {
                     total_bytes,
                     total_pages,
@@ -1810,6 +1904,8 @@ impl BfTree {
                     resident_value_bytes,
                     wal_backed_value_bytes,
                     wal_backed_fragments,
+                    value_log_backed_value_bytes,
+                    value_log_backed_fragments,
                 },
             })
     }
@@ -1838,8 +1934,12 @@ impl BfTree {
 
     fn point_read_hit_source_from_mem_result(mem_result: &MemPageResult) -> PointReadHitSource {
         match mem_result {
-            MemPageResult::Found(_) | MemPageResult::Deleted => PointReadHitSource::PageDeltaInline,
-            MemPageResult::WalRef { .. } => PointReadHitSource::PageDeltaWal,
+            MemPageResult::Found(_)
+            | MemPageResult::DurableValueRef(_)
+            | MemPageResult::Deleted => PointReadHitSource::PageDeltaInline,
+            MemPageResult::WalRef { .. } | MemPageResult::ValueLogRef { .. } => {
+                PointReadHitSource::PageDeltaWal
+            }
         }
     }
 
@@ -1922,9 +2022,12 @@ impl BfTree {
                         .wal
                         .as_ref()
                         .expect("point overlay with WAL references requires WAL");
-                    let Ok((len, wal_op_type)) =
-                        wal.read_write_value_at(wal_pos, key.len(), out_buffer)
-                    else {
+                    let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                        wal_pos,
+                        key.len(),
+                        out_buffer,
+                        self.durable_value_log.as_deref(),
+                    ) else {
                         // A background materializer may retire this overlay entry and
                         // reclaim the backing WAL segment between the overlay lookup and
                         // the value fetch. Fall back to the tree/mem_pages read path.
@@ -1960,9 +2063,12 @@ impl BfTree {
                     .wal
                     .as_ref()
                     .expect("sealed overlay WAL references require WAL");
-                let Ok((len, wal_op_type)) =
-                    wal.read_write_value_at(lookup.wal_pos, key.len(), out_buffer)
-                else {
+                let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                    lookup.wal_pos,
+                    key.len(),
+                    out_buffer,
+                    self.durable_value_log.as_deref(),
+                ) else {
                     return None;
                 };
                 debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
@@ -2087,9 +2193,9 @@ impl BfTree {
     fn reroute_page_record_batch(
         &self,
         pid_id_hint: u64,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         leaf_routes: &mut Option<Vec<LeafRouteEntry>>,
-    ) -> Vec<(u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>)> {
+    ) -> Vec<(u64, PageRecords)> {
         const REROUTE_SNAPSHOT_MIN_BATCH: usize = 32;
 
         if records.is_empty() {
@@ -2097,8 +2203,7 @@ impl BfTree {
         }
 
         if records.len() < REROUTE_SNAPSHOT_MIN_BATCH {
-            let mut batches =
-                std::collections::BTreeMap::<u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>>::new();
+            let mut batches = std::collections::BTreeMap::<u64, PageRecords>::new();
             for record in records {
                 let pid_id = self
                     .traverse_to_leaf(&record.0, true)
@@ -2111,8 +2216,7 @@ impl BfTree {
         }
 
         let routes = leaf_routes.get_or_insert_with(|| self.build_leaf_route_snapshot());
-        let mut batches =
-            std::collections::BTreeMap::<u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>>::new();
+        let mut batches = std::collections::BTreeMap::<u64, PageRecords>::new();
 
         for record in records {
             let pid_id = self
@@ -2173,8 +2277,8 @@ impl BfTree {
     fn apply_records_to_locked_leaf_no_split(
         &self,
         leaf_entry: &mut LeafEntryXLocked<'_>,
-        pending: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
-    ) -> (usize, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>) {
+        pending: PageRecords,
+    ) -> (usize, PageRecords) {
         let mut inserted = 0usize;
         let mut remaining_start = pending.len();
 
@@ -2185,14 +2289,34 @@ impl BfTree {
                     remaining_start = idx;
                     break;
                 }
-                if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                let inserted_ok = base_ref.insert_record_value(
+                    key,
+                    value.as_ref(),
+                    *op_type,
+                    self.config.max_fence_len,
+                );
+                if !inserted_ok {
                     base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
-                    if !base_ref.insert(key, value, *op_type, self.config.max_fence_len) {
+                    let retry = base_ref.insert_record_value(
+                        key,
+                        value.as_ref(),
+                        *op_type,
+                        self.config.max_fence_len,
+                    );
+                    if !retry {
                         remaining_start = idx;
                         break;
                     }
                 }
                 inserted += 1;
+            }
+            if inserted > 0 {
+                if let Some(value_log) = self.durable_value_log.as_ref() {
+                    let _ = base_ref.externalize_inline_values(
+                        self.config.page_delta_value_log_threshold,
+                        value_log,
+                    );
+                }
             }
         }
 
@@ -2208,11 +2332,8 @@ impl BfTree {
     fn partition_records_for_locked_leaf(
         &self,
         leaf_entry: &mut LeafEntryXLocked<'_>,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
-    ) -> (
-        Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
-        Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
-    ) {
+        records: PageRecords,
+    ) -> (PageRecords, PageRecords) {
         if records.is_empty() {
             return (Vec::new(), Vec::new());
         }
@@ -2277,8 +2398,7 @@ impl BfTree {
         let mut materialized = 0usize;
         let sealed_overlay = self.sealed_overlay.as_ref();
         let mut sealed_records = Vec::new();
-        let mut page_batches =
-            std::collections::HashMap::<usize, (u64, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>)>::new();
+        let mut page_batches = std::collections::HashMap::<usize, (u64, PageRecords)>::new();
         let mut bootstrap_direct = sealed_overlay.is_none() && self.get_root_page().1;
         let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
 
@@ -2320,7 +2440,7 @@ impl BfTree {
                     let success = match op_type {
                         OpType::Insert | OpType::Cache => {
                             matches!(
-                                self.insert_materialized_no_wal(&key, &value),
+                                self.insert_stored_no_wal(&key, value.as_ref()),
                                 LeafInsertResult::Success
                             )
                         }
@@ -2457,18 +2577,16 @@ impl BfTree {
 
                 let value = match op_type {
                     OpType::Insert | OpType::Cache => {
-                        let mut out = vec![0u8; value_len as usize];
-                        let Ok((len, wal_op_type)) =
-                            wal.read_write_value_at(wal_pos, key.len(), &mut out)
+                        let Ok((_wal_key, value, wal_op_type, _next_pos)) =
+                            wal.read_write_op_at(wal_pos)
                         else {
                             continue;
                         };
                         debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
-                        debug_assert_eq!(len, value_len as usize);
-                        out.truncate(len);
-                        out
+                        debug_assert_eq!(value.logical_len(), value_len as usize);
+                        value
                     }
-                    OpType::Delete | OpType::Phantom => Vec::new(),
+                    OpType::Delete | OpType::Phantom => StoredValue::inline(Vec::new()),
                 };
 
                 removal_candidates.push((key.clone(), wal_pos));
@@ -3741,7 +3859,7 @@ impl BfTree {
                 // Create a new mini-page to replace the null page
                 let mini_page_size = LeafNode::get_chain_size_hint(
                     write_op.key.len(),
-                    write_op.value.len(),
+                    write_op.value.physical_len(),
                     &self.mini_page_size_classes,
                     self.cache_only,
                 );
@@ -3759,8 +3877,12 @@ impl BfTree {
 
                 let mini_page_ref = leaf_entry.load_cache_page_mut(new_mini_ptr);
                 mini_page_ref.set_owner_pid(pid.as_id());
-                let insert_success =
-                    mini_page_ref.insert(write_op.key, write_op.value, write_op.op_type, 0);
+                let insert_success = mini_page_ref.insert_record_value(
+                    write_op.key,
+                    write_op.value,
+                    write_op.op_type,
+                    0,
+                );
                 assert!(insert_success);
 
                 debug_assert!(mini_page_ref.meta.meta_count_with_fence() > 0);
@@ -3780,6 +3902,7 @@ impl BfTree {
                     &self.storage,
                     self.mem_pages.as_ref(),
                     self.page_delta_log.as_ref(),
+                    self.durable_value_log.as_deref(),
                     self.sealed_overlay.as_ref(),
                     &self.write_load_full_page,
                     &self.cache_only,
@@ -3902,9 +4025,9 @@ impl BfTree {
                                         if key.as_slice() == write_op.key {
                                             continue;
                                         }
-                                        let mut inserted = cb_page.insert(
+                                        let mut inserted = cb_page.insert_record_value(
                                             key,
-                                            value,
+                                            value.as_ref(),
                                             *op_type,
                                             self.config.max_fence_len,
                                         );
@@ -3918,9 +4041,9 @@ impl BfTree {
                                                     None,
                                                 );
                                                 consolidated = true;
-                                                inserted = cb_page.insert(
+                                                inserted = cb_page.insert_record_value(
                                                     key,
-                                                    value,
+                                                    value.as_ref(),
                                                     *op_type,
                                                     self.config.max_fence_len,
                                                 );
@@ -3928,11 +4051,11 @@ impl BfTree {
                                         }
                                         if !inserted {
                                             // Still can't fit — keep in mem_pages.
-                                            self.mem_pages_upsert_timed(
+                                            self.mem_pages_upsert_stored_timed(
                                                 mem_pages,
                                                 page_offset,
                                                 key,
-                                                value,
+                                                value.clone(),
                                                 *op_type,
                                                 *wal_pos,
                                                 pid_id,
@@ -4426,6 +4549,12 @@ impl BfTree {
         stats
     }
 
+    fn should_externalize_large_value(&self, value_len: usize) -> bool {
+        self.durable_value_log.is_some()
+            && self.config.page_delta_value_log_threshold != usize::MAX
+            && value_len >= self.config.page_delta_value_log_threshold
+    }
+
     fn validate_insert_request(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
         if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
             return Err(format!("Key too large {}", key.len()));
@@ -4435,23 +4564,52 @@ impl BfTree {
             return Err(format!("Key too small {}, at least one byte", key.len()));
         }
 
-        if value.len() > MAX_VALUE_LEN || key.len() + value.len() > self.config.cb_max_record_size {
+        let externalized = self.should_externalize_large_value(value.len());
+        let physical_value_len = if externalized {
+            DurableValueRef::STORED_LEN
+        } else {
+            value.len()
+        };
+
+        if !externalized && value.len() > MAX_VALUE_LEN {
             return Err(format!(
-                "Record too large {}, {}, please adjust cb_max_record_size in config",
-                key.len(),
+                "Value too large {}, please adjust MAX_VALUE_LEN or enable durable value refs",
                 value.len()
             ));
         }
 
-        if key.len() + value.len() < self.config.cb_min_record_size {
+        if key.len() + physical_value_len > self.config.cb_max_record_size {
+            return Err(format!(
+                "Record too large {}, {}, please adjust cb_max_record_size in config",
+                key.len(),
+                physical_value_len
+            ));
+        }
+
+        if key.len() + physical_value_len < self.config.cb_min_record_size {
             return Err(format!(
                 "Record too small {}, {}, please adjust cb_min_record_size in config",
                 key.len(),
-                value.len()
+                physical_value_len
             ));
         }
 
         Ok(())
+    }
+
+    fn prepare_insert_value<'a>(&self, value: &'a [u8]) -> StoredValueRef<'a> {
+        if !self.should_externalize_large_value(value.len()) {
+            return StoredValueRef::Inline(value);
+        }
+
+        let value_log = self
+            .durable_value_log
+            .as_ref()
+            .expect("durable value log required to externalize large values");
+        let value_ref = value_log
+            .append_value(value)
+            .expect("failed to append large value to durable value log");
+        StoredValueRef::DurableRef(value_ref)
     }
 
     fn validate_delete_request(&self, key: &[u8]) -> Result<(), String> {
@@ -4487,6 +4645,8 @@ impl BfTree {
             return LeafInsertResult::InvalidKV(err);
         }
 
+        let prepared_value = self.prepare_insert_value(value);
+
         let _visibility_guard = self.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
         let aggressive_split = false;
@@ -4514,7 +4674,11 @@ impl BfTree {
         if let Some(wal) = &self.wal {
             self.maybe_relieve_wal_pressure_before_append(Some(&mut timing));
             let t_wal = std::time::Instant::now();
-            let (_lsn, wal_pos, wal_append_stats) = wal.append(&WriteOp::make_insert(key, value));
+            // The WAL remains the source of truth for large values. Even when the
+            // in-memory/tree path stores an indirect ref, log the full value bytes
+            // so crash recovery does not depend on the value log.
+            let wal_op = WriteOp::make_insert(key, value);
+            let (_lsn, wal_pos, wal_append_stats) = wal.append(&wal_op);
             let wal_ns = t_wal.elapsed().as_nanos() as u64;
             timing.wal_append_ns = wal_ns;
             timing.wal_wait_ns = wal_append_stats.wait_ns;
@@ -4536,7 +4700,12 @@ impl BfTree {
                 .wal_appends
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.point_overlay_writes_enabled() {
-                self.apply_point_overlay_wal_ref(key, wal_pos as u64, value.len(), OpType::Insert);
+                self.apply_point_overlay_wal_ref(
+                    key,
+                    wal_pos as u64,
+                    prepared_value.logical_len(),
+                    OpType::Insert,
+                );
                 let total_ns = t_write.elapsed().as_nanos() as u64;
                 self.record_write_success_metrics(total_ns, &timing);
                 self.maybe_log_slow_insert(key.len(), value.len(), total_ns, &timing);
@@ -4545,7 +4714,8 @@ impl BfTree {
         }
 
         let _post_wal_guard = InflightMetricGuard::new(&self.wal_metrics.post_wal_inflight);
-        let result = self.insert_inner(key, value, &backoff, aggressive_split, &mut timing);
+        let result =
+            self.insert_inner(key, prepared_value, &backoff, aggressive_split, &mut timing);
         if matches!(result, LeafInsertResult::Success) {
             self.maybe_run_cooperative_checkpoint_after_write(
                 timing.evict_deferred_upserts > 0,
@@ -4565,8 +4735,29 @@ impl BfTree {
             return LeafInsertResult::InvalidKV("Invalid key/value during recovery".to_string());
         }
 
+        self.insert_stored_no_wal(key, StoredValueRef::Inline(value))
+    }
+
+    fn insert_stored_no_wal(&self, key: &[u8], value: StoredValueRef<'_>) -> LeafInsertResult {
         if self.point_overlay_writes_enabled() {
-            self.apply_point_overlay_inline(key, value, OpType::Insert);
+            match value {
+                StoredValueRef::Inline(value) => {
+                    self.apply_point_overlay_inline(key, value, OpType::Insert);
+                }
+                StoredValueRef::DurableRef(value_ref) => {
+                    if let Some(value_log) = &self.durable_value_log {
+                        let mut out = vec![0u8; value_ref.value_len as usize];
+                        value_log
+                            .read_value_ref(value_ref, &mut out)
+                            .expect("failed to materialize durable value ref for point overlay");
+                        self.apply_point_overlay_inline(key, &out, OpType::Insert);
+                    } else {
+                        return LeafInsertResult::InvalidKV(
+                            "durable value ref requires a value log during recovery".to_string(),
+                        );
+                    }
+                }
+            }
             return LeafInsertResult::Success;
         }
 
@@ -4589,7 +4780,13 @@ impl BfTree {
 
         let backoff = Backoff::new();
         let mut timing = WritePathTiming::default();
-        self.insert_inner(key, value, &backoff, false, &mut timing)
+        self.insert_inner(
+            key,
+            StoredValueRef::Inline(value),
+            &backoff,
+            false,
+            &mut timing,
+        )
     }
 
     fn delete_materialized_no_wal(&self, key: &[u8]) -> bool {
@@ -4639,7 +4836,7 @@ impl BfTree {
     fn insert_inner(
         &self,
         key: &[u8],
-        value: &[u8],
+        value: StoredValueRef<'_>,
         backoff: &Backoff,
         mut aggressive_split: bool,
         timing: &mut WritePathTiming,
@@ -4660,8 +4857,13 @@ impl BfTree {
             let prev_backoff_ns = timing.backoff_ns;
             let prev_page_lock_wait_ns = timing.page_lock_wait_ns;
             let prev_inner_lock_conflicts = timing.inner_lock_conflicts;
-            let result =
-                self.write_inner(WriteOp::make_insert(key, value), aggressive_split, timing);
+            let write_op = match value {
+                StoredValueRef::Inline(value) => WriteOp::make_insert(key, value),
+                StoredValueRef::DurableRef(value_ref) => {
+                    WriteOp::make_insert_value_ref(key, value_ref)
+                }
+            };
+            let result = self.write_inner(write_op, aggressive_split, timing);
             timing.attempts = timing.attempts.saturating_add(1);
             let attempt = timing.attempts;
             let attempt_traverse_ns = timing.traverse_ns.saturating_sub(prev_traverse_ns);
@@ -5166,7 +5368,8 @@ impl BfTree {
         for op in ops {
             match op {
                 WriteBatchOp::Insert { key, value } => {
-                    let result = self.insert_materialized_no_wal(&key, &value);
+                    let prepared_value = self.prepare_insert_value(&value);
+                    let result = self.insert_stored_no_wal(&key, prepared_value);
                     debug_assert!(matches!(result, LeafInsertResult::Success));
                     if let LeafInsertResult::InvalidKV(err) = result {
                         return Err(WriteBatchError::InvalidKV(err));
@@ -5183,7 +5386,7 @@ impl BfTree {
 
     fn requeue_mem_page_records<I>(&self, records: I, fallback_pid_id: u64)
     where
-        I: IntoIterator<Item = (Vec<u8>, Vec<u8>, OpType, u64)>,
+        I: IntoIterator<Item = (Vec<u8>, StoredValue, OpType, u64)>,
     {
         let Some(mem_pages) = &self.mem_pages else {
             return;
@@ -5194,11 +5397,11 @@ impl BfTree {
                 .traverse_to_leaf(&key, true)
                 .map(|(pid, _)| pid.as_id())
                 .unwrap_or(fallback_pid_id);
-            self.mem_pages_upsert_timed(
+            self.mem_pages_upsert_stored_timed(
                 mem_pages,
                 pid_id as usize,
                 &key,
-                &value,
+                value,
                 op_type,
                 wal_pos,
                 pid_id,
@@ -5208,7 +5411,7 @@ impl BfTree {
 
     fn requeue_mem_page_records_into_generation(
         &self,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         fallback_pid_id: u64,
         candidate: &MemPageFlushCandidate,
         leaf_routes: &mut Option<Vec<LeafRouteEntry>>,
@@ -5232,8 +5435,8 @@ impl BfTree {
     fn materialize_page_record_batch_direct(
         &self,
         pid_id_hint: u64,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
-    ) -> (usize, Vec<(Vec<u8>, Vec<u8>, OpType, u64)>, u64) {
+        records: PageRecords,
+    ) -> (usize, PageRecords, u64) {
         if records.is_empty() {
             return (0, Vec::new(), pid_id_hint);
         }
@@ -5356,7 +5559,7 @@ impl BfTree {
         leaf_entry: &mut LeafEntryXLocked<'_>,
         parent: ReadGuard<'_>,
         pid_id: u64,
-        records: &[(Vec<u8>, Vec<u8>, OpType, u64)],
+        records: &[(Vec<u8>, StoredValue, OpType, u64)],
     ) -> Result<usize, TreeError> {
         if records.is_empty() {
             return Ok(0);
@@ -5388,7 +5591,7 @@ impl BfTree {
                 }
                 break;
             }
-            if !mini_page_ref.insert(key, value, *op_type, 0) {
+            if !mini_page_ref.insert_record_value(key, value.as_ref(), *op_type, 0) {
                 break;
             }
             inserted += 1;
@@ -5409,6 +5612,7 @@ impl BfTree {
             pid_id,
             self.mem_pages.as_ref(),
             self.page_delta_log.as_ref(),
+            self.durable_value_log.as_deref(),
             self.sealed_overlay.as_ref(),
             None,
         );
@@ -5421,7 +5625,7 @@ impl BfTree {
     fn flush_mem_page_target_batch(
         &self,
         target_pid_id: u64,
-        mut batch: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        mut batch: PageRecords,
         oldest_lsn: u64,
         max_records: usize,
         requeue_candidate: &MemPageFlushCandidate,
@@ -5629,7 +5833,7 @@ impl BfTree {
         candidate_pid_id: u64,
         candidate_version: u64,
         oldest_lsn: u64,
-        to_flush: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        to_flush: PageRecords,
         max_total_records: usize,
         total_records_flushed: &mut usize,
         leaf_routes: &mut Option<Vec<LeafRouteEntry>>,
@@ -5841,7 +6045,7 @@ impl BfTree {
                     candidate_record_budget,
                     &mut total_records_flushed,
                     &mut leaf_routes,
-            );
+                );
             total_requeued_records += requeued;
             if candidate_flushed {
                 flushed_count += 1;
@@ -6472,16 +6676,24 @@ impl BfTree {
 
     /// Ensure all data is durable on stable storage (survives power loss).
     ///
-    /// 1. msync the WAL mmap — flushes WAL pages from kernel page cache to disk
-    /// 2. fsync the DB file — flushes flushed base pages to disk
+    /// 1. fsync the durable value log — makes externalized values reachable by refs durable
+    /// 2. msync/fsync the WAL — flushes WAL pages from kernel page cache to disk
+    /// 3. flush the DB file — writes the lightweight snapshot metadata/pages to disk
     ///
     /// Call this periodically (e.g., every 1-10s) for power-loss durability,
     /// or after a batch of writes for transactional guarantees.
     /// Without calling persist(), data is only durable against process crash
     /// (kernel page cache survives process death but not power loss).
     pub fn persist(&self) {
-        // WAL first — ensures crash recovery data is on disk before
-        // we consider the DB file state authoritative.
+        self.externalize_current_leaf_values();
+        if let Some(value_log) = &self.durable_value_log {
+            value_log
+                .flush()
+                .expect("failed to flush durable value log");
+        }
+        // When WAL entries carry durable value refs, the referenced blobs must
+        // reach stable storage before the WAL or snapshot can safely expose them
+        // after power loss.
         if let Some(wal) = &self.wal {
             wal.fsync();
         }
@@ -6499,6 +6711,11 @@ impl BfTree {
 
     /// Sync the DB file to disk (fsync).
     pub fn sync_data(&self) {
+        if let Some(value_log) = &self.durable_value_log {
+            value_log
+                .flush()
+                .expect("failed to flush durable value log");
+        }
         self.storage.flush();
     }
 
@@ -6673,22 +6890,131 @@ impl BfTree {
                 out_buffer[..len].copy_from_slice(&value);
                 LeafReadResult::Found(len as u32)
             }
+            MemPageResult::DurableValueRef(value_ref) => {
+                let len = self.read_durable_value_ref(value_ref, out_buffer);
+                LeafReadResult::Found(len as u32)
+            }
             MemPageResult::WalRef {
                 wal_pos,
                 value_offset,
                 value_len,
+                external_value_ref,
             } => {
                 let wal = self
                     .wal
                     .as_ref()
                     .expect("wal-backed page-delta read requires WAL");
-                let len = wal
-                    .read_page_delta_value_blob_at(wal_pos, value_offset, value_len, out_buffer)
-                    .expect("failed to read page-delta value blob from WAL");
-                LeafReadResult::Found(len as u32)
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = wal
+                        .read_page_delta_value_blob_at(
+                            wal_pos,
+                            value_offset,
+                            value_len,
+                            &mut ref_bytes,
+                        )
+                        .expect("failed to read durable value ref from WAL");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in WAL-backed page-delta");
+                    let value_len = self.read_durable_value_ref(value_ref, out_buffer);
+                    LeafReadResult::Found(value_len as u32)
+                } else {
+                    let len = wal
+                        .read_page_delta_value_blob_at(wal_pos, value_offset, value_len, out_buffer)
+                        .expect("failed to read page-delta value blob from WAL");
+                    LeafReadResult::Found(len as u32)
+                }
+            }
+            MemPageResult::ValueLogRef {
+                blob_pos,
+                value_offset,
+                value_len,
+                external_value_ref,
+            } => {
+                let value_log = self
+                    .page_delta_value_log
+                    .as_ref()
+                    .expect("value-log-backed page-delta read requires value log");
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, &mut ref_bytes)
+                        .expect("failed to read durable value ref from page-delta value log");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in value-log-backed page-delta");
+                    let value_len = self.read_durable_value_ref(value_ref, out_buffer);
+                    LeafReadResult::Found(value_len as u32)
+                } else {
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, out_buffer)
+                        .expect("failed to read page-delta value blob from value log");
+                    LeafReadResult::Found(len as u32)
+                }
             }
             MemPageResult::Deleted => LeafReadResult::Deleted,
         }
+    }
+
+    fn read_durable_value_ref(&self, value_ref: DurableValueRef, out_buffer: &mut [u8]) -> usize {
+        let value_log = self
+            .durable_value_log
+            .as_ref()
+            .expect("durable value ref read requires a value log");
+        value_log
+            .read_value_ref(value_ref, out_buffer)
+            .expect("failed to read durable value from value log")
+    }
+
+    pub(crate) fn materialize_stored_value_owned(&self, value: &StoredValue) -> Vec<u8> {
+        match value {
+            StoredValue::Inline(value) => value.clone(),
+            StoredValue::DurableRef(value_ref) => {
+                let mut buffer = vec![0u8; value_ref.value_len as usize];
+                let len = self.read_durable_value_ref(*value_ref, &mut buffer);
+                debug_assert_eq!(len, buffer.len());
+                buffer
+            }
+        }
+    }
+
+    fn resolve_leaf_value_ref_by_key(
+        &self,
+        leaf: &LeafNode,
+        key: &[u8],
+        out_buffer: &mut [u8],
+    ) -> Option<u32> {
+        let value_ref = leaf.value_ref_by_key(key)?;
+        Some(self.read_durable_value_ref(value_ref, out_buffer) as u32)
+    }
+
+    pub(crate) fn resolve_leaf_value_ref_by_pos(
+        &self,
+        leaf: &LeafNode,
+        pos: u32,
+        out_buffer: &mut [u8],
+        value_offset: usize,
+    ) -> Option<u32> {
+        let value_ref = leaf.value_ref_by_pos(pos)?;
+        Some(self.read_durable_value_ref(value_ref, &mut out_buffer[value_offset..]) as u32)
+    }
+
+    pub(crate) fn materialize_leaf_records_resolved(
+        &self,
+        leaf: &LeafNode,
+    ) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+        let mut records = Vec::with_capacity(leaf.meta.meta_count_without_fence() as usize);
+        for meta in leaf.meta_iter() {
+            let value = if let Some(value_ref) = leaf.get_value_ref(meta) {
+                let mut buffer = vec![0u8; value_ref.value_len as usize];
+                let len = self.read_durable_value_ref(value_ref, &mut buffer);
+                debug_assert_eq!(len, buffer.len());
+                buffer
+            } else {
+                leaf.get_value(meta).to_vec()
+            };
+            records.push((leaf.get_full_key(meta), value, meta.op_type()));
+        }
+        records
     }
 
     fn read_inner(
@@ -6775,6 +7101,26 @@ impl BfTree {
                     r
                 };
 
+                let r = match r {
+                    LeafReadResult::Found(_) => {
+                        let current_leaf = match leaf.get_page_location().clone() {
+                            PageLocation::Base(offset) => leaf.load_base_page(offset),
+                            PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                                leaf.load_cache_page(ptr)
+                            }
+                            PageLocation::Null => unreachable!("read on null page"),
+                        };
+                        if let Some(len) =
+                            self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                        {
+                            LeafReadResult::Found(len)
+                        } else {
+                            r
+                        }
+                    }
+                    _ => r,
+                };
+
                 if leaf.cache_page_about_to_evict(&self.storage) {
                     let mut x_leaf = match leaf.try_upgrade() {
                         Ok(v) => v,
@@ -6843,6 +7189,24 @@ impl BfTree {
                     }
                 };
 
+                if let Some(len) = {
+                    let current_leaf = match leaf.get_page_location().clone() {
+                        PageLocation::Base(offset) => leaf.load_base_page(offset),
+                        PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                            leaf.load_cache_page(ptr)
+                        }
+                        PageLocation::Null => unreachable!("read on null page"),
+                    };
+                    self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                } {
+                    let resolved = LeafReadResult::Found(len);
+                    self.record_point_read_hit(PointReadHitSource::Base);
+                    if parent.is_none() || !self.should_promote_read() {
+                        return Ok(resolved);
+                    }
+                    return Ok(resolved);
+                }
+
                 if parent.is_none() || !self.should_promote_read() {
                     self.record_point_read_hit(PointReadHitSource::Base);
                     return Ok(r);
@@ -6861,13 +7225,14 @@ impl BfTree {
 
                     let out = x_leaf.insert(
                         key,
-                        &out_buffer[0..v as usize],
+                        StoredValueRef::Inline(&out_buffer[0..v as usize]),
                         parent,
                         node.as_id(),
                         OpType::Cache,
                         &self.storage,
                         self.mem_pages.as_ref(),
                         self.page_delta_log.as_ref(),
+                        self.durable_value_log.as_deref(),
                         self.sealed_overlay.as_ref(),
                         &self.write_load_full_page,
                         &self.cache_only,
@@ -6933,6 +7298,7 @@ impl BfTree {
                     pid_id,
                     self.mem_pages.as_ref(),
                     self.page_delta_log.as_ref(),
+                    self.durable_value_log.as_deref(),
                     self.sealed_overlay.as_ref(),
                     None,
                 )?;
@@ -6995,9 +7361,9 @@ impl BfTree {
     }
 }
 
-pub(crate) fn key_value_physical_size(key: &[u8], value: &[u8]) -> usize {
+pub(crate) fn key_value_physical_size(key: &[u8], value: StoredValueRef<'_>) -> usize {
     let key_size = key.len();
-    let value_size = value.len();
+    let value_size = value.physical_len();
     let meta_size = crate::nodes::KV_META_SIZE;
     key_size + value_size + meta_size
 }
@@ -7130,6 +7496,7 @@ pub(crate) fn eviction_callback(
                     pid.as_id(),
                     tree.mem_pages.as_ref(),
                     tree.page_delta_log.as_ref(),
+                    tree.durable_value_log.as_deref(),
                     tree.sealed_overlay.as_ref(),
                     None,
                 )?;
@@ -7215,9 +7582,11 @@ pub(crate) fn eviction_callback(
 mod tests {
     use super::{CooperativeAssistTier, FlushSelection, LeafInsertResult, WriteBatch};
     use crate::error::ConfigError;
+    use crate::mini_page_op::LeafOperations;
     use crate::sync::Arc;
+    use crate::value_log::DurableValueRef;
     use crate::wal::{BatchMarker, WriteOp};
-    use crate::{BfTree, Config, OpType};
+    use crate::{storage::PageLocation, BfTree, Config, OpType};
 
     #[test]
     fn cooperative_checkpoint_plan_requires_debt_or_severe_wal() {
@@ -7828,7 +8197,12 @@ mod tests {
         page_delta_log.append_page_records(
             page_offset,
             pid_id,
-            vec![(key.to_vec(), b"delta".to_vec(), OpType::Insert, 200)],
+            vec![(
+                key.to_vec(),
+                crate::value_log::StoredValue::inline(b"delta".to_vec()),
+                OpType::Insert,
+                200,
+            )],
         );
 
         let mut out = [0u8; 128];
@@ -8019,9 +8393,24 @@ mod tests {
         mem_pages.upsert_page_with_wal_records(
             page_offset,
             vec![
-                (key0.to_vec(), b"v0".to_vec(), OpType::Insert, 100),
-                (key1.to_vec(), b"v1".to_vec(), OpType::Insert, 200),
-                (key2.to_vec(), b"v2".to_vec(), OpType::Insert, 300),
+                (
+                    key0.to_vec(),
+                    crate::value_log::StoredValue::inline(b"v0".to_vec()),
+                    OpType::Insert,
+                    100,
+                ),
+                (
+                    key1.to_vec(),
+                    crate::value_log::StoredValue::inline(b"v1".to_vec()),
+                    OpType::Insert,
+                    200,
+                ),
+                (
+                    key2.to_vec(),
+                    crate::value_log::StoredValue::inline(b"v2".to_vec()),
+                    OpType::Insert,
+                    300,
+                ),
             ],
             pid_id,
         );
@@ -8436,6 +8825,50 @@ mod tests {
                 result
             );
             assert_eq!(&buf[..9], b"new_value");
+        }
+    }
+
+    #[test]
+    fn test_wal_recovery_large_values_with_durable_refs_without_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("large-ref-recovery.db");
+        let wal_path = dir.path().join("large-ref-recovery-wal");
+        let large_value = vec![b'v'; 256];
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            config.page_delta_value_log_threshold(64);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+            config
+        };
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            for i in 0..32u64 {
+                let key = format!("large_{:04}", i);
+                tree.insert(key.as_bytes(), &large_value);
+            }
+            // Simulate process crash: do not call persist(). WAL and value-log state
+            // should still be enough to recover after reopen.
+        }
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let mut buf = vec![0u8; large_value.len()];
+            for i in 0..32u64 {
+                let key = format!("large_{:04}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                assert_eq!(
+                    result,
+                    crate::nodes::leaf_node::LeafReadResult::Found(large_value.len() as u32),
+                    "failed to recover key {} from WAL/value-log replay",
+                    key
+                );
+                assert_eq!(&buf[..large_value.len()], large_value.as_slice());
+            }
         }
     }
 
@@ -8923,6 +9356,153 @@ mod tests {
                     "phase2 key should have phase2 value"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_large_values_survive_checkpoint_into_durable_value_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("value-ref.db");
+        let wal_path = dir.path().join("value-ref-wal");
+        let large_value = vec![b'v'; 256];
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            config.page_delta_value_log_threshold(64);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+            config
+        };
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            for i in 0..256u64 {
+                let key = format!("key_{:06}", i);
+                tree.insert(key.as_bytes(), &large_value);
+            }
+            loop {
+                match tree.evict_from_circular_buffer() {
+                    Ok(n) if n > 0 => continue,
+                    _ => break,
+                }
+            }
+            for _ in 0..128 {
+                tree.checkpoint(256);
+                if tree
+                    .page_delta_log
+                    .as_ref()
+                    .map(|log| log.page_count())
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+            }
+
+            let value_log_path = wal_path.join("values.log");
+            assert!(value_log_path.exists());
+            assert!(std::fs::metadata(&value_log_path).unwrap().len() > 0);
+
+            tree.persist();
+        }
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let (pid, _parent) = tree.traverse_to_leaf(b"key_000000", true).unwrap();
+            let mut leaf_entry = tree.mapping_table().get(&pid);
+            let leaf = match leaf_entry.get_page_location().clone() {
+                PageLocation::Base(offset) => leaf_entry.load_base_page(offset),
+                PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                    leaf_entry.load_cache_page(ptr)
+                }
+                PageLocation::Null => panic!("expected a real leaf page"),
+            };
+            let meta = leaf.get_kv_meta(leaf.lower_bound(b"key_000000") as usize);
+            assert_eq!(meta.value_len(), DurableValueRef::STORED_LEN as u16);
+            assert!(meta.has_external_value_ref());
+            let value_ref = leaf.get_value_ref(meta).expect("missing durable value ref");
+            assert_eq!(value_ref.value_len, large_value.len() as u32);
+            let mut buf = vec![0u8; large_value.len()];
+            for i in 0..256u64 {
+                let key = format!("key_{:06}", i);
+                let result = tree.read(key.as_bytes(), &mut buf);
+                assert_eq!(
+                    result,
+                    crate::nodes::leaf_node::LeafReadResult::Found(large_value.len() as u32)
+                );
+                assert_eq!(&buf[..large_value.len()], large_value.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn test_scan_reads_durable_value_refs_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("scan-value-ref.db");
+        let wal_path = dir.path().join("scan-value-ref-wal");
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            config.page_delta_value_log_threshold(64);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config.segment_size(4 * 1024 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+            config
+        };
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            for i in 0..32u64 {
+                let key = format!("scan_{:04}", i);
+                let value = format!("value_{:04}_{}", i, "x".repeat(180));
+                tree.insert(key.as_bytes(), value.as_bytes());
+            }
+            loop {
+                match tree.evict_from_circular_buffer() {
+                    Ok(n) if n > 0 => continue,
+                    _ => break,
+                }
+            }
+            for _ in 0..128 {
+                tree.checkpoint(256);
+                if tree
+                    .page_delta_log
+                    .as_ref()
+                    .map(|log| log.page_count())
+                    .unwrap_or(0)
+                    == 0
+                {
+                    break;
+                }
+            }
+            tree.persist();
+        }
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let mut scan = tree
+                .scan_with_count(
+                    b"scan_0000",
+                    32,
+                    crate::range_scan::ScanReturnField::KeyAndValue,
+                )
+                .unwrap();
+            let mut out = vec![0u8; 512];
+            let mut seen = 0usize;
+            while let Some((key_len, value_len)) = scan.next(&mut out) {
+                let expected_key = format!("scan_{:04}", seen);
+                let expected_value = format!("value_{:04}_{}", seen, "x".repeat(180));
+                assert_eq!(&out[..key_len], expected_key.as_bytes());
+                assert_eq!(
+                    &out[key_len..key_len + value_len],
+                    expected_value.as_bytes()
+                );
+                seen += 1;
+            }
+            assert_eq!(seen, 32);
         }
     }
 }

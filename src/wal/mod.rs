@@ -22,6 +22,7 @@ use crate::nodes::leaf_node::OpType;
 use crate::sync::Condvar;
 use crate::sync::Mutex;
 use crate::tree::WalMetrics;
+use crate::value_log::{DurableValueRef, StoredValue, ValueLog};
 
 pub(crate) use operations::{BatchMarker, BatchMarkerKind, LogEntry, WriteOp};
 
@@ -82,6 +83,15 @@ pub(crate) struct WriteAheadLog {
     metrics: Option<Arc<WalMetrics>>,
 }
 
+impl Drop for WriteAheadLog {
+    fn drop(&mut self) {
+        if let Ok(state) = self.state.lock() {
+            let _ = state.active_mmap.flush();
+            let _ = state.active_file.sync_data();
+        }
+    }
+}
+
 impl WriteAheadLog {
     pub(crate) fn new(config: Arc<WalConfig>, metrics: Option<Arc<WalMetrics>>) -> Arc<Self> {
         let total_budget = config.total_budget.max(4096);
@@ -112,11 +122,15 @@ impl WriteAheadLog {
         })
     }
 
-    fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+    pub(crate) fn dir_path(&self) -> &Path {
+        &self.config.file_path
+    }
+
+    fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, StoredValue, OpType)> {
         use operations::WriteOp;
 
         enum RecoveryEntry {
-            Write(Vec<u8>, Vec<u8>, OpType),
+            Write(Vec<u8>, StoredValue, OpType),
             BatchMarker(BatchMarkerKind),
         }
 
@@ -178,11 +192,11 @@ impl WriteAheadLog {
                     let key_size = u16::from_le_bytes([data[0], data[1]]) as usize;
                     let value_size = u16::from_le_bytes([data[2], data[3]]) as usize;
 
-                    if 5 + key_size + value_size == data_len && key_size > 0 {
+                    if 6 + key_size + value_size == data_len && key_size > 0 {
                         let op = WriteOp::read_from_buffer(&data);
                         entries.push((
                             header.lsn,
-                            RecoveryEntry::Write(op.key.to_vec(), op.value.to_vec(), op.op_type),
+                            RecoveryEntry::Write(op.key.to_vec(), op.to_owned_value(), op.op_type),
                         ));
                     }
                 }
@@ -199,9 +213,9 @@ impl WriteAheadLog {
         }
 
         entries.sort_unstable_by_key(|e| e.0);
-        let mut deduped: std::collections::BTreeMap<Vec<u8>, (Vec<u8>, OpType)> =
+        let mut deduped: std::collections::BTreeMap<Vec<u8>, (StoredValue, OpType)> =
             std::collections::BTreeMap::new();
-        let mut pending_batch: Vec<(Vec<u8>, Vec<u8>, OpType)> = Vec::new();
+        let mut pending_batch: Vec<(Vec<u8>, StoredValue, OpType)> = Vec::new();
         let mut batch_active = false;
         for (_lsn, entry) in entries {
             match entry {
@@ -244,13 +258,13 @@ impl WriteAheadLog {
         self.space_available.notify_all();
     }
 
-    pub(crate) fn recover(&self) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+    pub(crate) fn recover(&self) -> Vec<(Vec<u8>, StoredValue, OpType)> {
         let entries = self.scan_entries(0);
         self.reset();
         entries
     }
 
-    pub(crate) fn recover_since(&self, min_lsn: u64) -> Vec<(Vec<u8>, Vec<u8>, OpType)> {
+    pub(crate) fn recover_since(&self, min_lsn: u64) -> Vec<(Vec<u8>, StoredValue, OpType)> {
         let entries = self.scan_entries(min_lsn);
         self.reset();
         entries
@@ -492,6 +506,7 @@ impl WriteAheadLog {
         wal_pos: u64,
         key_len: usize,
         out_buffer: &mut [u8],
+        durable_value_log: Option<&ValueLog>,
     ) -> std::io::Result<(usize, OpType)> {
         let segment_id = wal_segment_id(wal_pos);
         let offset = wal_offset(wal_pos);
@@ -515,6 +530,7 @@ impl WriteAheadLog {
                     state.active_len,
                     key_len,
                     out_buffer,
+                    durable_value_log,
                 );
             } else {
                 (meta.path.clone(), meta.len)
@@ -522,13 +538,20 @@ impl WriteAheadLog {
         };
 
         let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
-        read_value_from_segment_file(&file, offset, segment_len, key_len, out_buffer)
+        read_value_from_segment_file(
+            &file,
+            offset,
+            segment_len,
+            key_len,
+            out_buffer,
+            durable_value_log,
+        )
     }
 
     pub(crate) fn read_write_op_at(
         &self,
         wal_pos: u64,
-    ) -> std::io::Result<(Vec<u8>, Vec<u8>, OpType, u64)> {
+    ) -> std::io::Result<(Vec<u8>, StoredValue, OpType, u64)> {
         let mut current_pos = wal_pos;
 
         loop {
@@ -761,6 +784,7 @@ fn read_value_from_segment_slice(
     segment_len: usize,
     key_len: usize,
     out_buffer: &mut [u8],
+    durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
     if offset + LogHeader::size() > segment_len || offset + LogHeader::size() > segment_data.len() {
         return Err(std::io::Error::new(
@@ -786,7 +810,12 @@ fn read_value_from_segment_slice(
         ));
     }
 
-    read_value_from_data(&segment_data[data_start..data_end], key_len, out_buffer)
+    read_value_from_data(
+        &segment_data[data_start..data_end],
+        key_len,
+        out_buffer,
+        durable_value_log,
+    )
 }
 
 fn read_value_from_segment_file(
@@ -795,6 +824,7 @@ fn read_value_from_segment_file(
     segment_len: usize,
     key_len: usize,
     out_buffer: &mut [u8],
+    durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
     if offset + LogHeader::size() > segment_len {
         return Err(std::io::Error::new(
@@ -813,11 +843,12 @@ fn read_value_from_segment_file(
         ));
     }
 
-    let mut prefix = [0u8; 5];
+    let mut prefix = [0u8; 6];
     read_exact_at(file, (offset + LogHeader::size()) as u64, &mut prefix)?;
     let stored_key_len = u16::from_le_bytes(prefix[0..2].try_into().unwrap()) as usize;
     let value_len = u16::from_le_bytes(prefix[2..4].try_into().unwrap()) as usize;
     let op_type = decode_op_type(prefix[4])?;
+    let flags = prefix[5];
 
     if stored_key_len != key_len {
         return Err(std::io::Error::new(
@@ -828,28 +859,22 @@ fn read_value_from_segment_file(
             ),
         ));
     }
-    if 5 + stored_key_len + value_len != header.log_len - LogHeader::size() {
+    if 6 + stored_key_len + value_len != header.log_len - LogHeader::size() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Invalid WAL write entry layout",
         ));
     }
-    if out_buffer.len() < value_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Output buffer too small for WAL value",
-        ));
-    }
-
-    let value_offset = offset + LogHeader::size() + 5 + stored_key_len;
-    read_exact_at(file, value_offset as u64, &mut out_buffer[..value_len])?;
-    Ok((value_len, op_type))
+    let value_offset = offset + LogHeader::size() + 6 + stored_key_len;
+    let mut stored_value = vec![0u8; value_len];
+    read_exact_at(file, value_offset as u64, &mut stored_value)?;
+    read_stored_wal_value(flags, &stored_value, op_type, out_buffer, durable_value_log)
 }
 
 enum DecodedWalEntry {
     Write {
         key: Vec<u8>,
-        value: Vec<u8>,
+        value: StoredValue,
         op_type: OpType,
         next_wal_pos: u64,
     },
@@ -924,8 +949,9 @@ fn read_value_from_data(
     data: &[u8],
     key_len: usize,
     out_buffer: &mut [u8],
+    durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
-    if data.len() < 5 {
+    if data.len() < 6 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "WAL write entry too short",
@@ -935,6 +961,7 @@ fn read_value_from_data(
     let stored_key_len = u16::from_le_bytes(data[0..2].try_into().unwrap()) as usize;
     let value_len = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
     let op_type = decode_op_type(data[4])?;
+    let flags = data[5];
 
     if stored_key_len != key_len {
         return Err(std::io::Error::new(
@@ -945,23 +972,21 @@ fn read_value_from_data(
             ),
         ));
     }
-    if 5 + stored_key_len + value_len != data.len() {
+    if 6 + stored_key_len + value_len != data.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Invalid WAL write entry layout",
         ));
     }
-    if out_buffer.len() < value_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "Output buffer too small for WAL value",
-        ));
-    }
-
-    let value_start = 5 + stored_key_len;
+    let value_start = 6 + stored_key_len;
     let value_end = value_start + value_len;
-    out_buffer[..value_len].copy_from_slice(&data[value_start..value_end]);
-    Ok((value_len, op_type))
+    read_stored_wal_value(
+        flags,
+        &data[value_start..value_end],
+        op_type,
+        out_buffer,
+        durable_value_log,
+    )
 }
 
 fn read_exact_at(file: &std::fs::File, mut offset: u64, mut out: &mut [u8]) -> std::io::Result<()> {
@@ -1002,7 +1027,7 @@ fn read_entry_from_data(
         return Ok(DecodedWalEntry::BatchMarker { next_wal_pos });
     }
 
-    if data.len() < 5 {
+    if data.len() < 6 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "WAL write entry too short",
@@ -1012,25 +1037,72 @@ fn read_entry_from_data(
     let key_len = u16::from_le_bytes(data[0..2].try_into().unwrap()) as usize;
     let value_len = u16::from_le_bytes(data[2..4].try_into().unwrap()) as usize;
     let op_type = decode_op_type(data[4])?;
+    let flags = data[5];
 
-    if 5 + key_len + value_len != data.len() {
+    if 6 + key_len + value_len != data.len() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Invalid WAL write entry layout",
         ));
     }
 
-    let key_start = 5;
+    let key_start = 6;
     let key_end = key_start + key_len;
     let value_end = key_end + value_len;
     let key = data[key_start..key_end].to_vec();
-    let value = data[key_end..value_end].to_vec();
+    let value = decode_stored_wal_value(flags, &data[key_end..value_end])?;
     Ok(DecodedWalEntry::Write {
         key,
         value,
         op_type,
         next_wal_pos,
     })
+}
+
+fn decode_stored_wal_value(flags: u8, data: &[u8]) -> std::io::Result<StoredValue> {
+    if (flags & 0x01) != 0 {
+        let value_ref = DurableValueRef::decode(data).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid durable value ref in WAL entry",
+            )
+        })?;
+        Ok(StoredValue::DurableRef(value_ref))
+    } else {
+        Ok(StoredValue::Inline(data.to_vec()))
+    }
+}
+
+fn read_stored_wal_value(
+    flags: u8,
+    data: &[u8],
+    op_type: OpType,
+    out_buffer: &mut [u8],
+    durable_value_log: Option<&ValueLog>,
+) -> std::io::Result<(usize, OpType)> {
+    let stored_value = decode_stored_wal_value(flags, data)?;
+    match stored_value {
+        StoredValue::Inline(value) => {
+            if out_buffer.len() < value.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "output buffer too small for WAL value",
+                ));
+            }
+            out_buffer[..value.len()].copy_from_slice(&value);
+            Ok((value.len(), op_type))
+        }
+        StoredValue::DurableRef(value_ref) => {
+            let value_log = durable_value_log.ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "durable value log required for WAL ref read",
+                )
+            })?;
+            let len = value_log.read_value_ref(value_ref, out_buffer)?;
+            Ok((len, op_type))
+        }
+    }
 }
 
 fn read_page_delta_value_from_segment_slice(

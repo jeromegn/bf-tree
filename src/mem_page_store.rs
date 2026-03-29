@@ -7,11 +7,12 @@ use dashmap::{DashMap, DashSet};
 use crate::{
     nodes::leaf_node::{LeafNode, OpType},
     packed_generation::PackedSealedGeneration,
+    value_log::{DurableValueRef, StoredValue, ValueLog},
     wal::{LogEntryImpl, WriteAheadLog},
 };
 
-/// Type alias for page records: (key, value, op_type, wal_pos) tuples.
-pub(crate) type PageRecords = Vec<(Vec<u8>, Vec<u8>, OpType, u64)>;
+/// Type alias for page records: (key, stored_value, op_type, wal_pos) tuples.
+pub(crate) type PageRecords = Vec<(Vec<u8>, StoredValue, OpType, u64)>;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PageFragmentPrune {
@@ -25,6 +26,7 @@ struct PageRecordMeta {
     suffix_len: u32,
     value_offset: u32,
     value_len: u32,
+    external_value_ref: bool,
     op_type: OpType,
     wal_pos: u64,
 }
@@ -85,6 +87,7 @@ impl<'a> LogEntryImpl<'a> for PageDeltaValueBlob<'a> {
 enum PageFragmentValueBacking {
     Inline,
     WalBlob { wal_pos: u64 },
+    ValueLogBlob { blob_pos: u64 },
 }
 
 #[derive(Clone)]
@@ -112,7 +115,7 @@ impl PageFragment {
         let mut min_wal_pos = u64::MAX;
         for (key, value, _, wal_pos) in &records {
             suffix_bytes += key.len().saturating_sub(prefix_len);
-            value_bytes += value.len();
+            value_bytes += value.physical_len();
             min_wal_pos = min_wal_pos.min(*wal_pos);
         }
 
@@ -142,6 +145,7 @@ impl PageFragment {
                 suffix_len: suffix.len() as u32,
                 value_offset: 0,
                 value_len: 0,
+                external_value_ref: false,
                 op_type: *op_type,
                 wal_pos: *wal_pos,
             });
@@ -149,8 +153,19 @@ impl PageFragment {
         let value_data_offset = data.len() as u32;
         for ((_, value, _, _), record) in records.into_iter().zip(packed_records.iter_mut()) {
             record.value_offset = (data.len() - value_data_offset as usize) as u32;
-            record.value_len = value.len() as u32;
-            data.extend_from_slice(&value);
+            match value {
+                StoredValue::Inline(value) => {
+                    record.value_len = value.len() as u32;
+                    record.external_value_ref = false;
+                    data.extend_from_slice(&value);
+                }
+                StoredValue::DurableRef(value_ref) => {
+                    let encoded = value_ref.encode();
+                    record.value_len = encoded.len() as u32;
+                    record.external_value_ref = true;
+                    data.extend_from_slice(&encoded);
+                }
+            }
         }
 
         Some(Self {
@@ -177,9 +192,12 @@ impl PageFragment {
                 continue;
             }
             let remaining_key = node.get_remaining_key(meta);
-            let value = node.get_value(meta);
             suffix_bytes += remaining_key.len();
-            value_bytes += value.len();
+            value_bytes += if meta.has_external_value_ref() {
+                DurableValueRef::STORED_LEN
+            } else {
+                node.get_value(meta).len()
+            };
             record_count += 1;
         }
 
@@ -202,7 +220,8 @@ impl PageFragment {
                 suffix_offset,
                 suffix_len: remaining_key.len() as u32,
                 value_offset: 0,
-                value_len: node.get_value(meta).len() as u32,
+                value_len: 0,
+                external_value_ref: meta.has_external_value_ref(),
                 op_type,
                 wal_pos,
             });
@@ -214,11 +233,19 @@ impl PageFragment {
             if !op_type.is_dirty() {
                 continue;
             }
-            let value = node.get_value(meta);
             let record = &mut packed_records[record_idx];
             record.value_offset = (data.len() - value_data_offset as usize) as u32;
-            record.value_len = value.len() as u32;
-            data.extend_from_slice(value);
+            if let Some(value_ref) = node.get_value_ref(meta) {
+                let encoded = value_ref.encode();
+                record.value_len = encoded.len() as u32;
+                record.external_value_ref = true;
+                data.extend_from_slice(&encoded);
+            } else {
+                let value = node.get_value(meta);
+                record.value_len = value.len() as u32;
+                record.external_value_ref = false;
+                data.extend_from_slice(value);
+            }
             record_idx += 1;
         }
 
@@ -264,11 +291,34 @@ impl PageFragment {
         match self.value_backing {
             PageFragmentValueBacking::Inline => 0,
             PageFragmentValueBacking::WalBlob { .. } => self.value_bytes,
+            PageFragmentValueBacking::ValueLogBlob { .. } => 0,
         }
     }
 
     pub(crate) fn has_wal_backed_values(&self) -> bool {
         matches!(self.value_backing, PageFragmentValueBacking::WalBlob { .. })
+    }
+
+    pub(crate) fn value_log_backed_value_bytes(&self) -> usize {
+        match self.value_backing {
+            PageFragmentValueBacking::ValueLogBlob { .. } => self.value_bytes,
+            PageFragmentValueBacking::Inline | PageFragmentValueBacking::WalBlob { .. } => 0,
+        }
+    }
+
+    pub(crate) fn has_value_log_backed_values(&self) -> bool {
+        matches!(
+            self.value_backing,
+            PageFragmentValueBacking::ValueLogBlob { .. }
+        )
+    }
+
+    pub(crate) fn max_value_len(&self) -> usize {
+        self.records
+            .iter()
+            .map(|record| record.value_len as usize)
+            .max()
+            .unwrap_or(0)
     }
 
     pub(crate) fn get(&self, key: &[u8]) -> Option<MemPageResult> {
@@ -284,17 +334,33 @@ impl PageFragment {
             }
             return match record.op_type {
                 OpType::Insert | OpType::Cache => Some(match &self.value_backing {
-                    PageFragmentValueBacking::Inline => MemPageResult::Found(
-                        record
-                            .value(&self.data, self.value_data_offset as usize)
-                            .to_vec(),
-                    ),
+                    PageFragmentValueBacking::Inline => {
+                        let stored = record.value(&self.data, self.value_data_offset as usize);
+                        if record.external_value_ref {
+                            MemPageResult::DurableValueRef(
+                                DurableValueRef::decode(stored)
+                                    .expect("invalid durable value ref in inline page fragment"),
+                            )
+                        } else {
+                            MemPageResult::Found(stored.to_vec())
+                        }
+                    }
                     PageFragmentValueBacking::WalBlob { wal_pos } => {
                         let (value_offset, value_end) = record.value_bounds();
                         MemPageResult::WalRef {
                             wal_pos: *wal_pos,
                             value_offset,
                             value_len: value_end.saturating_sub(value_offset),
+                            external_value_ref: record.external_value_ref,
+                        }
+                    }
+                    PageFragmentValueBacking::ValueLogBlob { blob_pos } => {
+                        let (value_offset, value_end) = record.value_bounds();
+                        MemPageResult::ValueLogRef {
+                            blob_pos: *blob_pos,
+                            value_offset,
+                            value_len: value_end.saturating_sub(value_offset),
+                            external_value_ref: record.external_value_ref,
                         }
                     }
                 }),
@@ -318,9 +384,17 @@ impl PageFragment {
         records
             .into_iter()
             .map(|record| {
+                let stored_value = if record.external_value_ref {
+                    StoredValue::DurableRef(
+                        DurableValueRef::decode(record.value(&data, value_data_offset as usize))
+                            .expect("invalid durable value ref in page fragment"),
+                    )
+                } else {
+                    StoredValue::Inline(record.value(&data, value_data_offset as usize).to_vec())
+                };
                 (
                     materialize_key_from_data(&data, prefix_len as usize, &record),
-                    record.value(&data, value_data_offset as usize).to_vec(),
+                    stored_value,
                     record.op_type,
                     record.wal_pos,
                 )
@@ -415,6 +489,7 @@ impl PageFragment {
                 suffix_len: suffix.len() as u32,
                 value_offset,
                 value_len: record.value_len,
+                external_value_ref: record.external_value_ref,
                 op_type: record.op_type,
                 wal_pos: record.wal_pos,
             });
@@ -438,7 +513,8 @@ impl PageFragment {
             PageFragmentValueBacking::Inline => {
                 self.buffered_bytes = self.key_bytes() + self.value_bytes;
             }
-            PageFragmentValueBacking::WalBlob { .. } => {
+            PageFragmentValueBacking::WalBlob { .. }
+            | PageFragmentValueBacking::ValueLogBlob { .. } => {
                 self.buffered_bytes = self.key_bytes();
             }
         }
@@ -528,6 +604,7 @@ impl PageFragment {
                 suffix_len: suffix.len() as u32,
                 value_offset,
                 value_len: record.value_len,
+                external_value_ref: record.external_value_ref,
                 op_type: record.op_type,
                 wal_pos: record.wal_pos,
             });
@@ -551,7 +628,8 @@ impl PageFragment {
             PageFragmentValueBacking::Inline => {
                 self.buffered_bytes = self.key_bytes() + self.value_bytes;
             }
-            PageFragmentValueBacking::WalBlob { .. } => {
+            PageFragmentValueBacking::WalBlob { .. }
+            | PageFragmentValueBacking::ValueLogBlob { .. } => {
                 self.buffered_bytes = self.key_bytes();
             }
         }
@@ -596,17 +674,47 @@ impl PageFragment {
         dropped_bytes
     }
 
-    pub(crate) fn materialize_records(&self, wal: Option<&WriteAheadLog>) -> PageRecords {
+    pub(crate) fn ensure_values_value_log_backed(&mut self, value_log: &ValueLog) -> usize {
+        if self.records.is_empty() || self.value_bytes == 0 {
+            return 0;
+        }
+
+        let PageFragmentValueBacking::Inline = self.value_backing else {
+            return 0;
+        };
+
+        let dropped_bytes = self.value_bytes;
+        let blob_pos = value_log
+            .append_blob(&self.data[self.value_data_offset as usize..])
+            .expect("failed to append page-delta values to value log");
+        self.value_backing = PageFragmentValueBacking::ValueLogBlob { blob_pos };
+        self.data.truncate(self.value_data_offset as usize);
+        self.buffered_bytes = self.key_bytes();
+        dropped_bytes
+    }
+
+    pub(crate) fn materialize_records(
+        &self,
+        wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
+    ) -> PageRecords {
         self.records
             .iter()
             .map(|record| {
-                let mut value = Vec::new();
-                if matches!(record.op_type, OpType::Insert | OpType::Cache) {
+                let value = if matches!(record.op_type, OpType::Insert | OpType::Cache) {
                     match &self.value_backing {
                         PageFragmentValueBacking::Inline => {
-                            value.extend_from_slice(
-                                record.value(&self.data, self.value_data_offset as usize),
-                            );
+                            let stored =
+                                record.value(&self.data, self.value_data_offset as usize);
+                            if record.external_value_ref {
+                                StoredValue::DurableRef(
+                                    DurableValueRef::decode(stored).expect(
+                                        "invalid durable value ref in inline page-delta fragment",
+                                    ),
+                                )
+                            } else {
+                                StoredValue::Inline(stored.to_vec())
+                            }
                         }
                         PageFragmentValueBacking::WalBlob { wal_pos } => {
                             let Some(wal) = wal else {
@@ -614,17 +722,53 @@ impl PageFragment {
                                     "WAL required to materialize wal-backed page-delta fragment"
                                 );
                             };
-                            value.resize(record.value_len as usize, 0);
+                            let mut stored = vec![0u8; record.value_len as usize];
                             wal.read_page_delta_value_blob_at(
                                 *wal_pos,
                                 record.value_offset as usize,
                                 record.value_len as usize,
-                                &mut value,
+                                &mut stored,
                             )
                             .expect("failed to read page-delta value blob from WAL");
+                            if record.external_value_ref {
+                                StoredValue::DurableRef(
+                                    DurableValueRef::decode(&stored).expect(
+                                        "invalid durable value ref in wal-backed page-delta fragment",
+                                    ),
+                                )
+                            } else {
+                                StoredValue::Inline(stored)
+                            }
+                        }
+                        PageFragmentValueBacking::ValueLogBlob { blob_pos } => {
+                            let Some(value_log) = value_log else {
+                                panic!(
+                                    "value log required to materialize value-log-backed page-delta fragment"
+                                );
+                            };
+                            let mut stored = vec![0u8; record.value_len as usize];
+                            value_log
+                                .read_blob_at(
+                                    *blob_pos,
+                                    record.value_offset as usize,
+                                    record.value_len as usize,
+                                    &mut stored,
+                                )
+                                .expect("failed to read page-delta value blob from value log");
+                            if record.external_value_ref {
+                                StoredValue::DurableRef(
+                                    DurableValueRef::decode(&stored).expect(
+                                        "invalid durable value ref in value-log-backed page-delta fragment",
+                                    ),
+                                )
+                            } else {
+                                StoredValue::Inline(stored)
+                            }
                         }
                     }
-                }
+                } else {
+                    StoredValue::Inline(Vec::new())
+                };
                 (
                     self.materialize_key(record),
                     value,
@@ -674,7 +818,7 @@ fn materialize_key_from_data(data: &[u8], prefix_len: usize, record: &PageRecord
 }
 
 pub(crate) struct ActivePageReplay {
-    records: BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)>,
+    records: BTreeMap<Vec<u8>, (StoredValue, OpType, u64)>,
     fragments: VecDeque<PageFragment>,
 }
 
@@ -695,7 +839,7 @@ impl ActivePageReplay {
         let mut out = Vec::new();
         for fragment in self.fragments.iter().rev() {
             for (key, value, op_type, wal_pos) in
-                fragment.materialize_records(None).into_iter().rev()
+                fragment.materialize_records(None, None).into_iter().rev()
             {
                 if seen.insert(key.clone()) {
                     out.push((key, value, op_type, wal_pos));
@@ -725,7 +869,7 @@ struct MemPage {
     /// key → (value, op_type, wal_pos). Sorted by key (BTreeMap).
     /// wal_pos tracks the WAL cursor position when this record was evicted,
     /// used for safe_cursor advancement in the ring buffer WAL.
-    records: BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)>,
+    records: BTreeMap<Vec<u8>, (StoredValue, OpType, u64)>,
     /// PageID (as_id() value, without ID_MASK) for this page, used by flush to acquire write lock
     pid_id: u64,
     /// Recently evicted page-local deltas waiting to be compacted into `records`.
@@ -880,10 +1024,10 @@ impl MemPage {
         Some(min)
     }
 
-    fn latest_records_snapshot(&self) -> BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)> {
+    fn latest_records_snapshot(&self) -> BTreeMap<Vec<u8>, (StoredValue, OpType, u64)> {
         let mut merged = self.records.clone();
         for fragment in &self.fragments {
-            for (key, value, op_type, wal_pos) in fragment.materialize_records(None) {
+            for (key, value, op_type, wal_pos) in fragment.materialize_records(None, None) {
                 merged.insert(key, (value, op_type, wal_pos));
             }
         }
@@ -1057,17 +1201,33 @@ impl MemPageGeneration {
         wal_pos: u64,
         pid_id: u64,
     ) {
+        self.upsert_stored(
+            page_offset,
+            key,
+            StoredValue::Inline(value.to_vec()),
+            op_type,
+            wal_pos,
+            pid_id,
+        );
+    }
+
+    pub(crate) fn upsert_stored(
+        &self,
+        page_offset: usize,
+        key: &[u8],
+        value: StoredValue,
+        op_type: OpType,
+        wal_pos: u64,
+        pid_id: u64,
+    ) {
         {
             let mut entry = self
                 .pages
                 .entry(page_offset)
                 .or_insert_with(|| MemPage::new(pid_id));
-            let Some(fragment) = PageFragment::from_page_records(vec![(
-                key.to_vec(),
-                value.to_vec(),
-                op_type,
-                wal_pos,
-            )]) else {
+            let Some(fragment) =
+                PageFragment::from_page_records(vec![(key.to_vec(), value, op_type, wal_pos)])
+            else {
                 return;
             };
             let added_bytes = entry.append_fragment(fragment);
@@ -1095,7 +1255,7 @@ impl MemPageGeneration {
                 .or_insert_with(|| MemPage::new(pid_id));
             let fragment: PageRecords = records
                 .into_iter()
-                .map(|(key, value, op_type)| (key, value, op_type, wal_pos))
+                .map(|(key, value, op_type)| (key, StoredValue::Inline(value), op_type, wal_pos))
                 .collect();
             let Some(fragment) = PageFragment::from_page_records(fragment) else {
                 return;
@@ -1110,7 +1270,7 @@ impl MemPageGeneration {
     pub fn upsert_page_with_wal_records(
         &self,
         page_offset: usize,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         pid_id: u64,
     ) {
         if records.is_empty() {
@@ -1216,7 +1376,12 @@ impl MemPageGeneration {
             }
             if let Some((value, op_type, _)) = page.records.get(key) {
                 return match op_type {
-                    OpType::Insert | OpType::Cache => Some(MemPageResult::Found(value.clone())),
+                    OpType::Insert | OpType::Cache => Some(match value {
+                        StoredValue::Inline(value) => MemPageResult::Found(value.clone()),
+                        StoredValue::DurableRef(value_ref) => {
+                            MemPageResult::DurableValueRef(*value_ref)
+                        }
+                    }),
                     OpType::Delete | OpType::Phantom => Some(MemPageResult::Deleted),
                 };
             }
@@ -1310,7 +1475,7 @@ impl MemPageGeneration {
         self.enqueue_flush_candidate(old_page_offset);
 
         for (key, value, op, wal_pos) in to_move {
-            self.upsert(new_page_offset, &key, &value, op, wal_pos, new_pid_id);
+            self.upsert_stored(new_page_offset, &key, value, op, wal_pos, new_pid_id);
         }
     }
 
@@ -1797,7 +1962,7 @@ impl MemPageStore {
 
         let collapsed_generation_id = sealed_entries[0].0;
         let mut merged_pages =
-            BTreeMap::<usize, (u64, BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)>)>::new();
+            BTreeMap::<usize, (u64, BTreeMap<Vec<u8>, (StoredValue, OpType, u64)>)>::new();
         for (_, generation) in &sealed_entries {
             for page_offset in generation.live_page_offsets() {
                 let Some(records) = generation.snapshot_page(page_offset) else {
@@ -2315,7 +2480,7 @@ impl MemPageStore {
         &self,
         candidate: &MemPageFlushCandidate,
         page_offset: usize,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         pid_id: u64,
     ) {
         if records.is_empty() {
@@ -2342,7 +2507,7 @@ impl MemPageStore {
     }
 
     fn merge_page_records(
-        target: &mut BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)>,
+        target: &mut BTreeMap<Vec<u8>, (StoredValue, OpType, u64)>,
         records: PageRecords,
     ) {
         for (key, value, op_type, wal_pos) in records {
@@ -2370,6 +2535,26 @@ impl MemPageStore {
         );
     }
 
+    pub(crate) fn upsert_stored(
+        &self,
+        page_offset: usize,
+        key: &[u8],
+        value: StoredValue,
+        op_type: OpType,
+        wal_pos: u64,
+        pid_id: u64,
+    ) {
+        let _guard = self.generation_gate.read().unwrap();
+        self.active_generation_store_locked().upsert_stored(
+            page_offset,
+            key,
+            value,
+            op_type,
+            wal_pos,
+            pid_id,
+        );
+    }
+
     pub fn upsert_page(
         &self,
         page_offset: usize,
@@ -2385,7 +2570,7 @@ impl MemPageStore {
     pub fn upsert_page_with_wal_records(
         &self,
         page_offset: usize,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         pid_id: u64,
     ) {
         let _guard = self.generation_gate.read().unwrap();
@@ -2486,7 +2671,7 @@ impl MemPageStore {
             self.sealed_generations_oldest_to_newest_locked()
         };
 
-        let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
+        let mut merged = BTreeMap::<Vec<u8>, (StoredValue, OpType, u64)>::new();
         let mut found = false;
         for (_, generation) in sealed_generations {
             if let Some(records) = generation.snapshot_page(page_offset) {
@@ -2525,7 +2710,7 @@ impl MemPageStore {
             self.sealed_generations_oldest_to_newest_locked()
         };
 
-        let mut merged = BTreeMap::<usize, BTreeMap<Vec<u8>, (Vec<u8>, OpType, u64)>>::new();
+        let mut merged = BTreeMap::<usize, BTreeMap<Vec<u8>, (StoredValue, OpType, u64)>>::new();
         for (_, generation) in sealed_generations {
             for page_offset in generation.live_page_offsets() {
                 let Some(records) = generation.take_page_records(page_offset) else {
@@ -2705,7 +2890,7 @@ impl MemPageStore {
             self.sealed_generations_oldest_to_newest_locked()
         };
 
-        let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
+        let mut merged = BTreeMap::<Vec<u8>, (StoredValue, OpType, u64)>::new();
         let mut found = false;
         for (_, generation) in sealed_generations {
             if let Some(records) = generation.take_page_records(page_offset) {
@@ -2767,10 +2952,18 @@ impl MemPageStore {
 /// Result of a lookup in MemPageStore.
 pub enum MemPageResult {
     Found(Vec<u8>),
+    DurableValueRef(DurableValueRef),
     WalRef {
         wal_pos: u64,
         value_offset: usize,
         value_len: usize,
+        external_value_ref: bool,
+    },
+    ValueLogRef {
+        blob_pos: u64,
+        value_offset: usize,
+        value_len: usize,
+        external_value_ref: bool,
     },
     Deleted,
 }
@@ -2779,6 +2972,10 @@ pub enum MemPageResult {
 mod tests {
     use super::*;
     use crate::nodes::leaf_node::OpType;
+
+    fn inline(value: impl Into<Vec<u8>>) -> StoredValue {
+        StoredValue::inline(value)
+    }
 
     #[test]
     fn test_mem_page_store_upsert_dedup() {
@@ -2796,6 +2993,7 @@ mod tests {
             MemPageResult::Found(v) => {
                 assert_eq!(v, value2);
             }
+            MemPageResult::DurableValueRef(_) => panic!("Expected inline result"),
             _ => panic!("Expected Found result"),
         }
     }
@@ -2814,6 +3012,7 @@ mod tests {
             MemPageResult::Found(v) => {
                 assert_eq!(v, value);
             }
+            MemPageResult::DurableValueRef(_) => panic!("Expected inline result"),
             _ => panic!("Expected Found result"),
         }
     }
@@ -2917,7 +3116,7 @@ mod tests {
         assert_eq!(store.page_count(), 0);
         assert_eq!(records.len(), 1);
         assert_eq!(&records[0].0, key);
-        assert_eq!(&records[0].1, value);
+        assert_eq!(records[0].1, StoredValue::inline(value.to_vec()));
         assert_eq!(records[0].2, OpType::Insert);
         assert_eq!(records[0].3, 1);
     }
@@ -3015,7 +3214,7 @@ mod tests {
         assert_eq!(taken[0].3, 123);
 
         let (key, value, op, wal_pos) = &taken[0];
-        store.upsert(0, key, value, *op, *wal_pos, 100);
+        store.upsert_stored(0, key, value.clone(), *op, *wal_pos, 100);
 
         assert_eq!(store.min_oldest_lsn(), Some(123));
     }
@@ -3039,25 +3238,37 @@ mod tests {
 
         store.upsert_page_with_wal_records(
             0,
-            vec![(b"k0".to_vec(), b"old".to_vec(), OpType::Insert, 100)],
+            vec![(
+                b"k0".to_vec(),
+                StoredValue::inline(b"old".to_vec()),
+                OpType::Insert,
+                100,
+            )],
             100,
         );
         store.upsert_page_with_wal_records(
             0,
-            vec![(b"k0".to_vec(), b"new".to_vec(), OpType::Insert, 200)],
+            vec![(
+                b"k0".to_vec(),
+                StoredValue::inline(b"new".to_vec()),
+                OpType::Insert,
+                200,
+            )],
             100,
         );
 
         match store.get(0, b"k0").expect("key should exist") {
             MemPageResult::Found(value) => assert_eq!(value, b"new"),
+            MemPageResult::DurableValueRef(_) => panic!("expected inline value"),
             MemPageResult::WalRef { .. } => panic!("expected inline value"),
+            MemPageResult::ValueLogRef { .. } => panic!("expected inline value"),
             MemPageResult::Deleted => panic!("expected found value"),
         }
 
         let taken = store.take_page(0).expect("page should exist");
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].0, b"k0");
-        assert_eq!(taken[0].1, b"new");
+        assert_eq!(taken[0].1, StoredValue::inline(b"new".to_vec()));
         assert_eq!(taken[0].3, 200);
     }
 
@@ -3068,30 +3279,69 @@ mod tests {
         store.upsert_page_with_wal_records(
             0,
             vec![
-                (b"k0".to_vec(), b"old".to_vec(), OpType::Insert, 100),
-                (b"k1".to_vec(), b"v1".to_vec(), OpType::Insert, 110),
+                (
+                    b"k0".to_vec(),
+                    StoredValue::inline(b"old".to_vec()),
+                    OpType::Insert,
+                    100,
+                ),
+                (
+                    b"k1".to_vec(),
+                    StoredValue::inline(b"v1".to_vec()),
+                    OpType::Insert,
+                    110,
+                ),
             ],
             100,
         );
         store.upsert_page_with_wal_records(
             0,
             vec![
-                (b"k0".to_vec(), b"new".to_vec(), OpType::Insert, 200),
-                (b"k2".to_vec(), b"v2".to_vec(), OpType::Insert, 210),
+                (
+                    b"k0".to_vec(),
+                    StoredValue::inline(b"new".to_vec()),
+                    OpType::Insert,
+                    200,
+                ),
+                (
+                    b"k2".to_vec(),
+                    StoredValue::inline(b"v2".to_vec()),
+                    OpType::Insert,
+                    210,
+                ),
             ],
             100,
         );
 
         let replay = store.take_active_page(0).expect("active page should exist");
-        let replayed: Vec<(Vec<u8>, Vec<u8>, OpType, u64)> =
-            replay.unique_records_newest_first(b"");
+        let replayed = replay.unique_records_newest_first(b"");
 
         assert_eq!(store.generation_stats().active_pages, 0);
         assert_eq!(replayed.len(), 3);
-        assert!(replayed.contains(&(b"k0".to_vec(), b"new".to_vec(), OpType::Insert, 200)));
-        assert!(replayed.contains(&(b"k1".to_vec(), b"v1".to_vec(), OpType::Insert, 110)));
-        assert!(replayed.contains(&(b"k2".to_vec(), b"v2".to_vec(), OpType::Insert, 210)));
-        assert!(!replayed.contains(&(b"k0".to_vec(), b"old".to_vec(), OpType::Insert, 100)));
+        assert!(replayed.contains(&(
+            b"k0".to_vec(),
+            StoredValue::inline(b"new".to_vec()),
+            OpType::Insert,
+            200
+        )));
+        assert!(replayed.contains(&(
+            b"k1".to_vec(),
+            StoredValue::inline(b"v1".to_vec()),
+            OpType::Insert,
+            110
+        )));
+        assert!(replayed.contains(&(
+            b"k2".to_vec(),
+            StoredValue::inline(b"v2".to_vec()),
+            OpType::Insert,
+            210
+        )));
+        assert!(!replayed.contains(&(
+            b"k0".to_vec(),
+            StoredValue::inline(b"old".to_vec()),
+            OpType::Insert,
+            100
+        )));
     }
 
     #[test]
@@ -3141,9 +3391,24 @@ mod tests {
         store.upsert_page_with_wal_records(
             0,
             vec![
-                (b"k0".to_vec(), b"v0".to_vec(), OpType::Insert, 100),
-                (b"k1".to_vec(), b"v1".to_vec(), OpType::Insert, 200),
-                (b"k2".to_vec(), b"v2".to_vec(), OpType::Insert, 300),
+                (
+                    b"k0".to_vec(),
+                    StoredValue::inline(b"v0".to_vec()),
+                    OpType::Insert,
+                    100,
+                ),
+                (
+                    b"k1".to_vec(),
+                    StoredValue::inline(b"v1".to_vec()),
+                    OpType::Insert,
+                    200,
+                ),
+                (
+                    b"k2".to_vec(),
+                    StoredValue::inline(b"v2".to_vec()),
+                    OpType::Insert,
+                    300,
+                ),
             ],
             100,
         );
@@ -3178,12 +3443,16 @@ mod tests {
 
         match store.get(0, b"k1").expect("k1 should remain sealed") {
             MemPageResult::Found(value) => assert_eq!(value, b"v1"),
+            MemPageResult::DurableValueRef(_) => panic!("expected inline value"),
             MemPageResult::WalRef { .. } => panic!("expected inline value"),
+            MemPageResult::ValueLogRef { .. } => panic!("expected inline value"),
             MemPageResult::Deleted => panic!("expected k1 value"),
         }
         match store.get(0, b"k2").expect("k2 should remain sealed") {
             MemPageResult::Found(value) => assert_eq!(value, b"v2"),
+            MemPageResult::DurableValueRef(_) => panic!("expected inline value"),
             MemPageResult::WalRef { .. } => panic!("expected inline value"),
+            MemPageResult::ValueLogRef { .. } => panic!("expected inline value"),
             MemPageResult::Deleted => panic!("expected k2 value"),
         }
         assert!(store.get(0, b"k0").is_none(), "flushed key should be gone");
@@ -3274,7 +3543,9 @@ mod tests {
                 .expect("sealed key should remain readable")
             {
                 MemPageResult::Found(found) => assert_eq!(found, value.as_bytes()),
+                MemPageResult::DurableValueRef(_) => panic!("expected inline sealed value"),
                 MemPageResult::WalRef { .. } => panic!("expected inline sealed value"),
+                MemPageResult::ValueLogRef { .. } => panic!("expected inline sealed value"),
                 MemPageResult::Deleted => panic!("expected live sealed value"),
             }
         }
@@ -3284,7 +3555,9 @@ mod tests {
             .expect("newly sealed active page should be readable")
         {
             MemPageResult::Found(found) => assert_eq!(found, b"live"),
+            MemPageResult::DurableValueRef(_) => panic!("expected inline active value"),
             MemPageResult::WalRef { .. } => panic!("expected inline active value"),
+            MemPageResult::ValueLogRef { .. } => panic!("expected inline active value"),
             MemPageResult::Deleted => panic!("expected live active value"),
         }
     }
@@ -3295,7 +3568,12 @@ mod tests {
 
         store.upsert_page_with_wal_records(
             1,
-            vec![(b"sealed".to_vec(), vec![b's'; 256], OpType::Insert, 100)],
+            vec![(
+                b"sealed".to_vec(),
+                inline(vec![b's'; 256]),
+                OpType::Insert,
+                100,
+            )],
             100,
         );
         assert!(store.try_seal_active_generation());
@@ -3304,7 +3582,7 @@ mod tests {
             2,
             vec![(
                 b"active-small".to_vec(),
-                vec![b'a'; 32],
+                inline(vec![b'a'; 32]),
                 OpType::Insert,
                 200,
             )],
@@ -3314,7 +3592,7 @@ mod tests {
             3,
             vec![(
                 b"active-large".to_vec(),
-                vec![b'b'; 512],
+                inline(vec![b'b'; 512]),
                 OpType::Insert,
                 300,
             )],
@@ -3342,7 +3620,12 @@ mod tests {
 
         store.upsert_page_with_wal_records(
             10,
-            vec![(b"active".to_vec(), b"v".to_vec(), OpType::Insert, 10)],
+            vec![(
+                b"active".to_vec(),
+                inline(b"v".to_vec()),
+                OpType::Insert,
+                10,
+            )],
             10,
         );
 
@@ -3356,7 +3639,12 @@ mod tests {
 
         store.upsert_page_with_wal_records(
             10,
-            vec![(b"active".to_vec(), b"v".to_vec(), OpType::Insert, 10)],
+            vec![(
+                b"active".to_vec(),
+                inline(b"v".to_vec()),
+                OpType::Insert,
+                10,
+            )],
             10,
         );
 
@@ -3377,8 +3665,8 @@ mod tests {
     #[test]
     fn test_page_fragment_prune_shadowed_rebuilds_to_survivor_size() {
         let mut fragment = PageFragment::from_page_records(vec![
-            (b"a".to_vec(), vec![1; 4096], OpType::Insert, 10),
-            (b"b".to_vec(), b"keep".to_vec(), OpType::Insert, 11),
+            (b"a".to_vec(), inline(vec![1; 4096]), OpType::Insert, 10),
+            (b"b".to_vec(), inline(b"keep".to_vec()), OpType::Insert, 11),
         ])
         .expect("fragment should exist");
 

@@ -6,6 +6,7 @@ use dashmap::{DashMap, DashSet};
 use crate::{
     mem_page_store::{MemPageResult, PageFragment, PageRecords},
     nodes::leaf_node::OpType,
+    value_log::{DurableValueRef, StoredValue},
 };
 
 const PACKED_PAGE_HEADER_BYTES: usize = 12;
@@ -33,6 +34,7 @@ struct PackedRecordMeta {
     key_len: u32,
     value_offset: u32,
     value_len: u32,
+    external_value_ref: bool,
     op_type: OpType,
     wal_pos: u64,
 }
@@ -208,7 +210,7 @@ impl PackedSealedGeneration {
     pub(crate) fn replace_page_records(
         &self,
         page_offset: usize,
-        records: Vec<(Vec<u8>, Vec<u8>, OpType, u64)>,
+        records: PageRecords,
         pid_id: u64,
     ) {
         let previous = self.live_page_state(page_offset);
@@ -496,13 +498,15 @@ fn encode_page_records(records: PageRecords) -> Vec<u8> {
             value.len() as u32,
         );
         out[meta_offset + 16] = op_type as u8;
+        out[meta_offset + 17] = matches!(value, StoredValue::DurableRef(_)) as u8;
         write_u64(&mut out[meta_offset + 24..meta_offset + 32], wal_pos);
 
         out[key_base + key_cursor..key_base + key_cursor + key.len()].copy_from_slice(&key);
-        out[value_base + value_cursor..value_base + value_cursor + value.len()]
-            .copy_from_slice(&value);
+        let value_bytes = value.to_physical_bytes();
+        out[value_base + value_cursor..value_base + value_cursor + value_bytes.len()]
+            .copy_from_slice(&value_bytes);
         key_cursor += key.len();
-        value_cursor += value.len();
+        value_cursor += value_bytes.len();
     }
 
     out
@@ -520,7 +524,8 @@ fn decode_page_records(page: &[u8]) -> PageRecords {
         let meta = decode_meta(page, idx);
         out.push((
             meta.key(key_buffer).to_vec(),
-            meta.value(value_buffer).to_vec(),
+            StoredValue::from_physical_bytes(meta.value(value_buffer), meta.external_value_ref)
+                .expect("invalid packed stored value"),
             meta.op_type,
             meta.wal_pos,
         ));
@@ -541,9 +546,14 @@ fn decode_lookup(page: &[u8], key: &[u8]) -> Option<MemPageResult> {
             continue;
         }
         return match meta.op_type {
-            OpType::Insert | OpType::Cache => {
-                Some(MemPageResult::Found(meta.value(value_buffer).to_vec()))
-            }
+            OpType::Insert | OpType::Cache => Some(if meta.external_value_ref {
+                MemPageResult::DurableValueRef(
+                    DurableValueRef::decode(meta.value(value_buffer))
+                        .expect("invalid packed durable value ref"),
+                )
+            } else {
+                MemPageResult::Found(meta.value(value_buffer).to_vec())
+            }),
             OpType::Delete | OpType::Phantom => Some(MemPageResult::Deleted),
         };
     }
@@ -566,6 +576,7 @@ fn decode_meta(page: &[u8], idx: usize) -> PackedRecordMeta {
         key_len: read_u32(&page[meta_offset + 4..meta_offset + 8]),
         value_offset: read_u32(&page[meta_offset + 8..meta_offset + 12]),
         value_len: read_u32(&page[meta_offset + 12..meta_offset + 16]),
+        external_value_ref: page[meta_offset + 17] != 0,
         op_type: decode_op_type(page[meta_offset + 16]),
         wal_pos: read_u64(&page[meta_offset + 24..meta_offset + 32]),
     }
@@ -605,11 +616,15 @@ fn write_u64(dst: &mut [u8], value: u64) {
 mod tests {
     use super::*;
 
+    fn inline(value: impl Into<Vec<u8>>) -> StoredValue {
+        StoredValue::inline(value)
+    }
+
     #[test]
     fn packed_generation_roundtrip_preserves_records() {
         let fragment = PageFragment::from_page_records(vec![
-            (b"k0".to_vec(), b"v0".to_vec(), OpType::Insert, 10),
-            (b"k1".to_vec(), b"v1".to_vec(), OpType::Delete, 20),
+            (b"k0".to_vec(), inline(b"v0".to_vec()), OpType::Insert, 10),
+            (b"k1".to_vec(), inline(b"v1".to_vec()), OpType::Delete, 20),
         ])
         .expect("fragment");
 
@@ -617,7 +632,7 @@ mod tests {
         let snapshot = generation.snapshot_page(11).expect("page snapshot");
         assert_eq!(snapshot.len(), 2);
         assert_eq!(snapshot[0].0, b"k0");
-        assert_eq!(snapshot[0].1, b"v0");
+        assert_eq!(snapshot[0].1, inline(b"v0".to_vec()));
         assert_eq!(snapshot[0].2, OpType::Insert);
         assert_eq!(snapshot[0].3, 10);
         assert_eq!(snapshot[1].0, b"k1");
@@ -627,16 +642,18 @@ mod tests {
     #[test]
     fn packed_generation_point_lookup_matches_fragment() {
         let fragment = PageFragment::from_page_records(vec![
-            (b"k0".to_vec(), b"old".to_vec(), OpType::Insert, 10),
-            (b"k0".to_vec(), b"new".to_vec(), OpType::Insert, 11),
-            (b"k1".to_vec(), Vec::new(), OpType::Delete, 12),
+            (b"k0".to_vec(), inline(b"old".to_vec()), OpType::Insert, 10),
+            (b"k0".to_vec(), inline(b"new".to_vec()), OpType::Insert, 11),
+            (b"k1".to_vec(), inline(Vec::new()), OpType::Delete, 12),
         ])
         .expect("fragment");
 
         let generation = PackedSealedGeneration::from_fragments(1, vec![(0, 100, fragment)]);
         match generation.get(0, b"k0").expect("k0") {
             MemPageResult::Found(value) => assert_eq!(value, b"new"),
+            MemPageResult::DurableValueRef(_) => panic!("expected inline value"),
             MemPageResult::WalRef { .. } => panic!("expected inline value"),
+            MemPageResult::ValueLogRef { .. } => panic!("expected inline value"),
             MemPageResult::Deleted => panic!("expected value"),
         }
         assert!(matches!(

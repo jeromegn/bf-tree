@@ -27,6 +27,7 @@ use crate::{
         inner_lock::ReadGuard,
         rw_lock::{RwLockReadGuard, RwLockWriteGuard},
     },
+    value_log::StoredValueRef,
 };
 use core::panic;
 use std::{
@@ -492,13 +493,14 @@ impl<'a> LeafEntryXLocked<'a> {
     pub(crate) fn insert(
         &mut self,
         key: &[u8],
-        value: &[u8],
+        value: StoredValueRef<'_>,
         parent: Option<ReadGuard<'_>>,
         pid_id: u64,
         op_type: OpType,
         storage: &LeafStorage,
         mem_pages: Option<&MemPageStore>,
         page_delta_log: Option<&PageDeltaLog>,
+        durable_value_log: Option<&crate::value_log::ValueLog>,
         sealed_overlay: Option<&SealedOverlayStore>,
         write_load_full_page: &bool,
         cache_only: &bool,
@@ -516,7 +518,7 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 // Root leaf node does not have a corresponding mini-page
                 if parent.is_none() {
-                    let success = self.load_base_page_mut().insert(
+                    let success = self.load_base_page_mut().insert_record_value(
                         key,
                         value,
                         op_type,
@@ -547,7 +549,7 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 let mini_page_size = LeafNode::get_chain_size_hint(
                     key.len(),
-                    value.len(),
+                    value.physical_len(),
                     mini_page_size_classes,
                     *cache_only,
                 );
@@ -566,7 +568,7 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 let mini_page_ref = self.load_cache_page_mut(new_mini_ptr);
                 mini_page_ref.set_owner_pid(pid_id);
-                let insert_success = mini_page_ref.insert(key, value, op_type, 0);
+                let insert_success = mini_page_ref.insert_record_value(key, value, op_type, 0);
                 assert!(insert_success);
                 counter!(InsertCreatedMiniPage);
 
@@ -589,8 +591,12 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 histogram!(HitMiniPage, storage.config.leaf_page_size as u64);
                 let mini_page = unsafe { &mut *ptr };
-                let insert_success =
-                    mini_page.insert(key, value, op_type, storage.config.max_fence_len);
+                let insert_success = mini_page.insert_record_value(
+                    key,
+                    value,
+                    op_type,
+                    storage.config.max_fence_len,
+                );
                 if insert_success {
                     if let Some(timing) = leaf_timing.as_mut() {
                         timing.cache_direct_ns = timing
@@ -625,13 +631,13 @@ impl<'a> LeafEntryXLocked<'a> {
                 // detecting split_flag upon tree traversal
                 if *cache_only && parent.is_none() {
                     let root_page = self.load_cache_page_mut(ptr);
-                    let mut success = root_page.insert(key, value, op_type, 0);
+                    let mut success = root_page.insert_record_value(key, value, op_type, 0);
 
                     // Consolidate first, and then try insert again
                     // We cannot split a root mini-page with a single key
                     if !success {
                         root_page.consolidate_inner(OpType::Insert, None, true, *cache_only, None);
-                        success = root_page.insert(key, value, op_type, 0);
+                        success = root_page.insert_record_value(key, value, op_type, 0);
                         if !success {
                             // There are at least two distinctive INSERT keys in the root, safe for splitting.
                             root_page.set_split_flag();
@@ -659,7 +665,7 @@ impl<'a> LeafEntryXLocked<'a> {
                     assert!(mini_page.next_level.is_null());
                 }
                 histogram!(HitMiniPage, mini_page.meta.node_size as u64);
-                let insert_success = mini_page.insert(key, value, op_type, 0);
+                let insert_success = mini_page.insert_record_value(key, value, op_type, 0);
 
                 if insert_success {
                     counter!(InsertToMiniPageSuccess);
@@ -704,7 +710,7 @@ impl<'a> LeafEntryXLocked<'a> {
 
                         let new_mini_page = self.load_cache_page_mut(new_mini_ptr);
                         new_mini_page.set_owner_pid(pid_id);
-                        let rt = new_mini_page.insert(key, value, op_type, 0);
+                        let rt = new_mini_page.insert_record_value(key, value, op_type, 0);
                         drop(mini_page_guard);
 
                         storage.finish_dealloc_mini_page(h);
@@ -741,7 +747,8 @@ impl<'a> LeafEntryXLocked<'a> {
                             cur_mini_page.consolidate_skip_key(key);
 
                             // Insert the k/v pair
-                            let insert_success = cur_mini_page.insert(key, value, op_type, 0);
+                            let insert_success =
+                                cur_mini_page.insert_record_value(key, value, op_type, 0);
 
                             if insert_success {
                                 counter!(InsertToMiniPageSuccess);
@@ -764,7 +771,7 @@ impl<'a> LeafEntryXLocked<'a> {
                             // Upon reaching here, it is guaranteed that all records are INSERT and there
                             // are at two records with distinctive keys (including the new k/v pair) s.t. upon split and consolidation,
                             // there is at least one record per page.
-                            let record_size = (key.len() + value.len()) as u16;
+                            let record_size = (key.len() + value.physical_len()) as u16;
                             let insert_split_key =
                                 cur_mini_page.get_cache_only_insert_split_key(key, &record_size);
 
@@ -813,13 +820,13 @@ impl<'a> LeafEntryXLocked<'a> {
                                         match cmp {
                                             std::cmp::Ordering::Greater
                                             | std::cmp::Ordering::Equal => {
-                                                let ok =
-                                                    sibling_page.insert(key, value, op_type, 0);
+                                                let ok = sibling_page
+                                                    .insert_record_value(key, value, op_type, 0);
                                                 assert!(ok);
                                             }
                                             std::cmp::Ordering::Less => {
-                                                let ok =
-                                                    cur_mini_page.insert(key, value, op_type, 0);
+                                                let ok = cur_mini_page
+                                                    .insert_record_value(key, value, op_type, 0);
                                                 assert!(ok);
                                             }
                                         }
@@ -865,6 +872,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 pid_id,
                                 mem_pages,
                                 page_delta_log,
+                                durable_value_log,
                                 sealed_overlay,
                                 restart_metrics,
                             )?;
@@ -969,6 +977,7 @@ impl<'a> LeafEntryXLocked<'a> {
         old_pid_id: u64,
         mem_pages: Option<&MemPageStore>,
         page_delta_log: Option<&PageDeltaLog>,
+        durable_value_log: Option<&crate::value_log::ValueLog>,
         sealed_overlay: Option<&SealedOverlayStore>,
         restart_metrics: Option<&WalMetrics>,
     ) -> Result<(), TreeError> {
@@ -980,6 +989,7 @@ impl<'a> LeafEntryXLocked<'a> {
             old_pid_id,
             mem_pages,
             page_delta_log,
+            durable_value_log,
             sealed_overlay,
             restart_metrics,
         )?;
@@ -1091,6 +1101,7 @@ impl<'a> LeafEntryXLocked<'a> {
         old_pid_id: u64,
         mem_pages: Option<&MemPageStore>,
         page_delta_log: Option<&PageDeltaLog>,
+        durable_value_log: Option<&crate::value_log::ValueLog>,
         sealed_overlay: Option<&SealedOverlayStore>,
         restart_metrics: Option<&WalMetrics>,
     ) -> Result<MergeResult, TreeError> {
@@ -1167,17 +1178,40 @@ impl<'a> LeafEntryXLocked<'a> {
                 }
 
                 let key_to_merge = mini_page.get_full_key(kv_meta);
+                let value_ref = mini_page.get_value_ref(kv_meta);
                 let value = mini_page.get_value(kv_meta);
+                let durable_value_ref = value_ref.or_else(|| {
+                    if matches!(op_type, OpType::Insert | OpType::Cache)
+                        && value.len() >= storage.config.page_delta_value_log_threshold
+                    {
+                        durable_value_log.map(|value_log| {
+                            value_log
+                                .append_value(value)
+                                .expect("failed to append durable value during mini-page merge")
+                        })
+                    } else {
+                        None
+                    }
+                });
 
                 let cmp = key_to_merge.cmp(&merge_split_key);
                 match cmp {
                     std::cmp::Ordering::Greater | std::cmp::Ordering::Equal => {
-                        let ok = sibling_node_ref.insert(
-                            &key_to_merge,
-                            value,
-                            op_type,
-                            storage.config.max_fence_len,
-                        );
+                        let ok = if let Some(value_ref) = durable_value_ref {
+                            sibling_node_ref.insert_external_value_ref(
+                                &key_to_merge,
+                                value_ref,
+                                op_type,
+                                storage.config.max_fence_len,
+                            )
+                        } else {
+                            sibling_node_ref.insert(
+                                &key_to_merge,
+                                value,
+                                op_type,
+                                storage.config.max_fence_len,
+                            )
+                        };
 
                         if !ok {
                             let mini_record_num = mini_page.meta.meta_count_without_fence();
@@ -1194,12 +1228,21 @@ impl<'a> LeafEntryXLocked<'a> {
                         assert!(ok);
                     }
                     std::cmp::Ordering::Less => {
-                        let ok = base_ref.insert(
-                            &key_to_merge,
-                            value,
-                            op_type,
-                            storage.config.max_fence_len,
-                        );
+                        let ok = if let Some(value_ref) = durable_value_ref {
+                            base_ref.insert_external_value_ref(
+                                &key_to_merge,
+                                value_ref,
+                                op_type,
+                                storage.config.max_fence_len,
+                            )
+                        } else {
+                            base_ref.insert(
+                                &key_to_merge,
+                                value,
+                                op_type,
+                                storage.config.max_fence_len,
+                            )
+                        };
                         assert!(ok);
                     }
                 }

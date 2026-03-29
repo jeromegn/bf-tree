@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use crate::nodes::leaf_node::OpType;
+use crate::{
+    nodes::leaf_node::OpType,
+    value_log::{DurableValueRef, StoredValue, StoredValueRef},
+};
 
 use super::LogEntryImpl;
 
@@ -63,15 +66,25 @@ pub(crate) fn parse_batch_marker(buffer: &[u8]) -> Option<BatchMarkerKind> {
 
 pub(crate) struct WriteOp<'a> {
     pub(crate) key: &'a [u8],
-    pub(crate) value: &'a [u8],
+    pub(crate) value: StoredValueRef<'a>,
     pub(crate) op_type: OpType,
 }
+
+const WRITE_OP_EXTERNAL_VALUE_REF_FLAG: u8 = 0x01;
 
 impl<'a> WriteOp<'a> {
     pub(crate) fn make_insert(key: &'a [u8], value: &'a [u8]) -> WriteOp<'a> {
         WriteOp {
             key,
-            value,
+            value: StoredValueRef::Inline(value),
+            op_type: OpType::Insert,
+        }
+    }
+
+    pub(crate) fn make_insert_value_ref(key: &'a [u8], value_ref: DurableValueRef) -> WriteOp<'a> {
+        WriteOp {
+            key,
+            value: StoredValueRef::DurableRef(value_ref),
             op_type: OpType::Insert,
         }
     }
@@ -79,19 +92,31 @@ impl<'a> WriteOp<'a> {
     pub(crate) fn make_delete(key: &'a [u8]) -> WriteOp<'a> {
         WriteOp {
             key,
-            value: &[],
+            value: StoredValueRef::Inline(&[]),
             op_type: OpType::Delete,
         }
+    }
+
+    pub(crate) fn is_external_value_ref(&self) -> bool {
+        matches!(self.value, StoredValueRef::DurableRef(_))
+    }
+
+    pub(crate) fn logical_value_len(&self) -> usize {
+        self.value.logical_len()
+    }
+
+    pub(crate) fn to_owned_value(&self) -> StoredValue {
+        self.value.to_owned()
     }
 }
 
 impl<'a> LogEntryImpl<'a> for WriteOp<'a> {
     fn log_size(&self) -> usize {
         // layout:
-        // key_size | value_size | op_type | key | value
+        // key_size | value_size | op_type | flags | key | value_or_ref
         let key_size = self.key.len();
-        let value_size = self.value.len();
-        let op_type_size = std::mem::size_of::<OpType>();
+        let value_size = self.value.physical_len();
+        let op_type_size = std::mem::size_of::<OpType>() + std::mem::size_of::<u8>();
 
         std::mem::size_of::<u16>()
             + std::mem::size_of::<u16>()
@@ -103,24 +128,44 @@ impl<'a> LogEntryImpl<'a> for WriteOp<'a> {
     fn write_to_buffer(&self, buffer: &mut [u8]) {
         debug_assert_eq!(buffer.len(), self.log_size());
         let key_len = self.key.len() as u16;
-        let val_len = self.value.len() as u16;
+        let val_len = self.value.physical_len() as u16;
         let op_u8 = self.op_type as u8;
         buffer[0..2].copy_from_slice(key_len.to_le_bytes().as_ref());
         buffer[2..4].copy_from_slice(val_len.to_le_bytes().as_ref());
         buffer[4] = op_u8;
+        buffer[5] = if self.is_external_value_ref() {
+            WRITE_OP_EXTERNAL_VALUE_REF_FLAG
+        } else {
+            0
+        };
 
-        let key_offset = 5 + self.key.len();
-        buffer[5..key_offset].copy_from_slice(self.key);
-        buffer[key_offset..].copy_from_slice(self.value);
+        let key_offset = 6 + self.key.len();
+        buffer[6..key_offset].copy_from_slice(self.key);
+        match self.value {
+            StoredValueRef::Inline(value) => {
+                buffer[key_offset..].copy_from_slice(value);
+            }
+            StoredValueRef::DurableRef(value_ref) => {
+                buffer[key_offset..].copy_from_slice(&value_ref.encode());
+            }
+        }
     }
 
     fn read_from_buffer(buffer: &'a [u8]) -> WriteOp<'a> {
         let key_size = u16::from_le_bytes(buffer[0..2].try_into().unwrap()) as usize;
         let value_size = u16::from_le_bytes(buffer[2..4].try_into().unwrap()) as usize;
         let op_type = unsafe { std::mem::transmute::<u8, OpType>(buffer[4]) };
-        let key = &buffer[5..5 + key_size];
-        let value = &buffer[5 + key_size..];
+        let flags = buffer[5];
+        let key = &buffer[6..6 + key_size];
+        let value = &buffer[6 + key_size..];
         assert_eq!(value.len(), value_size);
+        let value = if (flags & WRITE_OP_EXTERNAL_VALUE_REF_FLAG) != 0 {
+            let value_ref =
+                DurableValueRef::decode(value).expect("invalid durable value ref in WAL entry");
+            StoredValueRef::DurableRef(value_ref)
+        } else {
+            StoredValueRef::Inline(value)
+        };
         WriteOp {
             key,
             value,

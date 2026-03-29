@@ -5,8 +5,12 @@ use core::panic;
 use std::{alloc::Layout, cmp::Ordering, sync::atomic};
 
 use crate::{
-    circular_buffer::CircularBufferPtr, counter, error::TreeError, range_scan::ScanReturnField,
+    circular_buffer::CircularBufferPtr,
+    counter,
+    error::TreeError,
+    range_scan::ScanReturnField,
     utils::stats::LeafStats,
+    value_log::{DurableValueRef, StoredValueRef, ValueLog},
 };
 
 use super::{node_meta::NodeMeta, FENCE_KEY_CNT};
@@ -53,10 +57,15 @@ const HIGH_FENCE_IDX: usize = 1;
 const OP_TYPE_SHIFT: u16 = 14;
 const KEY_LEN_MASK: u16 = 0x3F_FF; // lower 14 bits on the key_len
 
-// highest bit on the value_len;
-const REF_BIT_MASK: u16 = 0x80_00;
-// third highest bit on the value_len;
-const VALUE_LEN_MASK: u16 = 0x7F_FF; // lower 15 bits on the value_len;
+// highest bit on the value_len word tracks whether the record was referenced
+// since the last cold-cache copy. This is hot/cold state, not a durable ref.
+const HOT_REF_BIT_MASK: u16 = 0x80_00;
+// second highest bit marks that the stored value bytes are an encoded
+// DurableValueRef rather than the inline user value.
+const EXTERNAL_VALUE_REF_BIT_MASK: u16 = 0x40_00;
+// lower 14 bits store the physical bytes carried in the leaf page. This still
+// covers the current MAX_VALUE_LEN (16,332B).
+const VALUE_LEN_MASK: u16 = 0x3F_FF;
 
 pub(crate) fn common_prefix_len(low_fence: &[u8], high_fence: &[u8]) -> u16 {
     let mut prefix_len = 0;
@@ -155,16 +164,31 @@ impl LeafKVMeta {
 
     pub fn mark_as_ref(&self) {
         self.ref_value_len_in_byte
-            .fetch_or(REF_BIT_MASK, atomic::Ordering::Relaxed);
+            .fetch_or(HOT_REF_BIT_MASK, atomic::Ordering::Relaxed);
     }
 
     pub fn clear_ref(&self) {
         self.ref_value_len_in_byte
-            .fetch_and(!REF_BIT_MASK, atomic::Ordering::Relaxed);
+            .fetch_and(!HOT_REF_BIT_MASK, atomic::Ordering::Relaxed);
     }
 
     pub fn is_referenced(&self) -> bool {
-        self.ref_value_len_in_byte.load(atomic::Ordering::Relaxed) & REF_BIT_MASK != 0
+        self.ref_value_len_in_byte.load(atomic::Ordering::Relaxed) & HOT_REF_BIT_MASK != 0
+    }
+
+    pub fn mark_external_value_ref(&self) {
+        self.ref_value_len_in_byte
+            .fetch_or(EXTERNAL_VALUE_REF_BIT_MASK, atomic::Ordering::Relaxed);
+    }
+
+    pub fn clear_external_value_ref(&self) {
+        self.ref_value_len_in_byte
+            .fetch_and(!EXTERNAL_VALUE_REF_BIT_MASK, atomic::Ordering::Relaxed);
+    }
+
+    pub fn has_external_value_ref(&self) -> bool {
+        self.ref_value_len_in_byte.load(atomic::Ordering::Relaxed) & EXTERNAL_VALUE_REF_BIT_MASK
+            != 0
     }
 
     pub fn mark_as_deleted(&mut self) {
@@ -463,6 +487,249 @@ impl LeafNode {
         let val_offset = meta.get_offset() + meta.get_key_len() - self.prefix_len;
         let val_ptr = unsafe { self.data.as_ptr().add(val_offset as usize) };
         unsafe { std::slice::from_raw_parts(val_ptr, meta.value_len() as usize) }
+    }
+
+    pub(crate) fn get_value_ref(&self, meta: &LeafKVMeta) -> Option<DurableValueRef> {
+        if !meta.has_external_value_ref() {
+            return None;
+        }
+        DurableValueRef::decode(self.get_value(meta))
+    }
+
+    pub(crate) fn get_logical_value_len(&self, meta: &LeafKVMeta) -> usize {
+        self.get_value_ref(meta)
+            .map(|value_ref| value_ref.value_len as usize)
+            .unwrap_or(meta.value_len() as usize)
+    }
+
+    pub(crate) fn value_ref_by_key(&self, search_key: &[u8]) -> Option<DurableValueRef> {
+        let pos = self.lower_bound(search_key) as usize;
+        if pos >= self.meta.meta_count_with_fence() as usize {
+            return None;
+        }
+        let meta = self.get_kv_meta(pos);
+        if meta.op_type().is_absent() {
+            return None;
+        }
+        let input_post_key = &search_key[self.prefix_len as usize..];
+        if self.get_remaining_key(meta).cmp(input_post_key) != Ordering::Equal {
+            return None;
+        }
+        self.get_value_ref(meta)
+    }
+
+    pub(crate) fn value_ref_by_pos(&self, pos: u32) -> Option<DurableValueRef> {
+        if pos >= self.meta.meta_count_with_fence() as u32 {
+            return None;
+        }
+        let meta = self.get_kv_meta(pos as usize);
+        if meta.op_type().is_absent() {
+            return None;
+        }
+        self.get_value_ref(meta)
+    }
+
+    fn insert_stored_value(
+        &mut self,
+        key: &[u8],
+        stored_value: &[u8],
+        logical_value_len: u32,
+        external_value_ref: bool,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> bool {
+        debug_assert!(key.len() as u16 >= self.prefix_len);
+        match op_type {
+            OpType::Insert | OpType::Cache => {
+                debug_assert!(!stored_value.is_empty());
+            }
+            OpType::Delete | OpType::Phantom => {}
+        }
+
+        debug_assert!(
+            logical_value_len as usize <= crate::nodes::MAX_VALUE_LEN || external_value_ref,
+            "inline values must respect MAX_VALUE_LEN"
+        );
+
+        let post_fix_len = key.len() as u16 - self.prefix_len;
+        let stored_val_len = stored_value.len() as u16;
+        let kv_len = post_fix_len + stored_val_len;
+
+        let value_count_with_fence = self.meta.meta_count_with_fence();
+
+        let pos = self.lower_bound(key) as usize;
+
+        if pos < value_count_with_fence as usize {
+            let prefix_len = self.prefix_len as usize;
+            let pos_meta = self.get_kv_meta(pos);
+            let pos_key = self.get_remaining_key(pos_meta);
+            let search_key_postfix = &key[prefix_len..];
+            if pos_key.cmp(search_key_postfix) == Ordering::Equal {
+                counter!(LeafInsertDuplicate);
+                if op_type == OpType::Delete {
+                    let pos_meta = self.get_kv_meta_mut(pos);
+                    pos_meta.mark_as_deleted();
+                    pos_meta.clear_external_value_ref();
+                    return true;
+                }
+
+                let pos_value_len = pos_meta.value_len();
+
+                if pos_value_len >= stored_val_len {
+                    unsafe {
+                        let pair_ptr = self.data.as_ptr().add(pos_meta.offset as usize) as *mut u8;
+                        std::ptr::copy_nonoverlapping(
+                            stored_value.as_ptr(),
+                            pair_ptr.add(post_fix_len as usize),
+                            stored_val_len as usize,
+                        );
+                    }
+                    let pos_meta = self.get_kv_meta_mut(pos);
+                    pos_meta.set_value_len(stored_val_len);
+                    pos_meta.set_op_type(op_type);
+                    if external_value_ref {
+                        pos_meta.mark_external_value_ref();
+                    } else {
+                        pos_meta.clear_external_value_ref();
+                    }
+                    return true;
+                }
+
+                if self.meta.remaining_size < kv_len {
+                    return false;
+                }
+                assert!(op_type != OpType::Cache);
+                let offset = self.current_lowest_offset() - kv_len;
+                unsafe {
+                    let pair_ptr = self.data.as_ptr().add(offset as usize) as *mut u8;
+
+                    let pos_meta = self.get_kv_meta_mut(pos);
+                    pos_meta.set_value_len(stored_val_len);
+                    pos_meta.set_op_type(op_type);
+                    pos_meta.offset = offset;
+                    if external_value_ref {
+                        pos_meta.mark_external_value_ref();
+                    } else {
+                        pos_meta.clear_external_value_ref();
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        key[self.prefix_len as usize..].as_ptr(),
+                        pair_ptr,
+                        post_fix_len as usize,
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        stored_value.as_ptr(),
+                        pair_ptr.add(post_fix_len as usize),
+                        stored_val_len as usize,
+                    );
+                }
+                self.meta.remaining_size -= kv_len;
+                return true;
+            }
+        }
+
+        if op_type == OpType::Delete && self.is_base_page() {
+            return true;
+        }
+
+        if self.full_with_fences(
+            kv_len + std::mem::size_of::<LeafKVMeta>() as u16,
+            max_fence_len,
+        ) {
+            return false;
+        }
+
+        counter!(LeafInsertNew);
+
+        let offset = self.current_lowest_offset() - kv_len;
+        let meta =
+            LeafKVMeta::make_prefixed_meta(offset, stored_val_len, key, self.prefix_len, op_type);
+        if external_value_ref {
+            meta.mark_external_value_ref();
+        }
+        unsafe {
+            let metas_size = std::mem::size_of::<LeafKVMeta>()
+                * (self.meta.meta_count_with_fence() - pos as u16) as usize;
+            let src_ptr = self
+                .data
+                .as_ptr()
+                .add(pos * std::mem::size_of::<LeafKVMeta>());
+            let dest_ptr = self
+                .data
+                .as_mut_ptr()
+                .add((pos + 1) * std::mem::size_of::<LeafKVMeta>());
+            std::ptr::copy(src_ptr, dest_ptr, metas_size);
+
+            self.write_initial_kv_meta(pos, meta);
+
+            let pair_ptr = self.data.as_mut_ptr().add(offset as usize);
+            std::ptr::copy_nonoverlapping(
+                key[self.prefix_len as usize..].as_ptr(),
+                pair_ptr,
+                post_fix_len as usize,
+            );
+            std::ptr::copy_nonoverlapping(
+                stored_value.as_ptr(),
+                pair_ptr.add(post_fix_len as usize),
+                stored_val_len as usize,
+            );
+        }
+        self.meta.remaining_size -= kv_len + std::mem::size_of::<LeafKVMeta>() as u16;
+        self.meta.increment_value_count();
+        true
+    }
+
+    pub(crate) fn insert_external_value_ref(
+        &mut self,
+        key: &[u8],
+        value_ref: DurableValueRef,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> bool {
+        let encoded = value_ref.encode();
+        self.insert_stored_value(
+            key,
+            &encoded,
+            value_ref.value_len,
+            true,
+            op_type,
+            max_fence_len,
+        )
+    }
+
+    pub(crate) fn insert_record_value(
+        &mut self,
+        key: &[u8],
+        value: StoredValueRef<'_>,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> bool {
+        match value {
+            StoredValueRef::Inline(value) => self.insert(key, value, op_type, max_fence_len),
+            StoredValueRef::DurableRef(value_ref) => {
+                self.insert_external_value_ref(key, value_ref, op_type, max_fence_len)
+            }
+        }
+    }
+
+    fn clone_record_into(
+        &mut self,
+        key: &[u8],
+        source_node: &LeafNode,
+        source_meta: &LeafKVMeta,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> bool {
+        if let Some(value_ref) = source_node.get_value_ref(source_meta) {
+            self.insert_external_value_ref(key, value_ref, op_type, max_fence_len)
+        } else {
+            self.insert(
+                key,
+                source_node.get_value(source_meta),
+                op_type,
+                max_fence_len,
+            )
+        }
     }
 
     /// A good split key has two properties:
@@ -1086,136 +1353,14 @@ impl LeafNode {
         op_type: OpType,
         max_fence_len: usize,
     ) -> bool {
-        debug_assert!(key.len() as u16 >= self.prefix_len);
-        match op_type {
-            OpType::Insert | OpType::Cache => {
-                debug_assert!(!value.is_empty());
-            }
-            OpType::Delete | OpType::Phantom => {}
-        }
-
-        let post_fix_len = key.len() as u16 - self.prefix_len;
-        let val_len = value.len() as u16;
-        let kv_len = post_fix_len + val_len;
-
-        let value_count_with_fence = self.meta.meta_count_with_fence();
-
-        let pos = self.lower_bound(key) as usize;
-
-        if pos < value_count_with_fence as usize {
-            let prefix_len = self.prefix_len as usize;
-            let pos_meta = self.get_kv_meta(pos);
-            let pos_key = self.get_remaining_key(pos_meta);
-            let search_key_postfix = &key[prefix_len..];
-            if pos_key.cmp(search_key_postfix) == Ordering::Equal {
-                // The key already exists.
-                counter!(LeafInsertDuplicate);
-                if op_type == OpType::Delete {
-                    let pos_meta = self.get_kv_meta_mut(pos);
-                    pos_meta.mark_as_deleted();
-                    return true;
-                }
-
-                let pos_value = self.get_value(pos_meta);
-                let pos_value_len = pos_value.len() as u16;
-
-                if pos_value_len >= val_len {
-                    // we are lucky, old value is larger than new value. We just overwrite the old value.
-                    unsafe {
-                        let pair_ptr = self.data.as_ptr().add(pos_meta.offset as usize) as *mut u8;
-                        std::ptr::copy_nonoverlapping(
-                            value.as_ptr(),
-                            pair_ptr.add(post_fix_len as usize),
-                            val_len as usize,
-                        );
-                    }
-                    let pos_meta = self.get_kv_meta_mut(pos);
-                    pos_meta.set_value_len(val_len);
-                    pos_meta.set_op_type(op_type);
-                    return true;
-                }
-
-                if self.meta.remaining_size < kv_len {
-                    return false;
-                }
-                assert!(op_type != OpType::Cache);
-                let offset = self.current_lowest_offset() - kv_len;
-                unsafe {
-                    let pair_ptr = self.data.as_ptr().add(offset as usize) as *mut u8;
-
-                    let pos_meta = self.get_kv_meta_mut(pos);
-                    pos_meta.set_value_len(val_len);
-                    pos_meta.set_op_type(op_type);
-                    pos_meta.offset = offset;
-                    std::ptr::copy_nonoverlapping(
-                        key[self.prefix_len as usize..].as_ptr(),
-                        pair_ptr,
-                        post_fix_len as usize,
-                    );
-                    std::ptr::copy_nonoverlapping(
-                        value.as_ptr(),
-                        pair_ptr.add(post_fix_len as usize),
-                        val_len as usize,
-                    );
-                }
-                self.meta.remaining_size -= kv_len;
-                return true;
-            }
-        }
-
-        // The key is not already in the node.
-        // For any in-memory page, skipping delete records here could lead to empty page
-        // which becomes un-evictable.
-        if op_type == OpType::Delete && (self.is_base_page()) {
-            // we are deleting a key that is not in the page.
-            return true;
-        }
-
-        //Check if the node has capacity for the new record with or without fences
-        if self.full_with_fences(
-            kv_len + std::mem::size_of::<LeafKVMeta>() as u16,
+        self.insert_stored_value(
+            key,
+            value,
+            value.len() as u32,
+            false,
+            op_type,
             max_fence_len,
-        ) {
-            return false;
-        }
-
-        counter!(LeafInsertNew);
-
-        let offset = self.current_lowest_offset() - kv_len;
-        let new_meta =
-            LeafKVMeta::make_prefixed_meta(offset, val_len, key, self.prefix_len, op_type);
-
-        unsafe {
-            let metas_size = std::mem::size_of::<LeafKVMeta>()
-                * (self.meta.meta_count_with_fence() - pos as u16) as usize;
-            let src_ptr = self
-                .data
-                .as_ptr()
-                .add(pos * std::mem::size_of::<LeafKVMeta>());
-            let dest_ptr = self
-                .data
-                .as_mut_ptr()
-                .add((pos + 1) * std::mem::size_of::<LeafKVMeta>());
-            std::ptr::copy(src_ptr, dest_ptr, metas_size);
-
-            self.write_initial_kv_meta(pos, new_meta);
-
-            let pair_ptr = self.data.as_mut_ptr().add(offset as usize);
-            std::ptr::copy_nonoverlapping(
-                key[self.prefix_len as usize..].as_ptr(),
-                pair_ptr,
-                post_fix_len as usize,
-            );
-            std::ptr::copy_nonoverlapping(
-                value.as_ptr(),
-                pair_ptr.add(post_fix_len as usize),
-                val_len as usize,
-            );
-        }
-
-        self.meta.remaining_size -= kv_len + std::mem::size_of::<LeafKVMeta>() as u16;
-        self.meta.increment_value_count();
-        true
+        )
     }
 
     /// Base pages are leaf pages without next pointer in non cache-only mode
@@ -1285,8 +1430,7 @@ impl LeafNode {
                 continue;
             }
             let key = self.get_full_key(kv_meta);
-            let value = self.get_value(kv_meta);
-            let insert_rt = sibling.insert(&key, value, OpType::Insert, 0);
+            let insert_rt = sibling.clone_record_into(&key, self, kv_meta, OpType::Insert, 0);
             assert!(insert_rt);
         }
 
@@ -1367,8 +1511,7 @@ impl LeafNode {
                 continue;
             }
             let key = self.get_full_key(kv_meta);
-            let value = self.get_value(kv_meta);
-            let insert_rt = sibling.insert(&key, value, OpType::Insert, 0);
+            let insert_rt = sibling.clone_record_into(&key, self, kv_meta, OpType::Insert, 0);
             assert!(insert_rt);
         }
 
@@ -1414,7 +1557,12 @@ impl LeafNode {
                     let cmp = s_k.cmp(&k);
 
                     if cmp != Ordering::Equal {
-                        pairs.push((k, self.get_value(meta).to_owned(), meta.op_type()));
+                        pairs.push((
+                            k,
+                            self.get_value(meta).to_owned(),
+                            meta.op_type(),
+                            self.get_value_ref(meta),
+                        ));
                     }
                 }
                 None => {
@@ -1422,6 +1570,7 @@ impl LeafNode {
                         self.get_full_key(meta),
                         self.get_value(meta).to_owned(),
                         meta.op_type(),
+                        self.get_value_ref(meta),
                     ));
                 }
             }
@@ -1453,9 +1602,11 @@ impl LeafNode {
             self.set_owner_pid(owner_pid);
         }
 
-        for (key, value, op_type) in pairs {
+        for (key, value, op_type, value_ref) in pairs {
             let rt = if op_type == OpType::Delete {
                 self.insert(&key, &value, OpType::Delete, 0)
+            } else if let Some(value_ref) = value_ref {
+                self.insert_external_value_ref(&key, value_ref, new_optype, 0)
             } else {
                 self.insert(&key, &value, new_optype, 0)
             };
@@ -1472,6 +1623,83 @@ impl LeafNode {
             self.meta.is_cache_only_leaf(),
             None,
         );
+    }
+
+    pub(crate) fn externalize_inline_values(
+        &mut self,
+        threshold: usize,
+        value_log: &ValueLog,
+    ) -> bool {
+        if threshold == usize::MAX {
+            return false;
+        }
+
+        enum StoredValue {
+            Inline(Vec<u8>),
+            Ref(DurableValueRef),
+        }
+
+        let mut records = Vec::new();
+        let mut changed = false;
+
+        for meta in self.meta_iter() {
+            let op_type = meta.op_type();
+            let key = self.get_full_key(meta);
+            let stored_value = if let Some(value_ref) = self.get_value_ref(meta) {
+                StoredValue::Ref(value_ref)
+            } else {
+                let value = self.get_value(meta).to_vec();
+                if matches!(op_type, OpType::Insert | OpType::Cache) && value.len() >= threshold {
+                    changed = true;
+                    StoredValue::Ref(
+                        value_log
+                            .append_value(&value)
+                            .expect("failed to append durable value to value log"),
+                    )
+                } else {
+                    StoredValue::Inline(value)
+                }
+            };
+            records.push((key, stored_value, op_type));
+        }
+
+        if !changed {
+            return false;
+        }
+
+        let has_fence = self.has_fence();
+        let (low_fence, high_fence) = if has_fence {
+            (self.get_low_fence_key(), self.get_high_fence_key())
+        } else {
+            (vec![], vec![])
+        };
+        let node_size = self.meta.node_size;
+        let owner_pid = self.owner_pid();
+        let cache_only = self.meta.is_cache_only_leaf();
+
+        self.initialize(
+            &low_fence,
+            &high_fence,
+            node_size as usize,
+            self.next_level,
+            has_fence,
+            cache_only,
+        );
+        if let Some(owner_pid) = owner_pid {
+            self.set_owner_pid(owner_pid);
+        }
+
+        for (key, stored_value, op_type) in records {
+            let inserted = match stored_value {
+                StoredValue::Inline(value) => self.insert(&key, &value, op_type, 0),
+                StoredValue::Ref(value_ref) => {
+                    self.insert_external_value_ref(&key, value_ref, op_type, 0)
+                }
+            };
+            assert!(inserted);
+        }
+
+        true
     }
 
     /// For mini page only.
@@ -1552,8 +1780,8 @@ impl LeafNode {
                 continue;
             }
 
-            let value = self.get_value(meta);
-            let rt = dst_ref.insert(&self.get_full_key(meta), value, op, 0);
+            let key = self.get_full_key(meta);
+            let rt = dst_ref.clone_record_into(&key, self, meta, op, 0);
             assert!(rt);
         }
     }
@@ -1661,11 +1889,10 @@ impl LeafNode {
             if kv_meta.op_type().is_absent() {
                 return LeafReadResult::Deleted;
             }
-            let val_len = kv_meta.value_len();
+            let val_len = self.get_logical_value_len(kv_meta) as u32;
             let val_ref = self.get_value(kv_meta);
-            debug_assert_eq!(val_len as usize, val_ref.len());
-            out_buffer[..val_len as usize].copy_from_slice(val_ref);
-            LeafReadResult::Found(val_len as u32)
+            out_buffer[..val_ref.len()].copy_from_slice(val_ref);
+            LeafReadResult::Found(val_len)
         }
     }
 
@@ -1806,8 +2033,7 @@ impl LeafNode {
                 // The scan operation want to keep the mini page (why not), but the records are all in cache mode.
                 continue;
             }
-            let c_value = mini_page.get_value(meta);
-            let rt = self.insert(&c_key, c_value, c_type, 0);
+            let rt = self.clone_record_into(&c_key, mini_page, meta, c_type, 0);
             assert!(rt);
         }
 
@@ -1896,8 +2122,8 @@ impl LeafNode {
                 }
 
                 let value = self.get_value(meta);
-                let value_len = meta.value_len() as usize;
-                out_buffer[..value_len].copy_from_slice(value);
+                let value_len = self.get_logical_value_len(meta);
+                out_buffer[..value.len()].copy_from_slice(value);
                 GetScanRecordByPosResult::Found(0, value_len as u32)
             }
             ScanReturnField::Key => {
@@ -1926,10 +2152,10 @@ impl LeafNode {
 
                 let key_len = full_key.len();
                 let value = self.get_value(meta);
-                let value_len = meta.value_len() as usize;
+                let value_len = self.get_logical_value_len(meta);
 
                 out_buffer[..key_len].copy_from_slice(&full_key);
-                out_buffer[key_len..key_len + value_len].copy_from_slice(value);
+                out_buffer[key_len..key_len + value.len()].copy_from_slice(value);
 
                 GetScanRecordByPosResult::Found(key_len as u32, value_len as u32)
             }
@@ -2051,6 +2277,20 @@ mod tests {
 
         meta.clear_ref();
         assert!(!meta.is_referenced());
+    }
+
+    #[test]
+    fn test_mark_external_value_ref_and_clear() {
+        let meta = LeafKVMeta::make_prefixed_meta(10, 12, &[1, 2, 3], 0, OpType::Insert);
+        assert!(!meta.has_external_value_ref());
+
+        meta.mark_external_value_ref();
+        assert!(meta.has_external_value_ref());
+        assert_eq!(meta.value_len(), 12);
+
+        meta.clear_external_value_ref();
+        assert!(!meta.has_external_value_ref());
+        assert_eq!(meta.value_len(), 12);
     }
 
     #[test]

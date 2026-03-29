@@ -9,6 +9,7 @@ use crate::sync::RwLock;
 use crate::{
     mem_page_store::{MemPageResult, PageFragment, PageFragmentPrune, PageRecords},
     nodes::leaf_node::OpType,
+    value_log::ValueLog,
     wal::WriteAheadLog,
 };
 
@@ -142,7 +143,7 @@ struct PageDeltaEntry {
 struct PageDeltaAppendStats {
     pruned_bytes: usize,
     pruned_records: usize,
-    wal_backed_value_bytes: usize,
+    offloaded_value_bytes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,6 +160,8 @@ pub(crate) struct PageDeltaLogStatsSnapshot {
     pub(crate) resident_value_bytes: usize,
     pub(crate) wal_backed_value_bytes: usize,
     pub(crate) wal_backed_fragments: usize,
+    pub(crate) value_log_backed_value_bytes: usize,
+    pub(crate) value_log_backed_fragments: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -187,6 +190,8 @@ impl PageDeltaChain {
         pid_id: u64,
         fragment: PageFragment,
         wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
+        value_log_threshold: usize,
     ) -> PageDeltaAppendStats {
         self.pid_id = pid_id;
         let old_resident_bytes = self.buffered_bytes;
@@ -198,18 +203,18 @@ impl PageDeltaChain {
         if !shadowed_keys.is_empty() {
             pruned = self.prune_shadowed_from_older_fragments(&shadowed_keys);
         }
-        self.wal_back_older_fragments(wal);
+        self.offload_older_fragments(wal, value_log, value_log_threshold);
         self.recompute_buffered_bytes();
         self.recompute_min_wal_pos();
         self.version = self.version.wrapping_add(1);
-        let wal_backed_value_bytes = old_resident_bytes
+        let offloaded_value_bytes = old_resident_bytes
             .saturating_add(incoming_bytes)
             .saturating_sub(pruned.removed_bytes)
             .saturating_sub(self.buffered_bytes);
         PageDeltaAppendStats {
             pruned_bytes: pruned.removed_bytes,
             pruned_records: pruned.removed_records,
-            wal_backed_value_bytes,
+            offloaded_value_bytes,
         }
     }
 
@@ -235,10 +240,14 @@ impl PageDeltaChain {
         None
     }
 
-    fn snapshot_page(&self, wal: Option<&WriteAheadLog>) -> PageRecords {
-        let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
+    fn snapshot_page(
+        &self,
+        wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
+    ) -> PageRecords {
+        let mut merged = BTreeMap::<Vec<u8>, (crate::value_log::StoredValue, OpType, u64)>::new();
         for fragment in self.fragments.as_slice() {
-            for (key, value, op_type, wal_pos) in fragment.materialize_records(wal) {
+            for (key, value, op_type, wal_pos) in fragment.materialize_records(wal, value_log) {
                 merged.insert(key, (value, op_type, wal_pos));
             }
         }
@@ -298,10 +307,12 @@ impl PageDeltaChain {
         pruned
     }
 
-    fn wal_back_older_fragments(&mut self, wal: Option<&WriteAheadLog>) {
-        let Some(wal) = wal else {
-            return;
-        };
+    fn offload_older_fragments(
+        &mut self,
+        wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
+        value_log_threshold: usize,
+    ) {
         if self.fragments.len() <= Self::INLINE_FRAGMENT_WINDOW {
             return;
         }
@@ -313,7 +324,16 @@ impl PageDeltaChain {
             if idx >= inline_start {
                 continue;
             }
-            fragment.ensure_values_wal_backed(wal);
+            if value_log_threshold != usize::MAX && fragment.max_value_len() >= value_log_threshold
+            {
+                if let Some(value_log) = value_log {
+                    fragment.ensure_values_value_log_backed(value_log);
+                    continue;
+                }
+            }
+            if let Some(wal) = wal {
+                fragment.ensure_values_wal_backed(wal);
+            }
         }
     }
 
@@ -361,11 +381,15 @@ impl PageDeltaEntry {
             .get(key)
     }
 
-    fn snapshot_page(&self, wal: Option<&WriteAheadLog>) -> PageRecords {
+    fn snapshot_page(
+        &self,
+        wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
+    ) -> PageRecords {
         self.chain
             .read()
             .expect("page-delta entry poisoned")
-            .snapshot_page(wal)
+            .snapshot_page(wal, value_log)
     }
 
     fn try_acquire_flush(&self) -> bool {
@@ -377,6 +401,7 @@ impl PageDeltaEntry {
     fn snapshot_page_for_flush(
         &self,
         wal: Option<&WriteAheadLog>,
+        value_log: Option<&ValueLog>,
     ) -> Option<(u64, u64, u64, PageRecords)> {
         if !self.flush_inflight.load(Ordering::Acquire) {
             return None;
@@ -386,7 +411,7 @@ impl PageDeltaEntry {
             chain.pid_id,
             chain.version,
             chain.min_wal_pos,
-            chain.snapshot_page(wal),
+            chain.snapshot_page(wal, value_log),
         ))
     }
 
@@ -414,6 +439,8 @@ pub(crate) struct PageDeltaLog {
     pruned_bytes: AtomicU64,
     pruned_records: AtomicU64,
     wal: Option<Arc<WriteAheadLog>>,
+    value_log: Option<Arc<ValueLog>>,
+    value_log_threshold: usize,
 }
 
 impl PageDeltaLog {
@@ -433,12 +460,24 @@ impl PageDeltaLog {
             pruned_bytes: AtomicU64::new(0),
             pruned_records: AtomicU64::new(0),
             wal: None,
+            value_log: None,
+            value_log_threshold: usize::MAX,
         }
     }
 
     pub(crate) fn new_with_wal(wal: Arc<WriteAheadLog>) -> Self {
+        Self::new_with_backing(wal, None, usize::MAX)
+    }
+
+    pub(crate) fn new_with_backing(
+        wal: Arc<WriteAheadLog>,
+        value_log: Option<Arc<ValueLog>>,
+        value_log_threshold: usize,
+    ) -> Self {
         let mut log = Self::new();
         log.wal = Some(wal);
+        log.value_log = value_log;
+        log.value_log_threshold = value_log_threshold;
         log
     }
 
@@ -495,9 +534,16 @@ impl PageDeltaLog {
                     snapshot.wal_backed_value_bytes = snapshot
                         .wal_backed_value_bytes
                         .saturating_add(fragment.wal_backed_value_bytes());
+                    snapshot.value_log_backed_value_bytes = snapshot
+                        .value_log_backed_value_bytes
+                        .saturating_add(fragment.value_log_backed_value_bytes());
                     if fragment.has_wal_backed_values() {
                         snapshot.wal_backed_fragments =
                             snapshot.wal_backed_fragments.saturating_add(1);
+                    }
+                    if fragment.has_value_log_backed_values() {
+                        snapshot.value_log_backed_fragments =
+                            snapshot.value_log_backed_fragments.saturating_add(1);
                     }
                 }
             }
@@ -573,7 +619,7 @@ impl PageDeltaLog {
 
     pub(crate) fn snapshot_page(&self, page_offset: usize) -> Option<PageRecords> {
         self.page_entry(page_offset)
-            .map(|page| page.snapshot_page(self.wal.as_deref()))
+            .map(|page| page.snapshot_page(self.wal.as_deref(), self.value_log.as_deref()))
     }
 
     pub(crate) fn try_acquire_page(&self, page_offset: usize) -> bool {
@@ -586,8 +632,9 @@ impl PageDeltaLog {
         &self,
         page_offset: usize,
     ) -> Option<(u64, u64, u64, PageRecords)> {
-        self.page_entry(page_offset)
-            .and_then(|page| page.snapshot_page_for_flush(self.wal.as_deref()))
+        self.page_entry(page_offset).and_then(|page| {
+            page.snapshot_page_for_flush(self.wal.as_deref(), self.value_log.as_deref())
+        })
     }
 
     pub(crate) fn finish_flush(
@@ -612,7 +659,7 @@ impl PageDeltaLog {
                     if !remaining.is_empty() {
                         let merged = Self::merge_records_prefer_newer(
                             remaining,
-                            chain.snapshot_page(self.wal.as_deref()),
+                            chain.snapshot_page(self.wal.as_deref(), self.value_log.as_deref()),
                         );
                         let old_bytes = chain.buffered_bytes;
                         let current_pid_id = chain.pid_id;
@@ -961,7 +1008,13 @@ impl PageDeltaLog {
     ) {
         let (append_stats, oldest_entry) = {
             let mut chain = entry.chain.write().expect("page-delta entry poisoned");
-            let append_stats = chain.append(pid_id, fragment, self.wal.as_deref());
+            let append_stats = chain.append(
+                pid_id,
+                fragment,
+                self.wal.as_deref(),
+                self.value_log.as_deref(),
+                self.value_log_threshold,
+            );
             let oldest_entry = OldestIndexEntry {
                 min_wal_pos: chain.min_wal_pos,
                 page_offset,
@@ -972,7 +1025,7 @@ impl PageDeltaLog {
         self.total_bytes.fetch_add(bytes, Ordering::Relaxed);
         let removed_resident_bytes = append_stats
             .pruned_bytes
-            .saturating_add(append_stats.wal_backed_value_bytes);
+            .saturating_add(append_stats.offloaded_value_bytes);
         if removed_resident_bytes != 0 {
             self.total_bytes
                 .fetch_sub(removed_resident_bytes, Ordering::Relaxed);
@@ -1014,7 +1067,7 @@ impl PageDeltaLog {
     }
 
     fn merge_records_prefer_newer(older: PageRecords, newer: PageRecords) -> PageRecords {
-        let mut merged = BTreeMap::<Vec<u8>, (Vec<u8>, OpType, u64)>::new();
+        let mut merged = BTreeMap::<Vec<u8>, (crate::value_log::StoredValue, OpType, u64)>::new();
         for (key, value, op_type, wal_pos) in older {
             merged.insert(key, (value, op_type, wal_pos));
         }
@@ -1073,7 +1126,12 @@ mod tests {
     use super::PageDeltaLog;
     use crate::config::WalConfig;
     use crate::nodes::leaf_node::OpType;
+    use crate::value_log::StoredValue;
     use crate::wal::WriteAheadLog;
+
+    fn inline(value: impl Into<Vec<u8>>) -> StoredValue {
+        StoredValue::inline(value)
+    }
 
     #[test]
     fn page_delta_log_get_prefers_newest_fragment() {
@@ -1081,12 +1139,12 @@ mod tests {
         log.append_page_records(
             7,
             7,
-            vec![(b"k".to_vec(), b"old".to_vec(), OpType::Insert, 10)],
+            vec![(b"k".to_vec(), inline(b"old".to_vec()), OpType::Insert, 10)],
         );
         log.append_page_records(
             7,
             7,
-            vec![(b"k".to_vec(), b"new".to_vec(), OpType::Insert, 20)],
+            vec![(b"k".to_vec(), inline(b"new".to_vec()), OpType::Insert, 20)],
         );
 
         let result = log.get(7, b"k").expect("key should be present");
@@ -1107,19 +1165,19 @@ mod tests {
             7,
             7,
             vec![
-                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
-                (b"b".to_vec(), b"old-b".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"old-a".to_vec()), OpType::Insert, 10),
+                (b"b".to_vec(), inline(b"old-b".to_vec()), OpType::Insert, 11),
             ],
         );
         log.append_page_records(
             7,
             7,
-            vec![(b"c".to_vec(), b"new-c".to_vec(), OpType::Insert, 20)],
+            vec![(b"c".to_vec(), inline(b"new-c".to_vec()), OpType::Insert, 20)],
         );
         log.append_page_records(
             7,
             7,
-            vec![(b"d".to_vec(), b"new-d".to_vec(), OpType::Insert, 30)],
+            vec![(b"d".to_vec(), inline(b"new-d".to_vec()), OpType::Insert, 30)],
         );
 
         let stats = log.stats_snapshot();
@@ -1139,10 +1197,83 @@ mod tests {
         for (key, value, _, wal_pos) in page {
             by_key.insert(key, (value, wal_pos));
         }
-        assert_eq!(by_key.get(b"a".as_slice()).unwrap().0, b"old-a".to_vec());
-        assert_eq!(by_key.get(b"b".as_slice()).unwrap().0, b"old-b".to_vec());
-        assert_eq!(by_key.get(b"c".as_slice()).unwrap().0, b"new-c".to_vec());
-        assert_eq!(by_key.get(b"d".as_slice()).unwrap().0, b"new-d".to_vec());
+        assert_eq!(
+            by_key.get(b"a".as_slice()).unwrap().0,
+            inline(b"old-a".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"b".as_slice()).unwrap().0,
+            inline(b"old-b".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"c".as_slice()).unwrap().0,
+            inline(b"new-c".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"d".as_slice()).unwrap().0,
+            inline(b"new-d".to_vec())
+        );
+    }
+
+    #[test]
+    fn page_delta_log_can_read_older_large_values_from_value_log_backed_fragments() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = WriteAheadLog::new(Arc::new(WalConfig::new(dir.path().join("wal"))), None);
+        let value_log =
+            Arc::new(crate::value_log::ValueLog::new(dir.path().join("values.log")).unwrap());
+        let log = PageDeltaLog::new_with_backing(wal, Some(value_log), 64);
+        log.append_page_records(
+            9,
+            9,
+            vec![
+                (b"a".to_vec(), inline(vec![b'x'; 96]), OpType::Insert, 10),
+                (b"b".to_vec(), inline(vec![b'y'; 96]), OpType::Insert, 11),
+            ],
+        );
+        log.append_page_records(
+            9,
+            9,
+            vec![(b"c".to_vec(), inline(b"new-c".to_vec()), OpType::Insert, 20)],
+        );
+        log.append_page_records(
+            9,
+            9,
+            vec![(b"d".to_vec(), inline(b"new-d".to_vec()), OpType::Insert, 30)],
+        );
+
+        let stats = log.stats_snapshot();
+        assert!(stats.value_log_backed_fragments >= 1);
+        assert!(stats.value_log_backed_value_bytes >= 192);
+
+        match log.get(9, b"a").expect("a should still be readable") {
+            crate::mem_page_store::MemPageResult::ValueLogRef { .. } => {}
+            other => panic!(
+                "expected value-log-backed lookup, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        let page = log.snapshot_page(9).expect("page should materialize");
+        let mut by_key = BTreeMap::new();
+        for (key, value, _, wal_pos) in page {
+            by_key.insert(key, (value, wal_pos));
+        }
+        assert_eq!(
+            by_key.get(b"a".as_slice()).unwrap().0,
+            inline(vec![b'x'; 96])
+        );
+        assert_eq!(
+            by_key.get(b"b".as_slice()).unwrap().0,
+            inline(vec![b'y'; 96])
+        );
+        assert_eq!(
+            by_key.get(b"c".as_slice()).unwrap().0,
+            inline(b"new-c".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"d".as_slice()).unwrap().0,
+            inline(b"new-d".to_vec())
+        );
     }
 
     #[test]
@@ -1154,19 +1285,19 @@ mod tests {
             17,
             17,
             vec![
-                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
-                (b"b".to_vec(), b"old-b".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"old-a".to_vec()), OpType::Insert, 10),
+                (b"b".to_vec(), inline(b"old-b".to_vec()), OpType::Insert, 11),
             ],
         );
         log.append_page_records(
             17,
             17,
-            vec![(b"c".to_vec(), b"new-c".to_vec(), OpType::Insert, 20)],
+            vec![(b"c".to_vec(), inline(b"new-c".to_vec()), OpType::Insert, 20)],
         );
         log.append_page_records(
             17,
             17,
-            vec![(b"d".to_vec(), b"new-d".to_vec(), OpType::Insert, 30)],
+            vec![(b"d".to_vec(), inline(b"new-d".to_vec()), OpType::Insert, 30)],
         );
 
         assert!(log.remove_key(17, b"a"));
@@ -1187,8 +1318,13 @@ mod tests {
             13,
             13,
             vec![
-                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
-                (b"b".to_vec(), b"keep-b".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"old-a".to_vec()), OpType::Insert, 10),
+                (
+                    b"b".to_vec(),
+                    inline(b"keep-b".to_vec()),
+                    OpType::Insert,
+                    11,
+                ),
             ],
         );
         let bytes_after_first = log.total_bytes();
@@ -1196,7 +1332,7 @@ mod tests {
         log.append_page_records(
             13,
             13,
-            vec![(b"a".to_vec(), b"new-a".to_vec(), OpType::Insert, 20)],
+            vec![(b"a".to_vec(), inline(b"new-a".to_vec()), OpType::Insert, 20)],
         );
 
         let page = log.snapshot_page(13).expect("page should exist");
@@ -1206,8 +1342,14 @@ mod tests {
         }
 
         assert_eq!(by_key.len(), 2);
-        assert_eq!(by_key.get(b"a".as_slice()).unwrap().0, b"new-a".to_vec());
-        assert_eq!(by_key.get(b"b".as_slice()).unwrap().0, b"keep-b".to_vec());
+        assert_eq!(
+            by_key.get(b"a".as_slice()).unwrap().0,
+            inline(b"new-a".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"b".as_slice()).unwrap().0,
+            inline(b"keep-b".to_vec())
+        );
         assert_eq!(by_key.get(b"a".as_slice()).unwrap().1, 20);
         assert_eq!(by_key.get(b"b".as_slice()).unwrap().1, 11);
 
@@ -1223,8 +1365,8 @@ mod tests {
             11,
             11,
             vec![
-                (b"a".to_vec(), b"1".to_vec(), OpType::Insert, 1),
-                (b"z".to_vec(), b"2".to_vec(), OpType::Insert, 2),
+                (b"a".to_vec(), inline(b"1".to_vec()), OpType::Insert, 1),
+                (b"z".to_vec(), inline(b"2".to_vec()), OpType::Insert, 2),
             ],
         );
 
@@ -1245,8 +1387,8 @@ mod tests {
             7,
             7,
             vec![
-                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
-                (b"b".to_vec(), b"old-b".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"old-a".to_vec()), OpType::Insert, 10),
+                (b"b".to_vec(), inline(b"old-b".to_vec()), OpType::Insert, 11),
             ],
         );
 
@@ -1259,8 +1401,8 @@ mod tests {
             7,
             7,
             vec![
-                (b"a".to_vec(), b"new-a".to_vec(), OpType::Insert, 20),
-                (b"c".to_vec(), b"new-c".to_vec(), OpType::Insert, 21),
+                (b"a".to_vec(), inline(b"new-a".to_vec()), OpType::Insert, 20),
+                (b"c".to_vec(), inline(b"new-c".to_vec()), OpType::Insert, 21),
             ],
         );
 
@@ -1269,8 +1411,8 @@ mod tests {
             version,
             pid_id,
             vec![
-                (b"a".to_vec(), b"old-a".to_vec(), OpType::Insert, 10),
-                (b"b".to_vec(), b"old-b".to_vec(), OpType::Insert, 11),
+                (b"a".to_vec(), inline(b"old-a".to_vec()), OpType::Insert, 10),
+                (b"b".to_vec(), inline(b"old-b".to_vec()), OpType::Insert, 11),
             ],
         );
 
@@ -1281,9 +1423,18 @@ mod tests {
         }
 
         assert_eq!(by_key.len(), 3);
-        assert_eq!(by_key.get(b"a".as_slice()).unwrap().0, b"new-a".to_vec());
-        assert_eq!(by_key.get(b"b".as_slice()).unwrap().0, b"old-b".to_vec());
-        assert_eq!(by_key.get(b"c".as_slice()).unwrap().0, b"new-c".to_vec());
+        assert_eq!(
+            by_key.get(b"a".as_slice()).unwrap().0,
+            inline(b"new-a".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"b".as_slice()).unwrap().0,
+            inline(b"old-b".to_vec())
+        );
+        assert_eq!(
+            by_key.get(b"c".as_slice()).unwrap().0,
+            inline(b"new-c".to_vec())
+        );
     }
 
     #[test]
@@ -1292,7 +1443,7 @@ mod tests {
         log.append_page_records(
             9,
             9,
-            vec![(b"k".to_vec(), b"v".to_vec(), OpType::Insert, 10)],
+            vec![(b"k".to_vec(), inline(b"v".to_vec()), OpType::Insert, 10)],
         );
 
         assert!(log.try_acquire_page(9));
@@ -1305,7 +1456,7 @@ mod tests {
             9,
             version,
             pid_id,
-            vec![(b"k".to_vec(), b"v".to_vec(), OpType::Insert, 10)],
+            vec![(b"k".to_vec(), inline(b"v".to_vec()), OpType::Insert, 10)],
         );
 
         assert!(log.snapshot_page(9).is_none());
@@ -1322,7 +1473,7 @@ mod tests {
                 7,
                 vec![(
                     format!("k{wal_pos}").into_bytes(),
-                    b"v".to_vec(),
+                    inline(b"v".to_vec()),
                     OpType::Insert,
                     wal_pos,
                 )],

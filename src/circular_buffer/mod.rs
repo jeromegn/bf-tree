@@ -8,6 +8,7 @@ use std::{cell::UnsafeCell, marker::PhantomData, sync::TryLockError};
 
 use crate::{
     circular_buffer::freelist::FreeList,
+    nodes::CACHE_LINE_SIZE,
     sync::{
         atomic::{AtomicU8, AtomicUsize, Ordering},
         Mutex, MutexGuard,
@@ -19,7 +20,8 @@ use std::convert::Into;
 
 pub use self::metrics::CircularBufferMetrics;
 
-pub(crate) const CB_ALLOC_META_SIZE: usize = std::mem::size_of::<AllocMeta>();
+const CB_ALLOC_ALIGNMENT: usize = CACHE_LINE_SIZE;
+pub(crate) const CB_ALLOC_META_SIZE: usize = CB_ALLOC_ALIGNMENT;
 
 const BUFFER_ALIGNMENT: usize = 4096;
 
@@ -239,7 +241,7 @@ impl AllocMeta {
     }
 
     fn data_ptr(&self) -> *mut u8 {
-        unsafe { (self as *const Self as *mut u8).add(std::mem::size_of::<Self>()) }
+        unsafe { (self as *const Self as *mut u8).add(CB_ALLOC_META_SIZE) }
     }
 
     fn state(&self) -> MetaState {
@@ -415,7 +417,7 @@ impl CircularBuffer {
     ) -> Self {
         assert!(capacity.is_power_of_two());
         // It needs to accomodate at least one full page
-        assert!(capacity >= leaf_page_size + std::mem::size_of::<AllocMeta>());
+        assert!(capacity >= leaf_page_size + CB_ALLOC_META_SIZE);
 
         let layout = std::alloc::Layout::from_size_align(capacity, BUFFER_ALIGNMENT).unwrap();
         let ptr = match pre_alloc_ptr {
@@ -512,7 +514,7 @@ impl CircularBuffer {
 
     /// Allocate a piece of memory from the circular buffer, returns a guard that will panic if not used.
     ///
-    /// Ignores alignment, always align to 8
+    /// Returns cache-line-aligned payloads.
     /// Returns None if we have no free space, which caller needs to call [CircularBuffer::evict_one] or [CircularBuffer::evict_n].
     ///
     /// ```
@@ -570,8 +572,8 @@ impl CircularBuffer {
         let logical_remaining = self.capacity - (states.tail_addr() - states.head_addr()); // Total amount of un-used memory
         let physical_remaining = self.capacity - (states.tail_addr & (self.capacity - 1)); // Total amount of contiguous memory starting from the tail
 
-        let aligned_size = align_up(size, CB_ALLOC_META_SIZE);
-        let required = aligned_size + std::mem::size_of::<AllocMeta>();
+        let aligned_size = align_up(size, CB_ALLOC_ALIGNMENT);
+        let required = aligned_size + CB_ALLOC_META_SIZE;
 
         if logical_remaining < required {
             return Err(CircularBufferError::Full);
@@ -596,10 +598,11 @@ impl CircularBuffer {
             let physical_addr = self.logical_to_physical(states.tail_addr);
             physical_addr.cast::<AllocMeta>().write(meta);
         }
-        let return_addr = states.tail_addr + std::mem::size_of::<AllocMeta>();
+        let return_addr = states.tail_addr + CB_ALLOC_META_SIZE;
         states.tail_addr += required;
 
         let ptr = CircularBufferPtr::new(self.logical_to_physical(return_addr));
+        debug_assert_eq!(ptr.as_ptr() as usize % CB_ALLOC_ALIGNMENT, 0);
         Ok(ptr)
     }
 
@@ -919,7 +922,7 @@ impl CircularBuffer {
     }
 
     fn get_meta_from_data_ptr<'a>(data_ptr: *mut u8) -> &'a AllocMeta {
-        debug_assert_eq!(data_ptr as usize % 8, 0);
+        debug_assert_eq!(data_ptr as usize % CB_ALLOC_ALIGNMENT, 0);
         let meta_ptr = unsafe { data_ptr.sub(CB_ALLOC_META_SIZE) } as *mut AllocMeta;
         unsafe { &*meta_ptr }
     }
@@ -1168,6 +1171,7 @@ mod tests {
             let size = mini_page_size[i]; // this size cannot be smaller than mini-page size
             let alloc_ptr = buffer.alloc(size).expect("Allocation failed").ptr;
             assert!(!alloc_ptr.is_null());
+            assert_eq!(alloc_ptr as usize % CACHE_LINE_SIZE, 0);
 
             unsafe {
                 let p = buffer.acquire_exclusive_dealloc_handle(alloc_ptr).unwrap();

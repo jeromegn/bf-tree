@@ -35,6 +35,7 @@ mod metadata;
 mod snapshot;
 mod tree;
 mod utils;
+mod value_log;
 
 #[doc(hidden)]
 pub use bench::WalAppendBench;

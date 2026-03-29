@@ -26,6 +26,7 @@ use crate::{
     sync::atomic::{AtomicBool, AtomicU64},
     tree::eviction_callback,
     utils::{inner_lock::ReadGuard, BfsVisitor, NodeInfo},
+    value_log::ValueLog,
     wal::{LogEntry, LogEntryImpl, WriteAheadLog},
     BfTree, Config, StorageBackend, WalReader,
 };
@@ -91,9 +92,14 @@ impl BfTree {
             for entry in seg.entry_iter() {
                 let log_entry = LogEntry::read_from_buffer(entry.1);
                 match log_entry {
-                    LogEntry::Write(op) => {
-                        bf_tree.insert(op.key, op.value);
-                    }
+                    LogEntry::Write(op) => match op.value {
+                        crate::value_log::StoredValueRef::Inline(value) => {
+                            bf_tree.insert(op.key, value);
+                        }
+                        crate::value_log::StoredValueRef::DurableRef(_) => {
+                            panic!("snapshot recovery does not support durable WAL value refs")
+                        }
+                    },
                     LogEntry::Split(_op) => {
                         todo!("implement split op in wal!")
                     }
@@ -211,6 +217,34 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
+        let page_delta_value_log =
+            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("page mode WAL must exist")
+                            .dir_path()
+                            .join("page_delta_values.log"),
+                    )
+                    .expect("failed to initialize page-delta value log"),
+                ))
+            } else {
+                None
+            };
+        let durable_value_log =
+            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("durable value log requires WAL")
+                            .dir_path()
+                            .join("values.log"),
+                    )
+                    .expect("failed to initialize durable value log"),
+                ))
+            } else {
+                None
+            };
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
@@ -218,7 +252,11 @@ impl BfTree {
             None
         };
         let page_delta_log = if use_page_delta_log {
-            Some(crate::page_delta_log::PageDeltaLog::new())
+            Some(crate::page_delta_log::PageDeltaLog::new_with_backing(
+                wal.as_ref().expect("page mode WAL must exist").clone(),
+                page_delta_value_log.clone(),
+                config.page_delta_value_log_threshold,
+            ))
         } else {
             None
         };
@@ -240,6 +278,8 @@ impl BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
+            page_delta_value_log,
+            durable_value_log,
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
@@ -379,6 +419,34 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
+        let page_delta_value_log =
+            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("page mode WAL must exist")
+                            .dir_path()
+                            .join("page_delta_values.log"),
+                    )
+                    .expect("failed to initialize page-delta value log"),
+                ))
+            } else {
+                None
+            };
+        let durable_value_log =
+            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
+                Some(Arc::new(
+                    ValueLog::new(
+                        wal.as_ref()
+                            .expect("durable value log requires WAL")
+                            .dir_path()
+                            .join("values.log"),
+                    )
+                    .expect("failed to initialize durable value log"),
+                ))
+            } else {
+                None
+            };
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
@@ -400,7 +468,11 @@ impl BfTree {
         let point_overlay_materialize_cursor =
             AtomicU64::new(wal.as_ref().map(|wal| wal.current_wal_pos()).unwrap_or(0));
         let page_delta_log = if use_page_delta_log {
-            Some(crate::page_delta_log::PageDeltaLog::new())
+            Some(crate::page_delta_log::PageDeltaLog::new_with_backing(
+                wal.as_ref().expect("page mode WAL must exist").clone(),
+                page_delta_value_log.clone(),
+                config.page_delta_value_log_threshold,
+            ))
         } else {
             None
         };
@@ -415,6 +487,8 @@ impl BfTree {
             storage,
             root_page_id: AtomicU64::new(raw_root_id),
             wal,
+            page_delta_value_log,
+            durable_value_log,
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,

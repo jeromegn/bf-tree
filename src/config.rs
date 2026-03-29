@@ -57,6 +57,7 @@ pub struct Config {
     pub(crate) seal_mem_page_overlay: bool,
     pub(crate) point_wal_overlay: bool,
     pub(crate) cooperative_checkpoint: bool,
+    pub(crate) page_delta_value_log_threshold: usize,
     pub(crate) slow_insert_trace_threshold_ns: u64,
 }
 
@@ -87,6 +88,7 @@ impl Clone for Config {
             seal_mem_page_overlay: self.seal_mem_page_overlay,
             point_wal_overlay: self.point_wal_overlay,
             cooperative_checkpoint: self.cooperative_checkpoint,
+            page_delta_value_log_threshold: self.page_delta_value_log_threshold,
             slow_insert_trace_threshold_ns: self.slow_insert_trace_threshold_ns,
         }
     }
@@ -162,6 +164,7 @@ impl Default for Config {
             seal_mem_page_overlay: false,
             point_wal_overlay: false,
             cooperative_checkpoint: false,
+            page_delta_value_log_threshold: usize::MAX,
             slow_insert_trace_threshold_ns: 0,
         }
     }
@@ -231,6 +234,7 @@ impl Config {
             seal_mem_page_overlay: false,
             point_wal_overlay: false,
             cooperative_checkpoint: false,
+            page_delta_value_log_threshold: usize::MAX,
             slow_insert_trace_threshold_ns: 0,
         }
     }
@@ -382,6 +386,16 @@ impl Config {
     /// foreground write path. Intended for zero-worker page mode.
     pub fn cooperative_checkpoint(&mut self, enable: bool) -> &mut Self {
         self.cooperative_checkpoint = enable;
+        self
+    }
+
+    /// Default: disabled (`usize::MAX`)
+    ///
+    /// Store older page-delta values at or above this size in the value log once
+    /// they age out of the inline fragment window, and prefer durable value-log
+    /// refs when checkpointing similarly large values into base pages.
+    pub fn page_delta_value_log_threshold(&mut self, threshold: usize) -> &mut Self {
+        self.page_delta_value_log_threshold = threshold.max(1);
         self
     }
 
