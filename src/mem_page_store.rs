@@ -1,12 +1,14 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-
-use dashmap::{DashMap, DashSet};
 
 use crate::{
     nodes::leaf_node::{LeafNode, OpType},
     packed_generation::PackedSealedGeneration,
+    utils::hash::{
+        fx_dash_map, fx_dash_set, rapid_hash_set, rapid_hash_set_with_capacity, FxDashMap,
+        FxDashSet, RapidHashSet,
+    },
     value_log::{DurableValueRef, StoredValue, ValueLog},
     wal::{LogEntryImpl, WriteAheadLog},
 };
@@ -100,6 +102,7 @@ pub(crate) struct PageFragment {
     value_backing: PageFragmentValueBacking,
     buffered_bytes: usize,
     min_wal_pos: u64,
+    max_wal_pos: u64,
 }
 
 impl PageFragment {
@@ -113,13 +116,22 @@ impl PageFragment {
         let mut suffix_bytes = 0usize;
         let mut value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
+        let mut max_wal_pos = 0u64;
         for (key, value, _, wal_pos) in &records {
             suffix_bytes += key.len().saturating_sub(prefix_len);
             value_bytes += value.physical_len();
             min_wal_pos = min_wal_pos.min(*wal_pos);
+            max_wal_pos = max_wal_pos.max(*wal_pos);
         }
 
-        Self::from_records_with_prefix(records, &prefix, suffix_bytes, value_bytes, min_wal_pos)
+        Self::from_records_with_prefix(
+            records,
+            &prefix,
+            suffix_bytes,
+            value_bytes,
+            min_wal_pos,
+            max_wal_pos,
+        )
     }
 
     fn from_records_with_prefix(
@@ -128,6 +140,7 @@ impl PageFragment {
         suffix_len: usize,
         value_bytes: usize,
         min_wal_pos: u64,
+        max_wal_pos: u64,
     ) -> Option<Self> {
         if records.is_empty() {
             return None;
@@ -177,6 +190,7 @@ impl PageFragment {
             value_backing: PageFragmentValueBacking::Inline,
             buffered_bytes: prefix.len() + suffix_len + value_bytes,
             min_wal_pos,
+            max_wal_pos,
         })
     }
 
@@ -258,6 +272,7 @@ impl PageFragment {
             value_backing: PageFragmentValueBacking::Inline,
             buffered_bytes: prefix.len() + suffix_bytes + value_bytes,
             min_wal_pos: wal_pos,
+            max_wal_pos: wal_pos,
         })
     }
 
@@ -271,6 +286,10 @@ impl PageFragment {
 
     pub(crate) fn min_wal_pos(&self) -> u64 {
         self.min_wal_pos
+    }
+
+    pub(crate) fn max_wal_pos(&self) -> u64 {
+        self.max_wal_pos
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -402,14 +421,14 @@ impl PageFragment {
             .collect()
     }
 
-    pub(crate) fn key_set(&self) -> HashSet<Vec<u8>> {
+    pub(crate) fn key_set(&self) -> RapidHashSet<Vec<u8>> {
         self.records
             .iter()
             .map(|record| self.materialize_key(record))
             .collect()
     }
 
-    pub(crate) fn prune_shadowed(&mut self, shadowed: &HashSet<Vec<u8>>) -> PageFragmentPrune {
+    pub(crate) fn prune_shadowed(&mut self, shadowed: &RapidHashSet<Vec<u8>>) -> PageFragmentPrune {
         if shadowed.is_empty() || self.records.is_empty() {
             return PageFragmentPrune::default();
         }
@@ -417,24 +436,26 @@ impl PageFragment {
         let old_bytes = self.buffered_bytes;
         let old_record_count = self.records.len();
         let old_min_wal_pos = self.min_wal_pos;
+        let old_max_wal_pos = self.max_wal_pos;
 
         let prefix = self.prefix().to_vec();
         let inline_values = matches!(self.value_backing, PageFragmentValueBacking::Inline)
             .then_some(self.value_data_offset as usize);
-        let shadowed_suffixes: Option<HashSet<&[u8]>> = shadowed
+        let shadowed_suffixes: Option<RapidHashSet<&[u8]>> = shadowed
             .iter()
             .all(|key| key.starts_with(&prefix))
             .then(|| {
                 shadowed
                     .iter()
                     .map(|key| &key[prefix.len()..])
-                    .collect::<HashSet<&[u8]>>()
+                    .collect::<RapidHashSet<&[u8]>>()
             });
 
         let mut kept_record_count = 0usize;
         let mut kept_suffix_bytes = 0usize;
         let mut kept_value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
+        let mut max_wal_pos = 0u64;
         for record in &self.records {
             let suffix = record.suffix(&self.data, self.prefix_len as usize);
             let is_shadowed = if let Some(shadowed_suffixes) = &shadowed_suffixes {
@@ -449,6 +470,7 @@ impl PageFragment {
             kept_suffix_bytes += suffix.len();
             kept_value_bytes += record.value_len as usize;
             min_wal_pos = min_wal_pos.min(record.wal_pos);
+            max_wal_pos = max_wal_pos.max(record.wal_pos);
         }
 
         if kept_record_count == self.records.len() {
@@ -523,12 +545,19 @@ impl PageFragment {
         } else {
             min_wal_pos
         };
+        self.max_wal_pos = if self.records.is_empty() {
+            0
+        } else {
+            max_wal_pos
+        };
 
         debug_assert!(self.buffered_bytes <= old_bytes);
         if self.records.is_empty() {
             debug_assert!(self.min_wal_pos == u64::MAX);
+            debug_assert!(self.max_wal_pos == 0);
         } else if old_min_wal_pos != u64::MAX {
             debug_assert!(self.min_wal_pos >= old_min_wal_pos);
+            debug_assert!(self.max_wal_pos <= old_max_wal_pos);
         }
 
         PageFragmentPrune {
@@ -549,6 +578,7 @@ impl PageFragment {
         let old_bytes = self.buffered_bytes;
         let old_record_count = self.records.len();
         let old_min_wal_pos = self.min_wal_pos;
+        let old_max_wal_pos = self.max_wal_pos;
         let prefix = self.prefix().to_vec();
         let inline_values = matches!(self.value_backing, PageFragmentValueBacking::Inline)
             .then_some(self.value_data_offset as usize);
@@ -557,6 +587,7 @@ impl PageFragment {
         let mut kept_suffix_bytes = 0usize;
         let mut kept_value_bytes = 0usize;
         let mut min_wal_pos = u64::MAX;
+        let mut max_wal_pos = 0u64;
         let mut removed_any = false;
 
         for record in &self.records {
@@ -569,6 +600,7 @@ impl PageFragment {
             kept_suffix_bytes += suffix.len();
             kept_value_bytes += record.value_len as usize;
             min_wal_pos = min_wal_pos.min(record.wal_pos);
+            max_wal_pos = max_wal_pos.max(record.wal_pos);
         }
 
         if !removed_any {
@@ -638,12 +670,19 @@ impl PageFragment {
         } else {
             min_wal_pos
         };
+        self.max_wal_pos = if self.records.is_empty() {
+            0
+        } else {
+            max_wal_pos
+        };
 
         debug_assert!(self.buffered_bytes <= old_bytes);
         if self.records.is_empty() {
             debug_assert!(self.min_wal_pos == u64::MAX);
+            debug_assert!(self.max_wal_pos == 0);
         } else if old_min_wal_pos != u64::MAX {
             debug_assert!(self.min_wal_pos >= old_min_wal_pos);
+            debug_assert!(self.max_wal_pos <= old_max_wal_pos);
         }
 
         PageFragmentPrune {
@@ -831,7 +870,7 @@ impl ActivePageReplay {
     }
 
     pub(crate) fn unique_records_newest_first(&self, skip_key: &[u8]) -> PageRecords {
-        let mut seen = HashSet::<Vec<u8>>::new();
+        let mut seen = rapid_hash_set();
         if !skip_key.is_empty() {
             seen.insert(skip_key.to_vec());
         }
@@ -1060,17 +1099,17 @@ impl MemPage {
 /// Holds all pending (unflushed) record operations per page.
 /// Deduplicates by key (latest op wins). Sorted for efficient merge.
 struct MemPageGeneration {
-    pages: DashMap<usize, MemPage>,
+    pages: FxDashMap<usize, MemPage>,
     total_bytes: AtomicUsize,
-    flush_candidates: DashSet<usize>,
+    flush_candidates: FxDashSet<usize>,
 }
 
 impl MemPageGeneration {
     fn new() -> Self {
         Self {
-            pages: DashMap::new(),
+            pages: fx_dash_map(),
             total_bytes: AtomicUsize::new(0),
-            flush_candidates: DashSet::new(),
+            flush_candidates: fx_dash_set(),
         }
     }
 
@@ -1130,7 +1169,7 @@ impl MemPageGeneration {
             .collect();
 
         let mut candidates = Vec::with_capacity(popped.len());
-        let mut seen = HashSet::with_capacity(popped.len());
+        let mut seen = rapid_hash_set_with_capacity(popped.len());
         for page_offset in popped {
             if !seen.insert(page_offset) {
                 continue;
@@ -1845,10 +1884,10 @@ impl Drop for MemPageFlushCandidate {
 /// empty generation instead of forcing a foreground pressure flush.
 pub struct MemPageStore {
     generation_gate: RwLock<()>,
-    generations: DashMap<u64, Arc<MemPageGeneration>>,
-    packed_generations: DashMap<u64, Arc<PackedSealedGeneration>>,
+    generations: FxDashMap<u64, Arc<MemPageGeneration>>,
+    packed_generations: FxDashMap<u64, Arc<PackedSealedGeneration>>,
     sealed_generations: Mutex<VecDeque<u64>>,
-    active_flush_counters: DashMap<u64, Arc<AtomicUsize>>,
+    active_flush_counters: FxDashMap<u64, Arc<AtomicUsize>>,
     seal_requested: AtomicBool,
     active_generation: AtomicU64,
     next_generation: AtomicU64,
@@ -1863,14 +1902,14 @@ impl MemPageStore {
     const SEALED_COLLAPSE_MAX_PAGES: usize = 128 * 1024;
 
     pub fn new() -> Self {
-        let generations = DashMap::new();
+        let generations = fx_dash_map();
         generations.insert(0, Arc::new(MemPageGeneration::new()));
-        let active_flush_counters = DashMap::new();
+        let active_flush_counters = fx_dash_map();
         active_flush_counters.insert(0, Arc::new(AtomicUsize::new(0)));
         Self {
             generation_gate: RwLock::new(()),
             generations,
-            packed_generations: DashMap::new(),
+            packed_generations: fx_dash_map(),
             sealed_generations: Mutex::new(VecDeque::new()),
             active_flush_counters,
             seal_requested: AtomicBool::new(false),
@@ -3672,7 +3711,9 @@ mod tests {
 
         let before_data_capacity = fragment.data.capacity();
 
-        let shadowed = HashSet::from([b"a".to_vec()]);
+        let shadowed = rapid_hash_set_with_capacity(1);
+        let mut shadowed = shadowed;
+        shadowed.insert(b"a".to_vec());
         let pruned = fragment.prune_shadowed(&shadowed);
 
         assert_eq!(pruned.removed_records, 1);

@@ -7,6 +7,7 @@ use rand::Rng;
 #[cfg(all(feature = "shuttle", test))]
 use shuttle::rand::Rng;
 
+use byteview::ByteView;
 use cfg_if::cfg_if;
 
 cfg_if! {
@@ -18,6 +19,8 @@ cfg_if! {
 }
 
 use crate::{
+    adaptive_hint::AdaptiveLeafHintCache,
+    blob_cache::{BlobCache, BlobCacheStats},
     check_parent,
     circular_buffer::{CircularBufferMetrics, TombstoneHandle},
     counter,
@@ -29,10 +32,11 @@ use crate::{
         PageRecords,
     },
     mini_page_op::{
-        upgrade_to_full_page, LeafEntryXLocked, LeafInsertPathTiming, LeafOperations, ReadResult,
+        upgrade_to_full_page, LeafEntrySLocked, LeafEntryXLocked, LeafInsertPathTiming,
+        LeafOperations, ReadResult,
     },
     nodes::{
-        leaf_node::{LeafKVMeta, LeafReadResult, MiniPageNextLevel, OpType},
+        leaf_node::{LeafKVMeta, LeafLookupResult, LeafReadResult, MiniPageNextLevel, OpType},
         InnerNode, InnerNodeBuilder, LeafNode, PageID, CACHE_LINE_SIZE, DISK_PAGE_SIZE,
         INNER_NODE_SIZE, MAX_KEY_LEN, MAX_LEAF_PAGE_SIZE, MAX_VALUE_LEN,
     },
@@ -45,7 +49,12 @@ use crate::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
-    utils::{get_rng, inner_lock::ReadGuard, Backoff, BfsVisitor, NodeInfo},
+    utils::{
+        get_rng,
+        hash::{fx_hash_map, rapid_dash_set, FxHashMap, RapidDashSet},
+        inner_lock::ReadGuard,
+        Backoff, BfsVisitor, NodeInfo,
+    },
     value_log::{DurableValueRef, StoredValue, StoredValueRef, ValueLog},
     wal::{BatchMarker, WriteAheadLog, WriteOp},
     Config, StorageBackend,
@@ -65,6 +74,9 @@ const DRAIN_SEVERE_RSS_BYTES: usize = 5 * 1024 * 1024 * 1024;
 const DRAIN_ESCALATE_WAL_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const DRAIN_SEVERE_WAL_BYTES: usize = 6 * 1024 * 1024 * 1024;
 const ACTIVE_REPLAY_RECORD_BUDGET: usize = 128;
+const LEAF_MATERIALIZE_PAGES_PER_PASS: u64 = 32;
+const LEAF_MATERIALIZE_MAX_CHANGES_PER_PASS: usize = 2;
+const LEAF_RECOMPUTE_MIN_PROGRESS_BYTES: u64 = 256 * 1024 * 1024;
 const ALLOCATOR_COLLECT_RSS_BYTES: usize = 1536 * 1024 * 1024;
 const ALLOCATOR_COLLECT_PAGE_BACKLOG: usize = 128 * 1024;
 const ALLOCATOR_COLLECT_MIN_INTERVAL_MS: u64 = 1_000;
@@ -254,6 +266,14 @@ pub struct WalMetrics {
     pub flush_pages: MetricU64,
     pub flush_records: MetricU64,
     pub flush_requeued_records: MetricU64,
+    pub flush_leaf_lock_wait_ns: MetricU64,
+    pub flush_leaf_lock_wait_max_ns: MetricU64,
+    pub flush_leaf_lock_hold_ns: MetricU64,
+    pub flush_leaf_lock_hold_max_ns: MetricU64,
+    pub flush_leaf_batches: MetricU64,
+    pub flush_leaf_records: MetricU64,
+    pub write_visibility_lock_wait_ns: MetricU64,
+    pub write_visibility_lock_wait_max_ns: MetricU64,
     pub traverse_cycle_count: MetricU64,
     pub evict_traverse_restarts: MetricU64,
     pub evict_page_lock_restarts: MetricU64,
@@ -455,6 +475,30 @@ impl WalMetrics {
         let flush_requeued_records = self
             .flush_requeued_records
             .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_lock_wait_ns = self
+            .flush_leaf_lock_wait_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_lock_wait_max_ns = self
+            .flush_leaf_lock_wait_max_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_lock_hold_ns = self
+            .flush_leaf_lock_hold_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_lock_hold_max_ns = self
+            .flush_leaf_lock_hold_max_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_batches = self
+            .flush_leaf_batches
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let flush_leaf_records = self
+            .flush_leaf_records
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_visibility_lock_wait_ns = self
+            .write_visibility_lock_wait_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        let write_visibility_lock_wait_max_ns = self
+            .write_visibility_lock_wait_max_ns
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
         let write_total_ns = self
             .write_total_ns
             .swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -640,7 +684,7 @@ impl WalMetrics {
         );
 
         format!(
-            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/coop/gap/bk={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} ckpt={} avg={:.2}ms{} restarts={} slow(>100us/>1ms)={}/{} worst={}",
+            "writes={} wal_appends={} write(avg/max={:.1}/{:.1}us leaf/evict/coop/gap/bk={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us vis_lock(avg/max)={:.1}/{:.1}us) leaf_detail(ins/cln/rp/tk/ap={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us path rb/b2c/cd/cu/cm={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us) wal(avg/max={:.1}/{:.1}us) delta(records={} avg_apply={:.1}us) evict(cb={} avg={:.2}ms buf/def={:.2}/{:.2}ms lookup/copy={:.2}/{:.2}ms attempts={}/{} pages={}/{:.1}MB dirty={}{} ) deferred(batch/pages/recs)={}/{}/{}{}{} flush(pages/recs/reroute)={}/{}/{} flush_leaf(wait avg/max={:.1}/{:.1}us hold avg/max={:.1}/{:.1}us batches={} recs={}) ckpt={} avg={:.2}ms{} restarts={} slow(>100us/>1ms)={}/{} worst={}",
             inserts_done,
             appends,
             us(avg(write_total_ns, inserts_done)),
@@ -650,6 +694,8 @@ impl WalMetrics {
             us(avg(write_coop_ns, inserts_done)),
             us(avg(write_gap_ns, inserts_done)),
             us(avg(write_backoff_ns, inserts_done)),
+            us(avg(write_visibility_lock_wait_ns, inserts_done)),
+            us(write_visibility_lock_wait_max_ns),
             us(avg(write_leaf_insert_ns, inserts_done)),
             us(avg(write_leaf_cleanup_ns, inserts_done)),
             us(avg(write_leaf_replay_ns, inserts_done)),
@@ -684,6 +730,12 @@ impl WalMetrics {
             flush_pages,
             flush_records,
             flush_requeued_records,
+            us(avg(flush_leaf_lock_wait_ns, flush_leaf_batches)),
+            us(flush_leaf_lock_wait_max_ns),
+            us(avg(flush_leaf_lock_hold_ns, flush_leaf_batches)),
+            us(flush_leaf_lock_hold_max_ns),
+            flush_leaf_batches,
+            flush_leaf_records,
             checkpoints_done,
             ms(avg(checkpoint_ns, checkpoints_done)),
             coop_info,
@@ -707,6 +759,11 @@ fn update_metric_max(metric: &MetricU64, value: u64) {
 
 #[derive(Default)]
 struct WritePathTiming {
+    prepare_value_ns: u64,
+    prepare_value_alloc_ns: u64,
+    prepare_value_write_ns: u64,
+    prepare_value_alloc_size: usize,
+    prepare_value_reused_slot: bool,
     traverse_ns: u64,
     leaf_ns: u64,
     leaf_insert_ns: u64,
@@ -732,6 +789,7 @@ struct WritePathTiming {
     backoff_ns: u64,
     wal_append_ns: u64,
     wal_wait_ns: u64,
+    visibility_read_wait_ns: u64,
     page_lock_wait_ns: u64,
     attempt_gap_ns: u64,
     inner_lock_conflicts: u64,
@@ -925,6 +983,18 @@ enum PointReadHitSource {
     Base,
 }
 
+enum OwnedReadResult {
+    Found(Vec<u8>),
+    Deleted,
+    NotFound,
+}
+
+enum SharedReadResult {
+    Found(ByteView),
+    Deleted,
+    NotFound,
+}
+
 impl PointReadHitCounters {
     fn record(&self, source: PointReadHitSource) {
         match source {
@@ -968,6 +1038,8 @@ pub struct BfTree {
     pub(crate) wal: Option<Arc<WriteAheadLog>>,
     pub(crate) page_delta_value_log: Option<Arc<ValueLog>>,
     pub(crate) durable_value_log: Option<Arc<ValueLog>>,
+    pub(crate) durable_value_read_cache: Option<Arc<BlobCache>>,
+    pub(crate) adaptive_leaf_hints: AdaptiveLeafHintCache,
     pub(crate) commit_visibility_lock: std::sync::RwLock<()>,
     pub mem_pages: Option<MemPageStore>,
     pub(crate) page_delta_log: Option<PageDeltaLog>,
@@ -975,6 +1047,10 @@ pub struct BfTree {
     pub(crate) point_overlay: Option<PointOverlayStore>,
     pub(crate) point_overlay_enabled: AtomicBool,
     pub(crate) point_overlay_materialize_cursor: AtomicU64,
+    pub(crate) leaf_external_value_oldest_pos: AtomicU64,
+    pub(crate) leaf_stabilize_last_wal_bytes: AtomicU64,
+    pub(crate) leaf_materialize_cursor: AtomicU64,
+    pub(crate) leaf_oldest_recompute_last_wal_bytes: AtomicU64,
     pub(crate) config: Arc<Config>,
     pub(crate) write_load_full_page: bool,
     pub(crate) cache_only: bool, // If true, there is no permenant storage layer thus no durability guarantee of any upsert in the tree
@@ -985,11 +1061,14 @@ pub struct BfTree {
     pub(crate) foreground_evict_wait: ForegroundEvictWait,
     pub(crate) foreground_checkpoint_assist_active: AtomicBool,
     pub(crate) cooperative_checkpoint_seq: AtomicU64,
+    pub(crate) maintenance_worker_active: AtomicBool,
+    pub(crate) maintenance_worker_requested: AtomicBool,
+    pub(crate) maintenance_worker_thread: std::sync::Mutex<Option<std::thread::Thread>>,
     /// Tombstone set: keys with pending Deletes that may not yet be
     /// reflected on all base pages (due to change_to_base_loc eviction
     /// + page splits). Checked during reads to prevent stale Inserts
     /// from being returned. Cleared on re-insert (key is alive again).
-    pub(crate) tombstones: dashmap::DashSet<Vec<u8>>,
+    pub(crate) tombstones: RapidDashSet<Vec<u8>>,
     pub(crate) tombstones_maybe_present: AtomicBool,
     pub(crate) point_read_hit_counters: PointReadHitCounters,
     #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
@@ -1020,6 +1099,54 @@ pub enum WriteBatchOp {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WriteBatch {
     ops: Vec<WriteBatchOp>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DurableValueLogVacuumConfig {
+    pub interval: std::time::Duration,
+    pub min_size_bytes: u64,
+    pub min_reclaim_bytes: u64,
+    pub min_reclaim_ratio_percent: u8,
+    pub max_segments_per_wake: usize,
+    pub max_copy_bytes_per_wake: u64,
+    pub copy_bytes_per_second: u64,
+}
+
+#[derive(Debug)]
+pub struct DurableValueLogVacuumHandle;
+
+#[derive(Debug, Clone)]
+pub struct MaintenanceWorkerConfig {
+    pub interval: std::time::Duration,
+    pub max_flush_pages: usize,
+    pub recent_wal_grace_bytes: usize,
+    pub leaf_materialize_interval: Option<std::time::Duration>,
+}
+
+pub struct MaintenanceWorkerHandle {
+    tree: Arc<BfTree>,
+    join: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for MaintenanceWorkerHandle {
+    fn drop(&mut self) {
+        self.tree
+            .maintenance_worker_active
+            .store(false, Ordering::Release);
+        if let Some(thread) = self
+            .tree
+            .maintenance_worker_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+        {
+            thread.unpark();
+        }
+        if let Some(join) = self.join.lock().unwrap().take() {
+            let _ = join.join();
+        }
+    }
 }
 
 impl WriteBatch {
@@ -1153,6 +1280,18 @@ enum FlushSelection {
     SmallestBuffered,
     ActiveLargestBuffered,
     ActiveSmallestBuffered,
+}
+
+impl FlushSelection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OldestWal => "oldest_wal",
+            Self::LargestBuffered => "largest_buffered",
+            Self::SmallestBuffered => "smallest_buffered",
+            Self::ActiveLargestBuffered => "active_largest_buffered",
+            Self::ActiveSmallestBuffered => "active_smallest_buffered",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1562,7 +1701,7 @@ impl BfTree {
                             match op_type {
                                 crate::nodes::leaf_node::OpType::Insert
                                 | crate::nodes::leaf_node::OpType::Cache => {
-                                    tree.insert_stored_no_wal(&key, value.as_ref());
+                                    tree.insert_replayed_stored_no_wal(&key, &value, None);
                                 }
                                 crate::nodes::leaf_node::OpType::Delete
                                 | crate::nodes::leaf_node::OpType::Phantom => {
@@ -1621,6 +1760,8 @@ impl BfTree {
                 wal,
                 page_delta_value_log: None,
                 durable_value_log: None,
+                durable_value_read_cache: None,
+                adaptive_leaf_hints: AdaptiveLeafHintCache::new(),
                 commit_visibility_lock: std::sync::RwLock::new(()),
                 mem_pages: None,
                 page_delta_log: None,
@@ -1628,6 +1769,10 @@ impl BfTree {
                 point_overlay: None,
                 point_overlay_enabled: AtomicBool::new(false),
                 point_overlay_materialize_cursor: AtomicU64::new(0),
+                leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+                leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
+                leaf_materialize_cursor: AtomicU64::new(0),
+                leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
                 cache_only: config.cache_only,
                 write_load_full_page: write_load_full,
                 mini_page_size_classes: Self::create_mem_page_size_classes(
@@ -1644,7 +1789,10 @@ impl BfTree {
                 foreground_evict_wait: ForegroundEvictWait::new(),
                 foreground_checkpoint_assist_active: AtomicBool::new(false),
                 cooperative_checkpoint_seq: AtomicU64::new(0),
-                tombstones: dashmap::DashSet::new(),
+                maintenance_worker_active: AtomicBool::new(false),
+                maintenance_worker_requested: AtomicBool::new(false),
+                maintenance_worker_thread: std::sync::Mutex::new(None),
+                tombstones: rapid_dash_set(),
                 tombstones_maybe_present: AtomicBool::new(false),
                 point_read_hit_counters: PointReadHitCounters::default(),
                 #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
@@ -1660,34 +1808,12 @@ impl BfTree {
 
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
-        let page_delta_value_log =
-            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("page mode WAL must exist")
-                            .dir_path()
-                            .join("page_delta_values.log"),
-                    )
-                    .expect("failed to initialize page-delta value log"),
-                ))
-            } else {
-                None
-            };
-        let durable_value_log =
-            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("durable value log requires WAL")
-                            .dir_path()
-                            .join("values.log"),
-                    )
-                    .expect("failed to initialize durable value log"),
-                ))
-            } else {
-                None
-            };
+        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX)
+            .then(|| Arc::new(ValueLog::new_vfs(leaf_storage.vfs.clone())));
+        let page_delta_value_log = None;
+        let durable_value_read_cache = (config.durable_value_read_cache_bytes > 0
+            && (durable_value_log.is_some() || wal.is_some()))
+        .then(|| Arc::new(BlobCache::new(config.durable_value_read_cache_bytes)));
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             Some(crate::mem_page_store::MemPageStore::new())
         } else {
@@ -1730,6 +1856,8 @@ impl BfTree {
             wal,
             page_delta_value_log,
             durable_value_log,
+            durable_value_read_cache,
+            adaptive_leaf_hints: AdaptiveLeafHintCache::new(),
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
@@ -1737,6 +1865,10 @@ impl BfTree {
             point_overlay,
             point_overlay_enabled,
             point_overlay_materialize_cursor,
+            leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
+            leaf_materialize_cursor: AtomicU64::new(0),
+            leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
             cache_only: config.cache_only,
             write_load_full_page: write_load_full,
             mini_page_size_classes: Self::create_mem_page_size_classes(
@@ -1753,7 +1885,10 @@ impl BfTree {
             foreground_evict_wait: ForegroundEvictWait::new(),
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             cooperative_checkpoint_seq: AtomicU64::new(0),
-            tombstones: dashmap::DashSet::new(),
+            maintenance_worker_active: AtomicBool::new(false),
+            maintenance_worker_requested: AtomicBool::new(false),
+            maintenance_worker_thread: std::sync::Mutex::new(None),
+            tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: PointReadHitCounters::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
@@ -1767,7 +1902,7 @@ impl BfTree {
                 match op_type {
                     crate::nodes::leaf_node::OpType::Insert
                     | crate::nodes::leaf_node::OpType::Cache => {
-                        tree.insert_stored_no_wal(&key, value.as_ref());
+                        tree.insert_replayed_stored_no_wal(&key, &value, None);
                     }
                     crate::nodes::leaf_node::OpType::Delete
                     | crate::nodes::leaf_node::OpType::Phantom => {
@@ -1785,7 +1920,8 @@ impl BfTree {
             }
             // Evict CB -> mem_pages -> flush to disk, leaving CB empty for hot data.
             loop {
-                match tree.evict_from_circular_buffer_with_policy(EvictMemPagesPolicy::AllowOverflow)
+                match tree
+                    .evict_from_circular_buffer_with_policy(EvictMemPagesPolicy::AllowOverflow)
                 {
                     Ok(n) if n > 0 => continue,
                     _ => break,
@@ -1801,6 +1937,150 @@ impl BfTree {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    pub fn spawn_durable_value_log_vacuum(
+        self: &Arc<Self>,
+        _config: DurableValueLogVacuumConfig,
+    ) -> std::io::Result<Option<DurableValueLogVacuumHandle>> {
+        Ok(None)
+    }
+
+    pub fn spawn_maintenance_worker(
+        self: &Arc<Self>,
+        config: MaintenanceWorkerConfig,
+    ) -> std::io::Result<Option<MaintenanceWorkerHandle>> {
+        if config.interval.is_zero() {
+            return Ok(None);
+        }
+        if self
+            .maintenance_worker_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(None);
+        }
+
+        let tree = Arc::clone(self);
+        let worker_tree = Arc::clone(self);
+        let join = std::thread::Builder::new()
+            .name("bf-tree-maintenance".to_string())
+            .spawn(move || {
+                *worker_tree.maintenance_worker_thread.lock().unwrap() =
+                    Some(std::thread::current());
+                let mut last_leaf_materialize = std::time::Instant::now();
+
+                while worker_tree
+                    .maintenance_worker_active
+                    .load(Ordering::Acquire)
+                {
+                    worker_tree.storage.vfs.reserve_bytes(16 * 1024 * 1024);
+                    if let Some(value_log) = worker_tree.durable_value_log.as_ref() {
+                        let _ = value_log.prefill_recent_packed_slots(
+                            1 * 1024 * 1024,
+                            4 * 1024 * 1024,
+                        );
+                    }
+                    let requested = worker_tree
+                        .maintenance_worker_requested
+                        .swap(false, Ordering::AcqRel);
+                    let checkpoint_due = requested || worker_tree.background_checkpoint_needed();
+                    if checkpoint_due {
+                        let checkpoint_start = std::time::Instant::now();
+                        let flushed = worker_tree.checkpoint_flush_only_with_recent_wal_grace(
+                            config.max_flush_pages.max(1),
+                            config.recent_wal_grace_bytes,
+                        );
+                        worker_tree.maybe_log_stall_checkpoint(
+                            "maintenance",
+                            checkpoint_start.elapsed().as_nanos() as u64,
+                            flushed,
+                            config.recent_wal_grace_bytes,
+                            requested,
+                            config.max_flush_pages.max(1),
+                        );
+                    }
+                    if let Some(interval) = config.leaf_materialize_interval {
+                        if last_leaf_materialize.elapsed() >= interval {
+                            let _ = worker_tree.try_materialize_leaf_external_values();
+                            last_leaf_materialize = std::time::Instant::now();
+                        }
+                    }
+                    if !worker_tree
+                        .maintenance_worker_active
+                        .load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    std::thread::park_timeout(config.interval);
+                }
+
+                worker_tree.maintenance_worker_thread.lock().unwrap().take();
+            })?;
+
+        Ok(Some(MaintenanceWorkerHandle {
+            tree,
+            join: std::sync::Mutex::new(Some(join)),
+        }))
+    }
+
+    fn background_maintenance_enabled(&self) -> bool {
+        self.maintenance_worker_active.load(Ordering::Acquire)
+    }
+
+    fn request_background_maintenance(&self) {
+        if !self.background_maintenance_enabled() {
+            return;
+        }
+        self.maintenance_worker_requested
+            .store(true, Ordering::Release);
+        if let Some(thread) = self
+            .maintenance_worker_thread
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+        {
+            thread.unpark();
+        }
+    }
+
+    fn background_checkpoint_needed(&self) -> bool {
+        let Some(wal) = &self.wal else {
+            return false;
+        };
+        if self.mem_pages.is_none()
+            && self.page_delta_log.is_some()
+            && !self.point_overlay_affects_reads()
+            && !self.sealed_overlay_affects_reads()
+        {
+            if let Some(page_delta_log) = &self.page_delta_log {
+                let page_delta_pages = page_delta_log.page_count();
+                let page_delta_bytes = page_delta_log.total_bytes();
+                let tiny_backlog_many_pages = page_delta_pages >= 2_048 && page_delta_bytes <= 4 * 1024 * 1024;
+                if tiny_backlog_many_pages {
+                    return wal.needs_checkpoint()
+                        || wal.used_bytes() >= wal.checkpoint_pressure_severe_start();
+                }
+            }
+        }
+
+        if wal.needs_checkpoint() || wal.used_bytes() >= wal.checkpoint_pressure_start() {
+            return true;
+        }
+        if let Some(mem_pages) = &self.mem_pages {
+            if self.config.mem_pages_max_pages != usize::MAX
+                && mem_pages.page_count() >= self.config.mem_pages_max_pages / 2
+            {
+                return true;
+            }
+            if self.config.mem_pages_max_bytes != usize::MAX
+                && mem_pages.total_bytes() >= self.config.mem_pages_max_bytes / 2
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn externalize_current_leaf_values(&self) {
@@ -1832,6 +2112,716 @@ impl BfTree {
                 PageLocation::Null => {}
             }
         }
+    }
+
+    fn should_materialize_leaf_external_values(&self) -> bool {
+        self.durable_value_log.is_none()
+            && self.config.page_delta_value_log_threshold != usize::MAX
+            && self.wal.is_some()
+    }
+
+    fn stabilize_materialized_leaf_to_base(&self, pid: PageID) -> bool {
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let cache_ptr = match leaf_entry.get_page_location().clone() {
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => ptr,
+            PageLocation::Base(_) | PageLocation::Null => return false,
+        };
+
+        let handle = match self.storage.begin_dealloc_mini_page(cache_ptr) {
+            Ok(handle) => handle,
+            Err(_) => return false,
+        };
+        leaf_entry.change_to_base_loc();
+        self.storage.finish_dealloc_mini_page(handle);
+        true
+    }
+
+    fn initialize_base_leaf_from_records(
+        &self,
+        leaf: &mut LeafNode,
+        low_fence: &[u8],
+        high_fence: &[u8],
+        owner_pid: u64,
+        records: &[(Vec<u8>, Vec<u8>, OpType)],
+    ) -> bool {
+        leaf.initialize(
+            low_fence,
+            high_fence,
+            self.config.leaf_page_size,
+            MiniPageNextLevel::new_null(),
+            true,
+            false,
+        );
+        leaf.set_owner_pid(owner_pid);
+        for (key, value, op_type) in records {
+            if !leaf.insert(key, value, *op_type, self.config.max_fence_len) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find_materialized_base_split_index(
+        &self,
+        low_fence: &[u8],
+        high_fence: &[u8],
+        records: &[(Vec<u8>, Vec<u8>, OpType)],
+    ) -> Option<usize> {
+        if records.len() < 2 {
+            return None;
+        }
+
+        let left_ptr = LeafNode::make_base_page(self.config.leaf_page_size);
+        let right_ptr = LeafNode::make_base_page(self.config.leaf_page_size);
+        let left = unsafe { &mut *left_ptr };
+        let right = unsafe { &mut *right_ptr };
+
+        let mid = records.len() / 2;
+        let mut best = None;
+        for delta in 0..records.len() {
+            let mut candidates = Vec::with_capacity(2);
+            if let Some(idx) = mid.checked_sub(delta) {
+                if idx > 0 && idx < records.len() {
+                    candidates.push(idx);
+                }
+            }
+            let hi = mid + delta;
+            if hi > 0 && hi < records.len() && !candidates.contains(&hi) {
+                candidates.push(hi);
+            }
+
+            for split_idx in candidates {
+                let split_key = &records[split_idx].0;
+                let left_ok = self.initialize_base_leaf_from_records(
+                    left,
+                    low_fence,
+                    split_key,
+                    0,
+                    &records[..split_idx],
+                );
+                if !left_ok {
+                    continue;
+                }
+                let right_ok = self.initialize_base_leaf_from_records(
+                    right,
+                    split_key,
+                    high_fence,
+                    0,
+                    &records[split_idx..],
+                );
+                if right_ok {
+                    best = Some(split_idx);
+                    break;
+                }
+            }
+
+            if best.is_some() {
+                break;
+            }
+        }
+
+        LeafNode::free_base_page(left_ptr);
+        LeafNode::free_base_page(right_ptr);
+        best
+    }
+
+    fn try_split_materialize_base_leaf(&self, pid: PageID) -> bool {
+        let (first_key, low_fence, high_fence, records) = {
+            let mut leaf_entry = self.mapping_table().get(&pid);
+            let PageLocation::Base(offset) = leaf_entry.get_page_location().clone() else {
+                return false;
+            };
+            let leaf = leaf_entry.load_base_page(offset);
+            if !leaf
+                .meta_iter()
+                .any(|meta| leaf.get_value_ref(meta).is_some())
+            {
+                return false;
+            }
+            let Some(first_key) = leaf.meta_iter().next().map(|meta| leaf.get_full_key(meta))
+            else {
+                return false;
+            };
+            (
+                first_key,
+                leaf.get_low_fence_key(),
+                leaf.get_high_fence_key(),
+                self.materialize_leaf_records_resolved(leaf),
+            )
+        };
+
+        let Some(split_idx) =
+            self.find_materialized_base_split_index(&low_fence, &high_fence, &records)
+        else {
+            return false;
+        };
+        let split_key = records[split_idx].0.clone();
+
+        let Ok((route_pid, parent)) = self.traverse_to_leaf(&first_key, true) else {
+            return false;
+        };
+        if route_pid != pid {
+            return false;
+        }
+
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let PageLocation::Base(_offset) = leaf_entry.get_page_location().clone() else {
+            return false;
+        };
+
+        let has_parent = parent.is_some();
+        let (sibling_id, mut sibling_entry) = match parent {
+            Some(parent_guard) => {
+                if parent_guard.check_version().is_err() {
+                    return false;
+                }
+                let mut x_parent = match parent_guard.upgrade() {
+                    Ok(v) => v,
+                    Err(_) => return false,
+                };
+                if !x_parent.as_ref().have_space_for(&split_key) {
+                    x_parent.as_mut().meta.set_split_flag();
+                    return false;
+                }
+
+                let (sibling_id, sibling_entry) = self.alloc_base_page_and_lock();
+                let inserted = x_parent.as_mut().insert(&split_key, sibling_id);
+                if !inserted {
+                    x_parent.as_mut().meta.set_split_flag();
+                    return false;
+                }
+                drop(x_parent);
+                (sibling_id, sibling_entry)
+            }
+            None => self.alloc_base_page_and_lock(),
+        };
+
+        {
+            let current_leaf = leaf_entry.load_base_page_mut();
+            let ok = self.initialize_base_leaf_from_records(
+                current_leaf,
+                &low_fence,
+                &split_key,
+                pid.as_id(),
+                &records[..split_idx],
+            );
+            assert!(ok, "left inline base-page rebuild should fit");
+        }
+        {
+            let sibling_leaf = sibling_entry.load_base_page_mut();
+            let ok = self.initialize_base_leaf_from_records(
+                sibling_leaf,
+                &split_key,
+                &high_fence,
+                sibling_id.as_id(),
+                &records[split_idx..],
+            );
+            assert!(ok, "right inline base-page rebuild should fit");
+        }
+
+        if !has_parent {
+            let mut new_root_builder = InnerNodeBuilder::new();
+            new_root_builder
+                .set_disk_offset(self.storage.alloc_disk_offset(INNER_NODE_SIZE))
+                .set_left_most_page_id(pid)
+                .set_children_is_leaf(true)
+                .add_record(split_key.clone(), sibling_id);
+            let new_root_ptr = new_root_builder.build();
+            self.root_page_id
+                .store(PageID::from_pointer(new_root_ptr).raw(), Ordering::Release);
+        }
+
+        if let Some(ref mem_pages) = self.mem_pages {
+            mem_pages.redistribute(
+                pid.as_id() as usize,
+                sibling_id.as_id() as usize,
+                sibling_id.as_id(),
+                &split_key,
+            );
+        }
+        if let Some(ref page_delta_log) = self.page_delta_log {
+            page_delta_log.redistribute(
+                pid.as_id() as usize,
+                sibling_id.as_id() as usize,
+                sibling_id.as_id(),
+                &split_key,
+            );
+        }
+        if let Some(ref sealed_overlay) = self.sealed_overlay {
+            sealed_overlay.redistribute(
+                pid.as_id() as usize,
+                sibling_id.as_id() as usize,
+                &split_key,
+            );
+        }
+
+        true
+    }
+
+    fn try_split_materialize_hot_leaf(&self, pid: PageID) -> bool {
+        let (first_key, low_fence, high_fence, records) = {
+            let mut leaf_entry = self.mapping_table().get(&pid);
+            let (backing_offset, first_key, records) = match leaf_entry.get_page_location().clone()
+            {
+                PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
+                    let leaf = leaf_entry.load_cache_page(ptr);
+                    if !leaf
+                        .meta_iter()
+                        .any(|meta| leaf.get_value_ref(meta).is_some())
+                    {
+                        return false;
+                    }
+                    let Some(first_key) =
+                        leaf.meta_iter().next().map(|meta| leaf.get_full_key(meta))
+                    else {
+                        return false;
+                    };
+                    (
+                        leaf.next_level.as_offset(),
+                        first_key,
+                        self.materialize_leaf_records_resolved(leaf),
+                    )
+                }
+                _ => return false,
+            };
+            let base_leaf = leaf_entry.load_base_page(backing_offset);
+            (
+                first_key,
+                base_leaf.get_low_fence_key(),
+                base_leaf.get_high_fence_key(),
+                records,
+            )
+        };
+
+        let Some(split_idx) =
+            self.find_materialized_base_split_index(&low_fence, &high_fence, &records)
+        else {
+            return false;
+        };
+        let split_key = records[split_idx].0.clone();
+
+        let Ok((route_pid, parent)) = self.traverse_to_leaf(&first_key, true) else {
+            return false;
+        };
+        if route_pid != pid {
+            return false;
+        }
+
+        let mut leaf_entry = self.mapping_table().get_mut(&pid);
+        let cache_ptr = match leaf_entry.get_page_location().clone() {
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => ptr,
+            _ => return false,
+        };
+        let handle = match self.storage.begin_dealloc_mini_page(cache_ptr) {
+            Ok(handle) => handle,
+            Err(_) => return false,
+        };
+
+        let has_parent = parent.is_some();
+        let result = (|| {
+            let (sibling_id, mut sibling_entry) = match parent {
+                Some(parent_guard) => {
+                    if parent_guard.check_version().is_err() {
+                        return false;
+                    }
+                    let mut x_parent = match parent_guard.upgrade() {
+                        Ok(v) => v,
+                        Err(_) => return false,
+                    };
+                    if !x_parent.as_ref().have_space_for(&split_key) {
+                        x_parent.as_mut().meta.set_split_flag();
+                        return false;
+                    }
+
+                    let (sibling_id, sibling_entry) = self.alloc_base_page_and_lock();
+                    let inserted = x_parent.as_mut().insert(&split_key, sibling_id);
+                    if !inserted {
+                        x_parent.as_mut().meta.set_split_flag();
+                        return false;
+                    }
+                    drop(x_parent);
+                    (sibling_id, sibling_entry)
+                }
+                None => self.alloc_base_page_and_lock(),
+            };
+
+            {
+                let current_leaf = leaf_entry.load_base_page_mut();
+                let ok = self.initialize_base_leaf_from_records(
+                    current_leaf,
+                    &low_fence,
+                    &split_key,
+                    pid.as_id(),
+                    &records[..split_idx],
+                );
+                if !ok {
+                    return false;
+                }
+            }
+            {
+                let sibling_leaf = sibling_entry.load_base_page_mut();
+                let ok = self.initialize_base_leaf_from_records(
+                    sibling_leaf,
+                    &split_key,
+                    &high_fence,
+                    sibling_id.as_id(),
+                    &records[split_idx..],
+                );
+                if !ok {
+                    return false;
+                }
+            }
+
+            leaf_entry.change_to_base_loc();
+
+            if !has_parent {
+                let mut new_root_builder = InnerNodeBuilder::new();
+                new_root_builder
+                    .set_disk_offset(self.storage.alloc_disk_offset(INNER_NODE_SIZE))
+                    .set_left_most_page_id(pid)
+                    .set_children_is_leaf(true)
+                    .add_record(split_key.clone(), sibling_id);
+                let new_root_ptr = new_root_builder.build();
+                self.root_page_id
+                    .store(PageID::from_pointer(new_root_ptr).raw(), Ordering::Release);
+            }
+
+            if let Some(ref mem_pages) = self.mem_pages {
+                mem_pages.redistribute(
+                    pid.as_id() as usize,
+                    sibling_id.as_id() as usize,
+                    sibling_id.as_id(),
+                    &split_key,
+                );
+            }
+            if let Some(ref page_delta_log) = self.page_delta_log {
+                page_delta_log.redistribute(
+                    pid.as_id() as usize,
+                    sibling_id.as_id() as usize,
+                    sibling_id.as_id(),
+                    &split_key,
+                );
+            }
+            if let Some(ref sealed_overlay) = self.sealed_overlay {
+                sealed_overlay.redistribute(
+                    pid.as_id() as usize,
+                    sibling_id.as_id() as usize,
+                    &split_key,
+                );
+            }
+
+            true
+        })();
+
+        self.storage.finish_dealloc_mini_page(handle);
+        result
+    }
+
+    fn recompute_leaf_external_value_oldest_pos(&self) {
+        if !self.should_materialize_leaf_external_values() {
+            self.leaf_external_value_oldest_pos
+                .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+            if let Some(wal) = &self.wal {
+                wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
+            }
+            return;
+        }
+
+        let page_ids: Vec<PageID> = self
+            .mapping_table()
+            .iter()
+            .filter_map(|(_, pid)| pid.is_id().then_some(pid))
+            .collect();
+
+        let mut oldest = u64::MAX;
+        for pid in page_ids {
+            let mut leaf_entry = self.mapping_table().get(&pid);
+            let leaf = match leaf_entry.get_page_location().clone() {
+                PageLocation::Base(offset) => leaf_entry.load_base_page(offset),
+                PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                    leaf_entry.load_cache_page(ptr)
+                }
+                PageLocation::Null => continue,
+            };
+            for meta in leaf.meta_iter() {
+                if let Some(value_ref) = leaf.get_value_ref(meta) {
+                    oldest = oldest.min(value_ref.blob_pos);
+                }
+            }
+
+            if let PageLocation::Mini(ptr) = leaf_entry.get_page_location().clone() {
+                let mini_leaf = leaf_entry.load_cache_page(ptr);
+                let base_leaf = leaf_entry.load_base_page(mini_leaf.next_level.as_offset());
+                for meta in base_leaf.meta_iter() {
+                    if let Some(value_ref) = base_leaf.get_value_ref(meta) {
+                        oldest = oldest.min(value_ref.blob_pos);
+                    }
+                }
+            }
+        }
+
+        self.leaf_external_value_oldest_pos
+            .store(oldest, std::sync::atomic::Ordering::Relaxed);
+        if let Some(wal) = &self.wal {
+            wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
+        }
+    }
+
+    fn maybe_recompute_leaf_external_value_oldest_pos(&self, force: bool) {
+        if force || !self.should_materialize_leaf_external_values() {
+            self.recompute_leaf_external_value_oldest_pos();
+            return;
+        }
+
+        let used_bytes = self
+            .wal_usage()
+            .map(|(used_bytes, _, _)| used_bytes as u64)
+            .unwrap_or(0);
+        let last_bytes = self
+            .leaf_oldest_recompute_last_wal_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if used_bytes >= last_bytes
+            && used_bytes < last_bytes.saturating_add(LEAF_RECOMPUTE_MIN_PROGRESS_BYTES)
+        {
+            return;
+        }
+        if self
+            .leaf_oldest_recompute_last_wal_bytes
+            .compare_exchange(
+                last_bytes,
+                used_bytes,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return;
+        }
+
+        self.recompute_leaf_external_value_oldest_pos();
+    }
+
+    fn materialize_current_leaf_values_with_budget(
+        &self,
+        max_pages_this_pass: u64,
+        max_changes_this_pass: usize,
+        allow_split_rebuild: bool,
+        allow_hot_leaf_rewrites: bool,
+    ) -> usize {
+        if !self.should_materialize_leaf_external_values() {
+            return 0;
+        }
+
+        let high_id = self.mapping_table().peek_next_id();
+        if high_id == 0 {
+            return 0;
+        }
+
+        let mut cursor = self
+            .leaf_materialize_cursor
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cursor >= high_id {
+            cursor = 0;
+        }
+
+        let mut stabilized_pages = 0usize;
+        let mut split_rebuild_attempts = 0usize;
+        let mut split_rebuilds = 0usize;
+        let max_split_rebuild_attempts = if allow_split_rebuild { 1 } else { 0 };
+        let max_split_rebuilds = if allow_split_rebuild { 1 } else { 0 };
+        let mut scanned_pages = 0u64;
+        let max_pages_this_pass = high_id.min(max_pages_this_pass);
+        while scanned_pages < max_pages_this_pass {
+            let pid = PageID::from_id(cursor);
+            cursor += 1;
+            if cursor >= high_id {
+                cursor = 0;
+            }
+            scanned_pages += 1;
+
+            let page_loc = {
+                let leaf_entry = self.mapping_table().get(&pid);
+                leaf_entry.get_page_location().clone()
+            };
+
+            if let PageLocation::Base(_offset) = page_loc {
+                let Some(mut leaf_entry) = self.mapping_table().try_get_mut(&pid) else {
+                    continue;
+                };
+                let changed = {
+                    let leaf = leaf_entry.load_base_page_mut();
+                    leaf.try_materialize_external_value_refs(|value_ref, buffer| {
+                        let len = value_ref.value_len as usize;
+                        buffer.resize(len, 0);
+                        self.read_durable_value_ref(value_ref, buffer)
+                    })
+                };
+                if changed {
+                    stabilized_pages += 1;
+                } else if split_rebuild_attempts < max_split_rebuild_attempts
+                    && split_rebuilds < max_split_rebuilds
+                {
+                    split_rebuild_attempts += 1;
+                    if self.try_split_materialize_base_leaf(pid) {
+                        stabilized_pages += 1;
+                        split_rebuilds += 1;
+                    }
+                }
+                if stabilized_pages >= max_changes_this_pass {
+                    break;
+                }
+                continue;
+            }
+
+            if let PageLocation::Mini(ptr) = page_loc {
+                if !allow_hot_leaf_rewrites {
+                    let Some(mut leaf_entry) = self.mapping_table().try_get_mut(&pid) else {
+                        continue;
+                    };
+                    let changed = {
+                        let base_leaf = leaf_entry.load_base_page_mut();
+                        base_leaf.try_materialize_external_value_refs(|value_ref, buffer| {
+                            let len = value_ref.value_len as usize;
+                            buffer.resize(len, 0);
+                            self.read_durable_value_ref(value_ref, buffer)
+                        })
+                    };
+                    if changed {
+                        stabilized_pages += 1;
+                    }
+                    if stabilized_pages >= max_changes_this_pass {
+                        break;
+                    }
+                    continue;
+                }
+
+                if allow_split_rebuild && self.try_split_materialize_hot_leaf(pid) {
+                    stabilized_pages += 1;
+                    if stabilized_pages >= max_changes_this_pass {
+                        break;
+                    }
+                    continue;
+                }
+
+                let Some(first_key) = ({
+                    let mut leaf_entry = self.mapping_table().get(&pid);
+                    let leaf = leaf_entry.load_cache_page(ptr);
+                    leaf.meta_iter().next().map(|meta| leaf.get_full_key(meta))
+                }) else {
+                    continue;
+                };
+                let Ok((route_pid, Some(parent))) = self.traverse_to_leaf(&first_key, true) else {
+                    continue;
+                };
+                if route_pid != pid {
+                    continue;
+                }
+
+                let Some(mut leaf_entry) = self.mapping_table().try_get_mut(&pid) else {
+                    continue;
+                };
+                let cache_ptr = match leaf_entry.get_page_location().clone() {
+                    PageLocation::Mini(ptr) => ptr,
+                    _ => continue,
+                };
+                let handle = match self.storage.begin_dealloc_mini_page(cache_ptr) {
+                    Ok(handle) => handle,
+                    Err(_) => continue,
+                };
+                let merged = leaf_entry
+                    .try_merge_mini_page(
+                        &handle,
+                        parent,
+                        &self.storage,
+                        pid.as_id(),
+                        self.mem_pages.as_ref(),
+                        self.page_delta_log.as_ref(),
+                        self.durable_value_log.as_deref(),
+                        self.sealed_overlay.as_ref(),
+                        None,
+                    )
+                    .is_ok();
+                if merged {
+                    {
+                        let leaf = leaf_entry.load_base_page_mut();
+                        let _ = leaf.try_materialize_external_value_refs(|value_ref, buffer| {
+                            let len = value_ref.value_len as usize;
+                            buffer.resize(len, 0);
+                            self.read_durable_value_ref(value_ref, buffer)
+                        });
+                    }
+                    leaf_entry.change_to_base_loc();
+                    stabilized_pages += 1;
+                }
+                self.storage.finish_dealloc_mini_page(handle);
+                if stabilized_pages >= max_changes_this_pass {
+                    break;
+                }
+                continue;
+            }
+
+            if !allow_hot_leaf_rewrites {
+                continue;
+            }
+
+            let records = {
+                let mut leaf_entry = self.mapping_table().get(&pid);
+                let leaf = match leaf_entry.get_page_location().clone() {
+                    PageLocation::Base(offset) => leaf_entry.load_base_page(offset),
+                    PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                        leaf_entry.load_cache_page(ptr)
+                    }
+                    PageLocation::Null => continue,
+                };
+                self.materialize_leaf_rewrite_batch(leaf)
+            };
+
+            let Some(mut pending) = records else {
+                continue;
+            };
+            let hinted_pid = PageID::from_id(pid.as_id());
+            let Some(mut leaf_entry) = self.mapping_table().try_get_mut(&hinted_pid) else {
+                continue;
+            };
+            let (inserted, next_pending) = self.apply_records_to_locked_leaf_no_split(
+                &mut leaf_entry,
+                std::mem::take(&mut pending),
+            );
+            if inserted == 0 || !next_pending.is_empty() {
+                drop(leaf_entry);
+                if allow_split_rebuild && self.try_split_materialize_hot_leaf(pid) {
+                    stabilized_pages += 1;
+                    if stabilized_pages >= max_changes_this_pass {
+                        break;
+                    }
+                }
+                continue;
+            }
+            drop(leaf_entry);
+
+            if self.stabilize_materialized_leaf_to_base(pid) {
+                stabilized_pages += 1;
+            }
+            if stabilized_pages >= max_changes_this_pass {
+                break;
+            }
+        }
+
+        self.leaf_materialize_cursor
+            .store(cursor, std::sync::atomic::Ordering::Relaxed);
+        if stabilized_pages > 0 {
+            self.maybe_recompute_leaf_external_value_oldest_pos(false);
+        }
+        stabilized_pages
+    }
+
+    fn materialize_current_leaf_values(&self) -> usize {
+        self.materialize_current_leaf_values_with_budget(
+            LEAF_MATERIALIZE_PAGES_PER_PASS,
+            LEAF_MATERIALIZE_MAX_CHANGES_PER_PASS,
+            true,
+            true,
+        )
     }
 
     /// Returns (used_bytes, capacity, total_bytes_written) of the WAL ring buffer, or None if no WAL.
@@ -1926,6 +2916,12 @@ impl BfTree {
 
     pub fn point_read_hit_stats_and_reset(&self) -> PointReadHitStats {
         self.point_read_hit_counters.take()
+    }
+
+    pub fn durable_value_read_cache_stats_and_reset(&self) -> Option<BlobCacheStats> {
+        self.durable_value_read_cache
+            .as_ref()
+            .map(|cache| cache.stats_and_reset())
     }
 
     fn record_point_read_hit(&self, source: PointReadHitSource) {
@@ -2050,6 +3046,80 @@ impl BfTree {
         }
     }
 
+    fn point_overlay_read_owned(&self, key: &[u8]) -> Option<OwnedReadResult> {
+        let point_overlay = self.point_overlay.as_ref()?;
+        match point_overlay.get(key)? {
+            PointOverlayEntry::WalRef {
+                wal_pos,
+                value_len,
+                op_type,
+            } => match op_type {
+                OpType::Insert | OpType::Cache => {
+                    let wal = self
+                        .wal
+                        .as_ref()
+                        .expect("point overlay with WAL references requires WAL");
+                    let mut value = vec![0u8; value_len as usize];
+                    let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                        wal_pos,
+                        key.len(),
+                        &mut value,
+                        self.durable_value_log.as_deref(),
+                    ) else {
+                        return None;
+                    };
+                    debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
+                    debug_assert_eq!(len, value_len as usize);
+                    value.truncate(len);
+                    Some(OwnedReadResult::Found(value))
+                }
+                OpType::Delete | OpType::Phantom => Some(OwnedReadResult::Deleted),
+            },
+            PointOverlayEntry::Inline { value, op_type } => match op_type {
+                OpType::Insert | OpType::Cache => Some(OwnedReadResult::Found(value)),
+                OpType::Delete | OpType::Phantom => Some(OwnedReadResult::Deleted),
+            },
+        }
+    }
+
+    fn point_overlay_read_shared(&self, key: &[u8]) -> Option<SharedReadResult> {
+        let point_overlay = self.point_overlay.as_ref()?;
+        match point_overlay.get(key)? {
+            PointOverlayEntry::WalRef {
+                wal_pos,
+                value_len,
+                op_type,
+            } => match op_type {
+                OpType::Insert | OpType::Cache => {
+                    let wal = self
+                        .wal
+                        .as_ref()
+                        .expect("point overlay with WAL references requires WAL");
+                    let mut value = vec![0u8; value_len as usize];
+                    let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                        wal_pos,
+                        key.len(),
+                        &mut value,
+                        self.durable_value_log.as_deref(),
+                    ) else {
+                        return None;
+                    };
+                    debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
+                    debug_assert_eq!(len, value_len as usize);
+                    value.truncate(len);
+                    Some(SharedReadResult::Found(ByteView::from(value)))
+                }
+                OpType::Delete | OpType::Phantom => Some(SharedReadResult::Deleted),
+            },
+            PointOverlayEntry::Inline { value, op_type } => match op_type {
+                OpType::Insert | OpType::Cache => {
+                    Some(SharedReadResult::Found(ByteView::from(value.clone())))
+                }
+                OpType::Delete | OpType::Phantom => Some(SharedReadResult::Deleted),
+            },
+        }
+    }
+
     fn sealed_overlay_hashed_read(
         &self,
         key: &[u8],
@@ -2084,6 +3154,68 @@ impl BfTree {
             OpType::Delete | OpType::Phantom => {
                 self.maybe_promote_sealed_overlay_hit(key, &[], lookup.op_type, lookup.wal_pos);
                 Some(LeafReadResult::Deleted)
+            }
+        }
+    }
+
+    fn sealed_overlay_hashed_read_owned(&self, key: &[u8]) -> Option<OwnedReadResult> {
+        let sealed_overlay = self.sealed_overlay.as_ref()?;
+        let lookup = sealed_overlay.get_hashed_wal_ref(key)?;
+        match lookup.op_type {
+            OpType::Insert | OpType::Cache => {
+                let wal = self
+                    .wal
+                    .as_ref()
+                    .expect("sealed overlay WAL references require WAL");
+                let mut value = vec![0u8; lookup.value_len as usize];
+                let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                    lookup.wal_pos,
+                    key.len(),
+                    &mut value,
+                    self.durable_value_log.as_deref(),
+                ) else {
+                    return None;
+                };
+                debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
+                debug_assert_eq!(len, lookup.value_len as usize);
+                value.truncate(len);
+                self.maybe_promote_sealed_overlay_hit(key, &value, wal_op_type, lookup.wal_pos);
+                Some(OwnedReadResult::Found(value))
+            }
+            OpType::Delete | OpType::Phantom => {
+                self.maybe_promote_sealed_overlay_hit(key, &[], lookup.op_type, lookup.wal_pos);
+                Some(OwnedReadResult::Deleted)
+            }
+        }
+    }
+
+    fn sealed_overlay_hashed_read_shared(&self, key: &[u8]) -> Option<SharedReadResult> {
+        let sealed_overlay = self.sealed_overlay.as_ref()?;
+        let lookup = sealed_overlay.get_hashed_wal_ref(key)?;
+        match lookup.op_type {
+            OpType::Insert | OpType::Cache => {
+                let wal = self
+                    .wal
+                    .as_ref()
+                    .expect("sealed overlay WAL references require WAL");
+                let mut value = vec![0u8; lookup.value_len as usize];
+                let Ok((len, wal_op_type)) = wal.read_write_value_at(
+                    lookup.wal_pos,
+                    key.len(),
+                    &mut value,
+                    self.durable_value_log.as_deref(),
+                ) else {
+                    return None;
+                };
+                debug_assert!(matches!(wal_op_type, OpType::Insert | OpType::Cache));
+                debug_assert_eq!(len, lookup.value_len as usize);
+                value.truncate(len);
+                self.maybe_promote_sealed_overlay_hit(key, &value, wal_op_type, lookup.wal_pos);
+                Some(SharedReadResult::Found(ByteView::from(value)))
+            }
+            OpType::Delete | OpType::Phantom => {
+                self.maybe_promote_sealed_overlay_hit(key, &[], lookup.op_type, lookup.wal_pos);
+                Some(SharedReadResult::Deleted)
             }
         }
     }
@@ -2274,6 +3406,44 @@ impl BfTree {
         }
     }
 
+    #[inline]
+    fn maybe_note_adaptive_leaf_hint(&self, key: &[u8], node: PageID, leaf: &LeafNode) {
+        self.adaptive_leaf_hints
+            .note_success_from_leaf(key, node.as_id(), leaf);
+    }
+
+    fn try_adaptive_owned_hint(&self, key: &[u8]) -> Result<Option<OwnedReadResult>, TreeError> {
+        let Some(pid_id) = self.adaptive_leaf_hints.get(key) else {
+            return Ok(None);
+        };
+
+        let node = PageID::from_id(pid_id);
+        let leaf = self.mapping_table().get(&node);
+        match self.read_owned_from_routed_leaf(key, node, None, leaf)? {
+            OwnedReadResult::NotFound => {
+                self.adaptive_leaf_hints.remove(key);
+                Ok(None)
+            }
+            result => Ok(Some(result)),
+        }
+    }
+
+    fn try_adaptive_shared_hint(&self, key: &[u8]) -> Result<Option<SharedReadResult>, TreeError> {
+        let Some(pid_id) = self.adaptive_leaf_hints.get(key) else {
+            return Ok(None);
+        };
+
+        let node = PageID::from_id(pid_id);
+        let leaf = self.mapping_table().get(&node);
+        match self.read_shared_from_routed_leaf(key, node, None, leaf)? {
+            SharedReadResult::NotFound => {
+                self.adaptive_leaf_hints.remove(key);
+                Ok(None)
+            }
+            result => Ok(Some(result)),
+        }
+    }
+
     fn apply_records_to_locked_leaf_no_split(
         &self,
         leaf_entry: &mut LeafEntryXLocked<'_>,
@@ -2281,6 +3451,7 @@ impl BfTree {
     ) -> (usize, PageRecords) {
         let mut inserted = 0usize;
         let mut remaining_start = pending.len();
+        let mut materialized_value = Vec::new();
 
         {
             let base_ref = leaf_entry.load_base_page_mut();
@@ -2289,17 +3460,21 @@ impl BfTree {
                     remaining_start = idx;
                     break;
                 }
+                let insert_value =
+                    self.stored_value_ref_for_base_page(value, &mut materialized_value);
                 let inserted_ok = base_ref.insert_record_value(
                     key,
-                    value.as_ref(),
+                    insert_value,
                     *op_type,
                     self.config.max_fence_len,
                 );
                 if !inserted_ok {
                     base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
+                    let retry_value =
+                        self.stored_value_ref_for_base_page(value, &mut materialized_value);
                     let retry = base_ref.insert_record_value(
                         key,
-                        value.as_ref(),
+                        retry_value,
                         *op_type,
                         self.config.max_fence_len,
                     );
@@ -2398,7 +3573,7 @@ impl BfTree {
         let mut materialized = 0usize;
         let sealed_overlay = self.sealed_overlay.as_ref();
         let mut sealed_records = Vec::new();
-        let mut page_batches = std::collections::HashMap::<usize, (u64, PageRecords)>::new();
+        let mut page_batches: FxHashMap<usize, (u64, PageRecords)> = fx_hash_map();
         let mut bootstrap_direct = sealed_overlay.is_none() && self.get_root_page().1;
         let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
 
@@ -2440,7 +3615,7 @@ impl BfTree {
                     let success = match op_type {
                         OpType::Insert | OpType::Cache => {
                             matches!(
-                                self.insert_stored_no_wal(&key, value.as_ref()),
+                                self.insert_replayed_stored_no_wal(&key, &value, Some(cursor)),
                                 LeafInsertResult::Success
                             )
                         }
@@ -2531,8 +3706,8 @@ impl BfTree {
         }
 
         let mut progress = 0usize;
-        let mut page_batches =
-            std::collections::HashMap::<usize, (u64, Vec<(Vec<u8>, u32, OpType, u64)>)>::new();
+        let mut page_batches: FxHashMap<usize, (u64, Vec<(Vec<u8>, u32, OpType, u64)>)> =
+            fx_hash_map();
         let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
 
         for SealedWalRefCandidate {
@@ -2875,6 +4050,10 @@ impl BfTree {
         self.config.slow_insert_trace_threshold_ns
     }
 
+    fn stall_trace_threshold_ns(&self) -> u64 {
+        self.config.stall_trace_threshold_ns
+    }
+
     fn maybe_log_slow_insert(
         &self,
         key_len: usize,
@@ -2907,7 +4086,7 @@ impl BfTree {
             .saturating_sub(timing.evict_pressure_flush_ns)
             .saturating_sub(timing.evict_pressure_wait_ns);
         eprintln!(
-            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} wal_append={:.1}us wal_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us coop={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
+            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} prepare_value={:.1}us alloc={:.1}us write={:.1}us slot={} size={} wal_append={:.1}us wal_wait={:.1}us vis_read_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us coop={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
             to_us(total_ns),
             to_us(threshold_ns),
             key_len,
@@ -2919,8 +4098,14 @@ impl BfTree {
             timing.evict_wait_count,
             timing.locked_count,
             timing.backoff_count,
+            to_us(timing.prepare_value_ns),
+            to_us(timing.prepare_value_alloc_ns),
+            to_us(timing.prepare_value_write_ns),
+            if timing.prepare_value_reused_slot { "reused" } else { "new" },
+            timing.prepare_value_alloc_size,
             to_us(timing.wal_append_ns),
             to_us(timing.wal_wait_ns),
+            to_us(timing.visibility_read_wait_ns),
             to_us(timing.traverse_ns),
             to_us(timing.leaf_ns),
             to_us(timing.leaf_insert_ns),
@@ -2952,6 +4137,43 @@ impl BfTree {
             to_mib(wal_live_bytes),
             flags,
             timing.trace_steps
+        );
+    }
+
+    fn maybe_log_stall_checkpoint(
+        &self,
+        kind: &str,
+        total_ns: u64,
+        flushed_pages: usize,
+        recent_wal_grace_bytes: usize,
+        requested: bool,
+        max_flush_pages: usize,
+    ) {
+        let threshold_ns = self.stall_trace_threshold_ns();
+        if threshold_ns == 0 || total_ns < threshold_ns {
+            return;
+        }
+
+        let (page_delta_pages, page_delta_bytes) = self
+            .page_delta_log
+            .as_ref()
+            .map(|log| (log.page_count(), log.total_bytes()))
+            .unwrap_or((0, 0));
+        let wal_used_bytes = self.wal.as_ref().map(|wal| wal.used_bytes()).unwrap_or(0);
+        let (mem_pages_bytes, mem_pages_pages) = self.deferred_page_stats();
+        eprintln!(
+            "bf-tree stall: checkpoint kind={} total={:.1}ms requested={} max_pages={} flushed={} wal_live={:.1}MB page_delta={:.1}MB/{} deferred={:.1}MB/{} recent_wal_grace={:.1}MB",
+            kind,
+            total_ns as f64 / 1_000_000.0,
+            requested,
+            max_flush_pages,
+            flushed_pages,
+            wal_used_bytes as f64 / 1_048_576.0,
+            page_delta_bytes as f64 / 1_048_576.0,
+            page_delta_pages,
+            mem_pages_bytes as f64 / 1_048_576.0,
+            mem_pages_pages,
+            recent_wal_grace_bytes as f64 / 1_048_576.0
         );
     }
 
@@ -2994,14 +4216,101 @@ impl BfTree {
             .point_overlay
             .as_ref()
             .and_then(|overlay| overlay.min_oldest_lsn());
+        let leaf_external_oldest = {
+            let pos = self
+                .leaf_external_value_oldest_pos
+                .load(std::sync::atomic::Ordering::Relaxed);
+            (pos != u64::MAX).then_some(pos)
+        };
 
-        [mem_oldest, page_delta_oldest, sealed_oldest, point_oldest]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            mem_oldest,
+            page_delta_oldest,
+            sealed_oldest,
+            point_oldest,
+            leaf_external_oldest,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn maybe_stabilize_current_leaf_values_after_checkpoint(&self) -> usize {
+        if !self.should_materialize_leaf_external_values() {
+            return 0;
+        }
+        if self
+            .leaf_external_value_oldest_pos
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == u64::MAX
+        {
+            return 0;
+        }
+        let Some(wal) = self.wal.as_ref() else {
+            return 0;
+        };
+        let used_bytes = wal.used_bytes() as u64;
+        let pressure_start = wal.checkpoint_pressure_start() as u64;
+        if used_bytes < pressure_start {
+            return 0;
+        }
+
+        const LEAF_STABILIZE_MIN_PROGRESS_BYTES: u64 = 64 * 1024 * 1024;
+        let last_bytes = self
+            .leaf_stabilize_last_wal_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if used_bytes >= last_bytes
+            && used_bytes < last_bytes.saturating_add(LEAF_STABILIZE_MIN_PROGRESS_BYTES)
+        {
+            return 0;
+        }
+        if self
+            .leaf_stabilize_last_wal_bytes
+            .compare_exchange(
+                last_bytes,
+                used_bytes,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return 0;
+        }
+
+        let Ok(_visibility_guard) = self.commit_visibility_lock.try_write() else {
+            return 0;
+        };
+        let stabilized = self.materialize_current_leaf_values();
+        if stabilized > 0 {
+            eprintln!(
+                "bf-tree leaf materialize: stabilized {} pages (wal_used={}MB)",
+                stabilized,
+                used_bytes / (1024 * 1024),
+            );
+        }
+        stabilized
+    }
+
+    pub fn try_materialize_leaf_external_values(&self) -> usize {
+        if !self.should_materialize_leaf_external_values() {
+            return 0;
+        }
+
+        let Ok(_visibility_guard) = self.commit_visibility_lock.try_write() else {
+            return 0;
+        };
+
+        let stabilized = self.materialize_current_leaf_values_with_budget(128, 4, true, true);
+        if stabilized > 0 {
+            self.maybe_recompute_leaf_external_value_oldest_pos(false);
+        }
+        stabilized
     }
 
     fn cooperative_checkpoint_enabled(&self) -> bool {
+        if self.background_maintenance_enabled() {
+            return false;
+        }
         self.config.cooperative_checkpoint
             && self.mem_pages.is_none()
             && self.page_delta_log.is_some()
@@ -3147,6 +4456,8 @@ impl BfTree {
             plan.max_pages,
             plan.max_total_records,
             plan.selection,
+            0,
+            None,
         );
         if let Some(wal) = &self.wal {
             wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
@@ -3184,6 +4495,12 @@ impl BfTree {
         admitted_deferred_debt: bool,
         timing: &mut WritePathTiming,
     ) {
+        if self.background_maintenance_enabled() {
+            if admitted_deferred_debt {
+                self.request_background_maintenance();
+            }
+            return;
+        }
         if !self.cooperative_checkpoint_enabled() {
             return;
         }
@@ -3218,6 +4535,10 @@ impl BfTree {
     }
 
     fn maybe_relieve_wal_pressure_before_append(&self, timing: Option<&mut WritePathTiming>) {
+        if self.background_maintenance_enabled() {
+            self.request_background_maintenance();
+            return;
+        }
         let Some(wal) = &self.wal else {
             return;
         };
@@ -3723,9 +5044,12 @@ impl BfTree {
         aggressive_split: bool,
         mut timing: Option<&mut WritePathTiming>,
     ) -> Result<(PageID, Option<ReadGuard<'_>>), TreeError> {
+        const INLINE_VISITED_PAGES: usize = 16;
         let (mut cur_page, mut cur_is_leaf) = self.get_root_page();
         let mut parent: Option<ReadGuard> = None;
-        let mut visited_inner_pages = Vec::with_capacity(8);
+        let mut visited_inner_pages = [0u64; INLINE_VISITED_PAGES];
+        let mut visited_inner_pages_len = 0usize;
+        let mut visited_inner_pages_overflow: Option<Vec<u64>> = None;
         let mut inner_hops = 0usize;
 
         loop {
@@ -3762,11 +5086,15 @@ impl BfTree {
                 return Ok((cur_page, parent));
             } else {
                 inner_hops += 1;
-                if inner_hops > 128
-                    || visited_inner_pages
+                let cur_page_raw = cur_page.raw();
+                let seen_cycle = if let Some(overflow) = visited_inner_pages_overflow.as_ref() {
+                    overflow.iter().any(|seen| *seen == cur_page_raw)
+                } else {
+                    visited_inner_pages[..visited_inner_pages_len]
                         .iter()
-                        .any(|seen| *seen == cur_page.raw())
-                {
+                        .any(|seen| *seen == cur_page_raw)
+                };
+                if inner_hops > 128 || seen_cycle {
                     self.wal_metrics
                         .traverse_cycle_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3780,7 +5108,17 @@ impl BfTree {
                     );
                     return Err(TreeError::NeedRestart);
                 }
-                visited_inner_pages.push(cur_page.raw());
+                if let Some(overflow) = visited_inner_pages_overflow.as_mut() {
+                    overflow.push(cur_page_raw);
+                } else if visited_inner_pages_len < INLINE_VISITED_PAGES {
+                    visited_inner_pages[visited_inner_pages_len] = cur_page_raw;
+                    visited_inner_pages_len += 1;
+                } else {
+                    let mut overflow = Vec::with_capacity(INLINE_VISITED_PAGES * 2);
+                    overflow.extend_from_slice(&visited_inner_pages);
+                    overflow.push(cur_page_raw);
+                    visited_inner_pages_overflow = Some(overflow);
+                }
 
                 let next = match ReadGuard::try_read(cur_page.as_inner_node()) {
                     Ok(next) => next,
@@ -3853,6 +5191,7 @@ impl BfTree {
                 }
 
                 if write_op.op_type == OpType::Delete {
+                    self.adaptive_leaf_hints.remove(write_op.key);
                     return Ok(());
                 }
 
@@ -3884,6 +5223,7 @@ impl BfTree {
                     0,
                 );
                 assert!(insert_success);
+                self.maybe_note_adaptive_leaf_hint(write_op.key, pid, mini_page_ref);
 
                 debug_assert!(mini_page_ref.meta.meta_count_with_fence() > 0);
                 counter!(InsertCreatedMiniPage);
@@ -3959,6 +5299,24 @@ impl BfTree {
                     .leaf_cleanup_ns
                     .saturating_add(t_leaf_cleanup.elapsed().as_nanos() as u64);
 
+                if write_op.op_type == OpType::Delete {
+                    self.adaptive_leaf_hints.remove(write_op.key);
+                } else {
+                    match leaf_entry.get_page_location().clone() {
+                        PageLocation::Base(_) => {
+                            let leaf = leaf_entry.load_base_page_mut();
+                            self.maybe_note_adaptive_leaf_hint(write_op.key, pid, leaf);
+                        }
+                        PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                            let leaf = leaf_entry.load_cache_page_mut(ptr);
+                            self.maybe_note_adaptive_leaf_hint(write_op.key, pid, leaf);
+                        }
+                        PageLocation::Null => {
+                            self.adaptive_leaf_hints.remove(write_op.key);
+                        }
+                    }
+                }
+
                 // After insert, if the page location changed (Mini→different Mini
                 // or Base→Mini), a merge happened and the base page on disk is
                 // up-to-date. Remove stale mem_pages entries for this page.
@@ -4027,7 +5385,7 @@ impl BfTree {
                                         }
                                         let mut inserted = cb_page.insert_record_value(
                                             key,
-                                            value.as_ref(),
+                                            self.stored_value_ref_for_hot_page(value, *wal_pos),
                                             *op_type,
                                             self.config.max_fence_len,
                                         );
@@ -4043,7 +5401,9 @@ impl BfTree {
                                                 consolidated = true;
                                                 inserted = cb_page.insert_record_value(
                                                     key,
-                                                    value.as_ref(),
+                                                    self.stored_value_ref_for_hot_page(
+                                                        value, *wal_pos,
+                                                    ),
                                                     *op_type,
                                                     self.config.max_fence_len,
                                                 );
@@ -4495,6 +5855,21 @@ impl BfTree {
                     let mut pressure_wait_ns = 0u64;
                     let mut pressure_waits = 0usize;
                     while !self.mem_pages_has_capacity_for_batch(mem_pages, &chunk) {
+                        if self.background_maintenance_enabled() {
+                            self.request_background_maintenance();
+                            pressure_waits += 1;
+                            let t_wait = std::time::Instant::now();
+                            if pressure_waits % EVICT_MEM_PAGES_PRESSURE_YIELDS == 0 {
+                                std::thread::sleep(std::time::Duration::from_micros(
+                                    EVICT_MEM_PAGES_PRESSURE_SLEEP_US,
+                                ));
+                            } else {
+                                std::thread::yield_now();
+                            }
+                            pressure_wait_ns =
+                                pressure_wait_ns.saturating_add(t_wait.elapsed().as_nanos() as u64);
+                            continue;
+                        }
                         let t_flush = std::time::Instant::now();
                         let flushed = self.flush_mem_pages_inline_for_pressure(mem_pages, &chunk);
                         pressure_flush_ns =
@@ -4550,9 +5925,9 @@ impl BfTree {
     }
 
     fn should_externalize_large_value(&self, value_len: usize) -> bool {
-        self.durable_value_log.is_some()
-            && self.config.page_delta_value_log_threshold != usize::MAX
+        self.config.page_delta_value_log_threshold != usize::MAX
             && value_len >= self.config.page_delta_value_log_threshold
+            && (self.durable_value_log.is_some() || self.wal.is_some())
     }
 
     fn validate_insert_request(&self, key: &[u8], value: &[u8]) -> Result<(), String> {
@@ -4597,19 +5972,68 @@ impl BfTree {
         Ok(())
     }
 
-    fn prepare_insert_value<'a>(&self, value: &'a [u8]) -> StoredValueRef<'a> {
+    fn prepare_insert_value<'a>(
+        &self,
+        value: &'a [u8],
+        wal_pos: Option<u64>,
+    ) -> StoredValueRef<'a> {
         if !self.should_externalize_large_value(value.len()) {
             return StoredValueRef::Inline(value);
         }
 
-        let value_log = self
-            .durable_value_log
-            .as_ref()
-            .expect("durable value log required to externalize large values");
-        let value_ref = value_log
-            .append_value(value)
-            .expect("failed to append large value to durable value log");
-        StoredValueRef::DurableRef(value_ref)
+        if let Some(value_log) = self.durable_value_log.as_ref() {
+            let value_ref = value_log
+                .append_value(value)
+                .expect("failed to append large value to durable value log");
+            return StoredValueRef::DurableRef(value_ref);
+        }
+
+        let Some(wal_pos) = wal_pos else {
+            return StoredValueRef::Inline(value);
+        };
+        StoredValueRef::DurableRef(DurableValueRef {
+            blob_pos: wal_pos,
+            value_len: value.len() as u32,
+        })
+    }
+
+    fn prepare_insert_value_timed<'a>(
+        &self,
+        value: &'a [u8],
+        wal_pos: Option<u64>,
+        timing: &mut WritePathTiming,
+    ) -> StoredValueRef<'a> {
+        if !self.should_externalize_large_value(value.len()) {
+            return StoredValueRef::Inline(value);
+        }
+
+        if let Some(value_log) = self.durable_value_log.as_ref() {
+            let (value_ref, stats) = value_log
+                .append_value_with_stats(value)
+                .expect("failed to append large value to durable value log");
+            timing.prepare_value_ns = stats.total_ns;
+            timing.prepare_value_alloc_ns = stats.alloc_ns;
+            timing.prepare_value_write_ns = stats.write_ns;
+            timing.prepare_value_alloc_size = stats.alloc_size;
+            timing.prepare_value_reused_slot = stats.reused_slot;
+            return StoredValueRef::DurableRef(value_ref);
+        }
+
+        let Some(wal_pos) = wal_pos else {
+            return StoredValueRef::Inline(value);
+        };
+        StoredValueRef::DurableRef(DurableValueRef {
+            blob_pos: wal_pos,
+            value_len: value.len() as u32,
+        })
+    }
+
+    fn pin_leaf_external_wal_pos(&self, wal_pos: u64) {
+        self.leaf_external_value_oldest_pos
+            .fetch_min(wal_pos, std::sync::atomic::Ordering::Relaxed);
+        if let Some(wal) = &self.wal {
+            wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
+        }
     }
 
     fn validate_delete_request(&self, key: &[u8]) -> Result<(), String> {
@@ -4645,9 +6069,11 @@ impl BfTree {
             return LeafInsertResult::InvalidKV(err);
         }
 
-        let prepared_value = self.prepare_insert_value(value);
+        let mut wal_pos_for_value = None;
+        let use_wal_backed_large_ref = self.durable_value_log.is_none()
+            && !self.point_overlay_writes_enabled()
+            && self.should_externalize_large_value(value.len());
 
-        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
         let backoff = Backoff::new();
         let aggressive_split = false;
         let _insert_guard = InflightMetricGuard::new(&self.wal_metrics.insert_inflight);
@@ -4679,6 +6105,10 @@ impl BfTree {
             // so crash recovery does not depend on the value log.
             let wal_op = WriteOp::make_insert(key, value);
             let (_lsn, wal_pos, wal_append_stats) = wal.append(&wal_op);
+            wal_pos_for_value = Some(wal_pos as u64);
+            if use_wal_backed_large_ref {
+                self.pin_leaf_external_wal_pos(wal_pos as u64);
+            }
             let wal_ns = t_wal.elapsed().as_nanos() as u64;
             timing.wal_append_ns = wal_ns;
             timing.wal_wait_ns = wal_append_stats.wait_ns;
@@ -4700,12 +6130,7 @@ impl BfTree {
                 .wal_appends
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.point_overlay_writes_enabled() {
-                self.apply_point_overlay_wal_ref(
-                    key,
-                    wal_pos as u64,
-                    prepared_value.logical_len(),
-                    OpType::Insert,
-                );
+                self.apply_point_overlay_wal_ref(key, wal_pos as u64, value.len(), OpType::Insert);
                 let total_ns = t_write.elapsed().as_nanos() as u64;
                 self.record_write_success_metrics(total_ns, &timing);
                 self.maybe_log_slow_insert(key.len(), value.len(), total_ns, &timing);
@@ -4713,9 +6138,19 @@ impl BfTree {
             }
         }
 
-        let _post_wal_guard = InflightMetricGuard::new(&self.wal_metrics.post_wal_inflight);
-        let result =
-            self.insert_inner(key, prepared_value, &backoff, aggressive_split, &mut timing);
+        let t_prepare_value = std::time::Instant::now();
+        let prepared_value = self.prepare_insert_value_timed(value, wal_pos_for_value, &mut timing);
+        if timing.prepare_value_ns == 0 {
+            timing.prepare_value_ns = t_prepare_value.elapsed().as_nanos() as u64;
+        }
+        let result = {
+            let visibility_read_wait_start = std::time::Instant::now();
+            let _visibility_guard = self.commit_visibility_lock.read().unwrap();
+            timing.visibility_read_wait_ns =
+                visibility_read_wait_start.elapsed().as_nanos() as u64;
+            let _post_wal_guard = InflightMetricGuard::new(&self.wal_metrics.post_wal_inflight);
+            self.insert_inner(key, prepared_value, &backoff, aggressive_split, &mut timing)
+        };
         if matches!(result, LeafInsertResult::Success) {
             self.maybe_run_cooperative_checkpoint_after_write(
                 timing.evict_deferred_upserts > 0,
@@ -4745,17 +6180,9 @@ impl BfTree {
                     self.apply_point_overlay_inline(key, value, OpType::Insert);
                 }
                 StoredValueRef::DurableRef(value_ref) => {
-                    if let Some(value_log) = &self.durable_value_log {
-                        let mut out = vec![0u8; value_ref.value_len as usize];
-                        value_log
-                            .read_value_ref(value_ref, &mut out)
-                            .expect("failed to materialize durable value ref for point overlay");
-                        self.apply_point_overlay_inline(key, &out, OpType::Insert);
-                    } else {
-                        return LeafInsertResult::InvalidKV(
-                            "durable value ref requires a value log during recovery".to_string(),
-                        );
-                    }
+                    let mut out = vec![0u8; value_ref.value_len as usize];
+                    let len = self.read_durable_value_ref(value_ref, &mut out);
+                    self.apply_point_overlay_inline(key, &out[..len], OpType::Insert);
                 }
             }
             return LeafInsertResult::Success;
@@ -4766,7 +6193,25 @@ impl BfTree {
         self.insert_inner(key, value, &backoff, false, &mut timing)
     }
 
-    fn insert_materialized_no_wal(&self, key: &[u8], value: &[u8]) -> LeafInsertResult {
+    fn insert_replayed_stored_no_wal(
+        &self,
+        key: &[u8],
+        value: &StoredValue,
+        wal_pos: Option<u64>,
+    ) -> LeafInsertResult {
+        let stored_value = match value {
+            StoredValue::Inline(value) => self.prepare_insert_value(value, wal_pos),
+            StoredValue::DurableRef(value_ref) => StoredValueRef::DurableRef(*value_ref),
+        };
+        self.insert_stored_no_wal(key, stored_value)
+    }
+
+    fn insert_materialized_no_wal_with_wal_pos(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        wal_pos: Option<u64>,
+    ) -> LeafInsertResult {
         if self.wal.is_some()
             && self
                 .tombstones_maybe_present
@@ -4780,13 +6225,12 @@ impl BfTree {
 
         let backoff = Backoff::new();
         let mut timing = WritePathTiming::default();
-        self.insert_inner(
-            key,
-            StoredValueRef::Inline(value),
-            &backoff,
-            false,
-            &mut timing,
-        )
+        let prepared_value = self.prepare_insert_value(value, wal_pos);
+        self.insert_inner(key, prepared_value, &backoff, false, &mut timing)
+    }
+
+    fn insert_materialized_no_wal(&self, key: &[u8], value: &[u8]) -> LeafInsertResult {
+        self.insert_materialized_no_wal_with_wal_pos(key, value, None)
     }
 
     fn delete_materialized_no_wal(&self, key: &[u8]) -> bool {
@@ -5183,6 +6627,9 @@ impl BfTree {
             let result = self.read_inner(key, out_buffer, aggressive_split);
             match result {
                 Ok(v) => {
+                    if !matches!(v, LeafReadResult::Found(_)) {
+                        self.debug_dump_missing_read_state(key);
+                    }
                     #[cfg(any(
                         feature = "metrics-rt-debug-all",
                         feature = "metrics-rt-debug-timer"
@@ -5193,6 +6640,78 @@ impl BfTree {
                 }
                 Err(TreeError::CircularBufferFull) => {
                     info!("read promotion failed, started evict from circular buffer");
+                    aggressive_split = true;
+                    match self.evict_from_circular_buffer() {
+                        Ok(_) => continue,
+                        Err(_) => continue,
+                    };
+                }
+                Err(_) => {
+                    backoff.spin();
+                    aggressive_split = true;
+                }
+            }
+        }
+    }
+
+    pub fn read_owned(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if self.validate_delete_request(key).is_err() {
+            return None;
+        }
+
+        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
+        let backoff = Backoff::new();
+
+        info!(key_len = key.len(), "read_owned");
+        counter!(Read);
+        let mut aggressive_split = false;
+
+        loop {
+            let result = self.read_owned_inner(key, aggressive_split);
+            match result {
+                Ok(OwnedReadResult::Found(value)) => return Some(value),
+                Ok(OwnedReadResult::Deleted | OwnedReadResult::NotFound) => {
+                    self.debug_dump_missing_read_state(key);
+                    return None;
+                }
+                Err(TreeError::CircularBufferFull) => {
+                    info!("owned read promotion failed, started evict from circular buffer");
+                    aggressive_split = true;
+                    match self.evict_from_circular_buffer() {
+                        Ok(_) => continue,
+                        Err(_) => continue,
+                    };
+                }
+                Err(_) => {
+                    backoff.spin();
+                    aggressive_split = true;
+                }
+            }
+        }
+    }
+
+    pub fn read_shared(&self, key: &[u8]) -> Option<ByteView> {
+        if self.validate_delete_request(key).is_err() {
+            return None;
+        }
+
+        let _visibility_guard = self.commit_visibility_lock.read().unwrap();
+        let backoff = Backoff::new();
+
+        info!(key_len = key.len(), "read_shared");
+        counter!(Read);
+        let mut aggressive_split = false;
+
+        loop {
+            let result = self.read_shared_inner(key, aggressive_split);
+            match result {
+                Ok(SharedReadResult::Found(value)) => return Some(value),
+                Ok(SharedReadResult::Deleted | SharedReadResult::NotFound) => {
+                    self.debug_dump_missing_read_state(key);
+                    return None;
+                }
+                Err(TreeError::CircularBufferFull) => {
+                    info!("shared read promotion failed, started evict from circular buffer");
                     aggressive_split = true;
                     match self.evict_from_circular_buffer() {
                         Ok(_) => continue,
@@ -5297,8 +6816,19 @@ impl BfTree {
             }
         }
 
+        let visibility_lock_wait_start = std::time::Instant::now();
         let _visibility_guard = self.commit_visibility_lock.write().unwrap();
+        let visibility_lock_wait_ns = visibility_lock_wait_start.elapsed().as_nanos() as u64;
+        self.wal_metrics
+            .write_visibility_lock_wait_ns
+            .fetch_add(visibility_lock_wait_ns, Ordering::Relaxed);
+        update_metric_max(
+            &self.wal_metrics.write_visibility_lock_wait_max_ns,
+            visibility_lock_wait_ns,
+        );
         let ops = batch.ops;
+        let use_wal_backed_large_refs =
+            self.durable_value_log.is_none() && !self.point_overlay_writes_enabled();
 
         if let Some(wal) = &self.wal {
             self.maybe_relieve_wal_pressure_before_append(None);
@@ -5309,12 +6839,19 @@ impl BfTree {
             } else {
                 None
             };
+            let mut wal_positions = Vec::with_capacity(ops.len());
 
             for op in &ops {
                 self.maybe_relieve_wal_pressure_before_append(None);
                 match op {
                     WriteBatchOp::Insert { key, value } => {
                         let (_lsn, wal_pos, _stats) = wal.append(&WriteOp::make_insert(key, value));
+                        if use_wal_backed_large_refs
+                            && self.should_externalize_large_value(value.len())
+                        {
+                            self.pin_leaf_external_wal_pos(wal_pos as u64);
+                        }
+                        wal_positions.push(Some(wal_pos as u64));
                         if let Some(updates) = overlay_updates.as_mut() {
                             updates.push((
                                 key.clone(),
@@ -5326,6 +6863,7 @@ impl BfTree {
                     }
                     WriteBatchOp::Delete { key } => {
                         let (_lsn, wal_pos, _stats) = wal.append(&WriteOp::make_delete(key));
+                        wal_positions.push(Some(wal_pos as u64));
                         if let Some(updates) = overlay_updates.as_mut() {
                             updates.push((key.clone(), wal_pos as u64, 0usize, OpType::Delete));
                         }
@@ -5363,12 +6901,32 @@ impl BfTree {
                 }
                 return Ok(());
             }
+
+            for (idx, op) in ops.into_iter().enumerate() {
+                match op {
+                    WriteBatchOp::Insert { key, value } => {
+                        let prepared_value = self.prepare_insert_value(
+                            &value,
+                            wal_positions.get(idx).copied().flatten(),
+                        );
+                        let result = self.insert_stored_no_wal(&key, prepared_value);
+                        debug_assert!(matches!(result, LeafInsertResult::Success));
+                        if let LeafInsertResult::InvalidKV(err) = result {
+                            return Err(WriteBatchError::InvalidKV(err));
+                        }
+                    }
+                    WriteBatchOp::Delete { key } => {
+                        let _ = self.delete_materialized_no_wal(&key);
+                    }
+                }
+            }
+            return Ok(());
         }
 
         for op in ops {
             match op {
                 WriteBatchOp::Insert { key, value } => {
-                    let prepared_value = self.prepare_insert_value(&value);
+                    let prepared_value = self.prepare_insert_value(&value, None);
                     let result = self.insert_stored_no_wal(&key, prepared_value);
                     debug_assert!(matches!(result, LeafInsertResult::Success));
                     if let LeafInsertResult::InvalidKV(err) = result {
@@ -5479,12 +7037,33 @@ impl BfTree {
             // turn hot leaves into a pure requeue loop under mixed read/write load:
             // checkpoint keeps taking mem-page batches, fails to grab the leaf for a
             // moment, and shoves the entire batch back without making durable progress.
+            let leaf_lock_wait_start = std::time::Instant::now();
             let mut leaf_entry = self.mapping_table().get_mut(&pid);
+            let leaf_lock_wait_ns = leaf_lock_wait_start.elapsed().as_nanos() as u64;
+            self.wal_metrics
+                .flush_leaf_lock_wait_ns
+                .fetch_add(leaf_lock_wait_ns, Ordering::Relaxed);
+            update_metric_max(
+                &self.wal_metrics.flush_leaf_lock_wait_max_ns,
+                leaf_lock_wait_ns,
+            );
+            let leaf_lock_hold_start = std::time::Instant::now();
 
             let pending_batch = std::mem::take(&mut pending);
             let (batch_for_leaf, mut reroute_pending) =
                 self.partition_records_for_locked_leaf(&mut leaf_entry, pending_batch);
             if batch_for_leaf.is_empty() {
+                let leaf_lock_hold_ns = leaf_lock_hold_start.elapsed().as_nanos() as u64;
+                self.wal_metrics
+                    .flush_leaf_lock_hold_ns
+                    .fetch_add(leaf_lock_hold_ns, Ordering::Relaxed);
+                update_metric_max(
+                    &self.wal_metrics.flush_leaf_lock_hold_max_ns,
+                    leaf_lock_hold_ns,
+                );
+                self.wal_metrics
+                    .flush_leaf_batches
+                    .fetch_add(1, Ordering::Relaxed);
                 drop(leaf_entry);
                 pending = reroute_pending;
                 if pending.is_empty() {
@@ -5529,6 +7108,20 @@ impl BfTree {
                 }
             }
             drop(leaf_entry);
+            let leaf_lock_hold_ns = leaf_lock_hold_start.elapsed().as_nanos() as u64;
+            self.wal_metrics
+                .flush_leaf_lock_hold_ns
+                .fetch_add(leaf_lock_hold_ns, Ordering::Relaxed);
+            update_metric_max(
+                &self.wal_metrics.flush_leaf_lock_hold_max_ns,
+                leaf_lock_hold_ns,
+            );
+            self.wal_metrics
+                .flush_leaf_batches
+                .fetch_add(1, Ordering::Relaxed);
+            self.wal_metrics
+                .flush_leaf_records
+                .fetch_add(inserted as u64, Ordering::Relaxed);
 
             let reroute_needed = !reroute_pending.is_empty();
             if !reroute_pending.is_empty() {
@@ -5566,16 +7159,24 @@ impl BfTree {
         }
 
         // `try_merge_mini_page()` currently performs at most one structural split
-        // per merge attempt. Keep the mini-page batch bounded so a single merge
-        // can absorb the promoted records without needing a multi-split path, but
-        // make the batch large enough that sealed-overlay promotion can move a
-        // meaningful chunk of a leaf's recent history per retry.
+        // per merge attempt. Keep the temporary staging mini-page below a full
+        // leaf page so a single merge stays within that one-split envelope.
+        // This maintenance path is better off doing smaller, repeatable merges
+        // than building a full leaf-sized mini page and tripping an internal
+        // assertion in the split/merge code.
         const SPLIT_MERGE_BATCH_LIMIT: usize = 256;
+        let staging_mini_page_size = self
+            .mini_page_size_classes
+            .iter()
+            .rev()
+            .copied()
+            .find(|&size| size < self.config.leaf_page_size)
+            .unwrap_or(self.config.leaf_page_size);
 
-        let mini_page_guard = self.storage.alloc_mini_page(self.config.leaf_page_size)?;
+        let mini_page_guard = self.storage.alloc_mini_page(staging_mini_page_size)?;
         LeafNode::initialize_mini_page(
             &mini_page_guard,
-            self.config.leaf_page_size,
+            staging_mini_page_size,
             MiniPageNextLevel::new_null(),
             false,
         );
@@ -5584,14 +7185,15 @@ impl BfTree {
         let mini_page_ref = unsafe { &mut *mini_page_ptr };
 
         let mut inserted = 0usize;
-        for (key, value, op_type, _) in records.iter().take(SPLIT_MERGE_BATCH_LIMIT) {
+        for (key, value, op_type, wal_pos) in records.iter().take(SPLIT_MERGE_BATCH_LIMIT) {
             if !self.locked_leaf_contains_key(leaf_entry, key) {
                 if inserted == 0 {
                     return Err(TreeError::NeedRestart);
                 }
                 break;
             }
-            if !mini_page_ref.insert_record_value(key, value.as_ref(), *op_type, 0) {
+            let insert_value = self.stored_value_ref_for_hot_page(value, *wal_pos);
+            if !mini_page_ref.insert_record_value(key, insert_value, *op_type, 0) {
                 break;
             }
             inserted += 1;
@@ -6001,15 +7603,47 @@ impl BfTree {
         max_pages: usize,
         max_total_records: usize,
         selection: FlushSelection,
+        recent_wal_grace_bytes: usize,
+        deadline: Option<std::time::Instant>,
     ) -> (usize, usize) {
         let mut flushed_count = 0usize;
         let mut total_records_flushed = 0usize;
         let mut total_requeued_records = 0usize;
         let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
+        let wal_recent_cutoff = if recent_wal_grace_bytes > 0 {
+            self.wal.as_ref().map(|wal| {
+                (
+                    wal.current_wal_pos(),
+                    recent_wal_grace_bytes as u64,
+                    wal.segment_file_size(),
+                )
+            })
+        } else {
+            None
+        };
 
         while flushed_count < max_pages && total_records_flushed < max_total_records {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                break;
+            }
+            let candidate_total_start = std::time::Instant::now();
+            let select_start = std::time::Instant::now();
             let candidate = match selection {
-                FlushSelection::OldestWal => page_delta_log.select_oldest_candidate(),
+                FlushSelection::OldestWal => wal_recent_cutoff
+                    .and_then(|(current_wal_pos, min_distance_bytes, segment_file_size)| {
+                        page_delta_log.select_oldest_candidate_with_min_wal_distance(
+                            current_wal_pos,
+                            min_distance_bytes,
+                            segment_file_size,
+                        )
+                    })
+                    .or_else(|| {
+                        if recent_wal_grace_bytes == 0 {
+                            page_delta_log.select_oldest_candidate()
+                        } else {
+                            None
+                        }
+                    }),
                 FlushSelection::LargestBuffered | FlushSelection::ActiveLargestBuffered => {
                     page_delta_log.select_largest_candidate()
                 }
@@ -6017,23 +7651,61 @@ impl BfTree {
                     page_delta_log.select_smallest_candidate()
                 }
             };
+            let select_ns = select_start.elapsed().as_nanos() as u64;
             let Some(candidate) = candidate else {
                 break;
             };
 
+            let acquire_start = std::time::Instant::now();
             if !page_delta_log.try_acquire_page(candidate.page_offset) {
+                let total_ns = candidate_total_start.elapsed().as_nanos() as u64;
+                let threshold_ns = self.stall_trace_threshold_ns();
+                if threshold_ns > 0 && total_ns >= threshold_ns {
+                    eprintln!(
+                        "bf-tree stall: page_delta_candidate selection={} total={:.1}ms select={:.1}ms acquire={:.1}ms snapshot=0.0ms materialize=0.0ms page_offset={} bytes={} min_wal={} max_wal={} result=acquire_failed",
+                        selection.as_str(),
+                        total_ns as f64 / 1_000_000.0,
+                        select_ns as f64 / 1_000_000.0,
+                        acquire_start.elapsed().as_nanos() as f64 / 1_000_000.0,
+                        candidate.page_offset,
+                        candidate.buffered_bytes,
+                        candidate.min_wal_pos,
+                        candidate.max_wal_pos
+                    );
+                }
                 continue;
             }
+            let acquire_ns = acquire_start.elapsed().as_nanos() as u64;
 
+            let snapshot_start = std::time::Instant::now();
             let Some((candidate_pid_id, candidate_version, oldest_lsn, to_flush)) =
                 page_delta_log.snapshot_page_for_flush(candidate.page_offset)
             else {
+                let total_ns = candidate_total_start.elapsed().as_nanos() as u64;
+                let threshold_ns = self.stall_trace_threshold_ns();
+                if threshold_ns > 0 && total_ns >= threshold_ns {
+                    eprintln!(
+                        "bf-tree stall: page_delta_candidate selection={} total={:.1}ms select={:.1}ms acquire={:.1}ms snapshot={:.1}ms materialize=0.0ms page_offset={} bytes={} min_wal={} max_wal={} result=snapshot_missing",
+                        selection.as_str(),
+                        total_ns as f64 / 1_000_000.0,
+                        select_ns as f64 / 1_000_000.0,
+                        acquire_ns as f64 / 1_000_000.0,
+                        snapshot_start.elapsed().as_nanos() as f64 / 1_000_000.0,
+                        candidate.page_offset,
+                        candidate.buffered_bytes,
+                        candidate.min_wal_pos,
+                        candidate.max_wal_pos
+                    );
+                }
                 continue;
             };
+            let snapshot_ns = snapshot_start.elapsed().as_nanos() as u64;
             let flushed_before_candidate = total_records_flushed;
             let candidate_record_budget = max_total_records
                 .saturating_sub(total_records_flushed)
                 .max(1);
+            let record_count = to_flush.len();
+            let materialize_start = std::time::Instant::now();
             let (candidate_flushed, requeued, _batch_max_lsn) = self
                 .materialize_page_delta_snapshot(
                     page_delta_log,
@@ -6046,12 +7718,39 @@ impl BfTree {
                     &mut total_records_flushed,
                     &mut leaf_routes,
                 );
+            let materialize_ns = materialize_start.elapsed().as_nanos() as u64;
+            let total_ns = candidate_total_start.elapsed().as_nanos() as u64;
+            let threshold_ns = self.stall_trace_threshold_ns();
+            if threshold_ns > 0 && total_ns >= threshold_ns {
+                eprintln!(
+                    "bf-tree stall: page_delta_candidate selection={} total={:.1}ms select={:.1}ms acquire={:.1}ms snapshot={:.1}ms materialize={:.1}ms page_offset={} bytes={} records={} budget={} min_wal={} max_wal={} candidate_oldest_lsn={} flushed={} requeued={}",
+                    selection.as_str(),
+                    total_ns as f64 / 1_000_000.0,
+                    select_ns as f64 / 1_000_000.0,
+                    acquire_ns as f64 / 1_000_000.0,
+                    snapshot_ns as f64 / 1_000_000.0,
+                    materialize_ns as f64 / 1_000_000.0,
+                    candidate.page_offset,
+                    candidate.buffered_bytes,
+                    record_count,
+                    candidate_record_budget,
+                    candidate.min_wal_pos,
+                    candidate.max_wal_pos,
+                    oldest_lsn,
+                    candidate_flushed,
+                    requeued
+                );
+            }
             total_requeued_records += requeued;
             if candidate_flushed {
                 flushed_count += 1;
             } else if total_records_flushed == flushed_before_candidate {
                 // Avoid pathological reselection of the same page when the
                 // current candidate cannot make durable progress in this pass.
+                break;
+            }
+
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 break;
             }
         }
@@ -6084,17 +7783,23 @@ impl BfTree {
         page_delta_log: &PageDeltaLog,
         max_flush_pages: usize,
         checkpoint_start: std::time::Instant,
+        recent_wal_grace_bytes: usize,
     ) -> (usize, usize) {
+        let compact_start = std::time::Instant::now();
         page_delta_log.maybe_compact_oldest_index();
+        let compact_ns = compact_start.elapsed().as_nanos() as u64;
         let base_flush_pages = max_flush_pages.max(1);
         let backlog_pages = page_delta_log.page_count();
         let backlog_bytes = page_delta_log.total_bytes();
+        let tiny_backlog_many_pages = backlog_pages >= 2_048 && backlog_bytes <= 4 * 1024 * 1024;
 
         let mut flush_pages = base_flush_pages.min(64);
         let mut max_passes = 1usize;
         let mut records_per_page_hint = 128usize;
         let mut deadline_ms = 4u64;
         let mut target_used = None;
+        let mut wal_used = None;
+        let mut wal_severe_pressure = false;
 
         if backlog_pages >= base_flush_pages.saturating_mul(16) || backlog_bytes >= 64 * 1024 * 1024
         {
@@ -6114,8 +7819,10 @@ impl BfTree {
 
         if let Some(wal) = &self.wal {
             let used = wal.used_bytes();
+            wal_used = Some(used);
             if used >= wal.checkpoint_pressure_start() {
                 let severe = used >= wal.checkpoint_pressure_severe_start();
+                wal_severe_pressure = severe;
                 flush_pages = flush_pages
                     .max(base_flush_pages.saturating_mul(if severe { 8 } else { 4 }))
                     .min(256);
@@ -6124,6 +7831,31 @@ impl BfTree {
                 deadline_ms = deadline_ms.max(if severe { 16 } else { 10 });
                 target_used = Some(wal.checkpoint_pressure_target());
             }
+        }
+
+        if recent_wal_grace_bytes > 0 && tiny_backlog_many_pages {
+            flush_pages = flush_pages.min(8);
+            max_passes = 1;
+            records_per_page_hint = records_per_page_hint.min(32);
+            deadline_ms = 1;
+        }
+
+        if recent_wal_grace_bytes > 0 && tiny_backlog_many_pages && !wal_severe_pressure {
+            if self.stall_trace_threshold_ns() > 0 {
+                let total_ns = checkpoint_start.elapsed().as_nanos() as u64;
+                if total_ns >= self.stall_trace_threshold_ns() {
+                    eprintln!(
+                        "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop=0.0ms wal_reclaim=0.0ms collect=0.0ms backlog_pages={} backlog_bytes={:.1}MB passes=0 flushed=0 recent_wal_grace={:.1}MB skipped=tiny_backlog wal_live={:.1}MB",
+                        total_ns as f64 / 1_000_000.0,
+                        compact_ns as f64 / 1_000_000.0,
+                        backlog_pages,
+                        backlog_bytes as f64 / 1_048_576.0,
+                        recent_wal_grace_bytes as f64 / 1_048_576.0,
+                        wal_used.unwrap_or(0) as f64 / 1_048_576.0
+                    );
+                }
+            }
+            return (0, 0);
         }
 
         let record_budget = if flush_pages == usize::MAX {
@@ -6137,21 +7869,60 @@ impl BfTree {
 
         let mut total_flushed = 0usize;
         let mut passes_ran = 0usize;
+        let mut flush_loop_ns = 0u64;
+        let mut wal_reclaim_ns = 0u64;
         for _ in 0..max_passes {
             if std::time::Instant::now() >= deadline {
                 break;
             }
             passes_ran += 1;
-            let (flushed, _) = self.flush_page_delta_log_with_record_budget(
+            let effective_recent_wal_grace_bytes = if let Some(wal) = &self.wal {
+                if wal.used_bytes() >= wal.checkpoint_pressure_severe_start() {
+                    recent_wal_grace_bytes / 4
+                } else {
+                    recent_wal_grace_bytes
+                }
+            } else {
+                recent_wal_grace_bytes
+            };
+
+            let flush_start = std::time::Instant::now();
+            let (mut flushed, _) = self.flush_page_delta_log_with_record_budget_bounded(
                 page_delta_log,
                 flush_pages,
                 record_budget,
                 FlushSelection::OldestWal,
+                effective_recent_wal_grace_bytes,
+                Some(deadline),
             );
+            flush_loop_ns = flush_loop_ns.saturating_add(flush_start.elapsed().as_nanos() as u64);
+            if flushed == 0
+                && effective_recent_wal_grace_bytes > 0
+                && self
+                    .wal
+                    .as_ref()
+                    .is_some_and(|wal| wal.used_bytes() >= wal.checkpoint_pressure_severe_start())
+            {
+                let fallback_start = std::time::Instant::now();
+                let (fallback_flushed, _) = self.flush_page_delta_log_with_record_budget_bounded(
+                    page_delta_log,
+                    flush_pages,
+                    record_budget,
+                    FlushSelection::OldestWal,
+                    0,
+                    Some(deadline),
+                );
+                flush_loop_ns =
+                    flush_loop_ns.saturating_add(fallback_start.elapsed().as_nanos() as u64);
+                flushed = fallback_flushed;
+            }
             total_flushed += flushed;
 
             if let Some(wal) = &self.wal {
+                let wal_reclaim_start = std::time::Instant::now();
                 wal.set_oldest_live_pos(self.oldest_deferred_live_pos());
+                wal_reclaim_ns =
+                    wal_reclaim_ns.saturating_add(wal_reclaim_start.elapsed().as_nanos() as u64);
                 if let Some(target_used) = target_used {
                     if wal.used_bytes() <= target_used {
                         break;
@@ -6164,14 +7935,39 @@ impl BfTree {
             }
         }
 
+        let mut allocator_collect_ns = 0u64;
         if total_flushed > 0 {
+            let collect_start = std::time::Instant::now();
             maybe_collect_allocator_for_rss(backlog_pages, backlog_bytes);
+            allocator_collect_ns = collect_start.elapsed().as_nanos() as u64;
+        }
+
+        let total_ns = checkpoint_start.elapsed().as_nanos() as u64;
+        if self.stall_trace_threshold_ns() > 0 && total_ns >= self.stall_trace_threshold_ns() {
+            eprintln!(
+                "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop={:.1}ms wal_reclaim={:.1}ms collect={:.1}ms backlog_pages={} backlog_bytes={:.1}MB passes={} flushed={} recent_wal_grace={:.1}MB",
+                total_ns as f64 / 1_000_000.0,
+                compact_ns as f64 / 1_000_000.0,
+                flush_loop_ns as f64 / 1_000_000.0,
+                wal_reclaim_ns as f64 / 1_000_000.0,
+                allocator_collect_ns as f64 / 1_000_000.0,
+                backlog_pages,
+                backlog_bytes as f64 / 1_048_576.0,
+                passes_ran,
+                total_flushed,
+                recent_wal_grace_bytes as f64 / 1_048_576.0
+            );
         }
 
         (total_flushed, passes_ran)
     }
 
-    fn checkpoint_impl(&self, max_flush_pages: usize, materialize_overlays: bool) -> usize {
+    fn checkpoint_impl_with_recent_wal_grace(
+        &self,
+        max_flush_pages: usize,
+        materialize_overlays: bool,
+        recent_wal_grace_bytes: usize,
+    ) -> usize {
         let _checkpoint_guard = InflightMetricGuard::new(&self.wal_metrics.checkpoint_inflight);
         let t_checkpoint = std::time::Instant::now();
         if self.mem_pages.is_none()
@@ -6185,16 +7981,34 @@ impl BfTree {
                     .expect("page_delta_log must exist in page mode"),
                 max_flush_pages,
                 t_checkpoint,
+                recent_wal_grace_bytes,
             );
+            if materialize_overlays {
+                self.maybe_stabilize_current_leaf_values_after_checkpoint();
+            }
             self.wal_metrics
                 .checkpoint_completed
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.wal_metrics
                 .checkpoint_passes
                 .fetch_add(passes_ran as u64, std::sync::atomic::Ordering::Relaxed);
-            self.wal_metrics.checkpoint_ns.fetch_add(
-                t_checkpoint.elapsed().as_nanos() as u64,
-                std::sync::atomic::Ordering::Relaxed,
+            let total_checkpoint_ns = t_checkpoint.elapsed().as_nanos() as u64;
+            self.wal_metrics
+                .checkpoint_ns
+                .fetch_add(total_checkpoint_ns, std::sync::atomic::Ordering::Relaxed);
+            self.maybe_log_stall_checkpoint(
+                if materialize_overlays {
+                    "checkpoint_page_delta"
+                } else if recent_wal_grace_bytes > 0 {
+                    "checkpoint_flush_only_page_delta_grace"
+                } else {
+                    "checkpoint_flush_only_page_delta"
+                },
+                total_checkpoint_ns,
+                total_flushed,
+                recent_wal_grace_bytes,
+                false,
+                max_flush_pages,
             );
             return total_flushed;
         }
@@ -6639,17 +8453,39 @@ impl BfTree {
             }
         }
 
+        if materialize_overlays {
+            self.maybe_stabilize_current_leaf_values_after_checkpoint();
+        }
+
+        let total_checkpoint_ns = t_checkpoint.elapsed().as_nanos() as u64;
         self.wal_metrics
             .checkpoint_completed
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.wal_metrics
             .checkpoint_passes
             .fetch_add(passes_ran as u64, std::sync::atomic::Ordering::Relaxed);
-        self.wal_metrics.checkpoint_ns.fetch_add(
-            t_checkpoint.elapsed().as_nanos() as u64,
-            std::sync::atomic::Ordering::Relaxed,
+        self.wal_metrics
+            .checkpoint_ns
+            .fetch_add(total_checkpoint_ns, std::sync::atomic::Ordering::Relaxed);
+        self.maybe_log_stall_checkpoint(
+            if materialize_overlays {
+                "checkpoint"
+            } else if recent_wal_grace_bytes > 0 {
+                "checkpoint_flush_only_grace"
+            } else {
+                "checkpoint_flush_only"
+            },
+            total_checkpoint_ns,
+            total_flushed,
+            recent_wal_grace_bytes,
+            false,
+            max_flush_pages,
         );
         total_flushed
+    }
+
+    fn checkpoint_impl(&self, max_flush_pages: usize, materialize_overlays: bool) -> usize {
+        self.checkpoint_impl_with_recent_wal_grace(max_flush_pages, materialize_overlays, 0)
     }
 
     pub fn checkpoint(&self, max_flush_pages: usize) -> usize {
@@ -6658,6 +8494,14 @@ impl BfTree {
 
     pub fn checkpoint_flush_only(&self, max_flush_pages: usize) -> usize {
         self.checkpoint_impl(max_flush_pages, false)
+    }
+
+    pub fn checkpoint_flush_only_with_recent_wal_grace(
+        &self,
+        max_flush_pages: usize,
+        recent_wal_grace_bytes: usize,
+    ) -> usize {
+        self.checkpoint_impl_with_recent_wal_grace(max_flush_pages, false, recent_wal_grace_bytes)
     }
 
     /// Flush WAL buffer to OS page cache (not fsync).
@@ -6670,13 +8514,13 @@ impl BfTree {
     /// Fsync the WAL file to stable storage.
     pub fn fsync_wal(&self) {
         if let Some(wal) = &self.wal {
-            wal.fsync();
+            wal.fsync_active();
         }
     }
 
     /// Ensure all data is durable on stable storage (survives power loss).
     ///
-    /// 1. fsync the durable value log — makes externalized values reachable by refs durable
+    /// 1. fsync the durable value log when it lives in a separate file
     /// 2. msync/fsync the WAL — flushes WAL pages from kernel page cache to disk
     /// 3. flush the DB file — writes the lightweight snapshot metadata/pages to disk
     ///
@@ -6685,15 +8529,17 @@ impl BfTree {
     /// Without calling persist(), data is only durable against process crash
     /// (kernel page cache survives process death but not power loss).
     pub fn persist(&self) {
+        let _visibility_guard = self.commit_visibility_lock.write().unwrap();
         self.externalize_current_leaf_values();
+        self.materialize_current_leaf_values();
+        self.maybe_recompute_leaf_external_value_oldest_pos(true);
         if let Some(value_log) = &self.durable_value_log {
-            value_log
-                .flush()
-                .expect("failed to flush durable value log");
+            if value_log.requires_separate_flush() {
+                value_log
+                    .flush()
+                    .expect("failed to flush durable value log");
+            }
         }
-        // When WAL entries carry durable value refs, the referenced blobs must
-        // reach stable storage before the WAL or snapshot can safely expose them
-        // after power loss.
         if let Some(wal) = &self.wal {
             wal.fsync();
         }
@@ -6709,12 +8555,23 @@ impl BfTree {
         let _ = self.evict_from_circular_buffer();
     }
 
-    /// Sync the DB file to disk (fsync).
+    /// Make the current write durable.
+    ///
+    /// When WAL is enabled, that means fsyncing the WAL, since recovery
+    /// replays full values from the WAL and does not depend on the current DB
+    /// file image. Without WAL, fall back to fsyncing the DB file (and a
+    /// separate durable value log file, if configured).
     pub fn sync_data(&self) {
+        if let Some(wal) = &self.wal {
+            wal.fsync_active();
+            return;
+        }
         if let Some(value_log) = &self.durable_value_log {
-            value_log
-                .flush()
-                .expect("failed to flush durable value log");
+            if value_log.requires_separate_flush() {
+                value_log
+                    .flush()
+                    .expect("failed to flush durable value log");
+            }
         }
         self.storage.flush();
     }
@@ -6955,14 +8812,246 @@ impl BfTree {
         }
     }
 
+    fn page_delta_read_result_owned(&self, mem_result: MemPageResult) -> OwnedReadResult {
+        match mem_result {
+            MemPageResult::Found(value) => OwnedReadResult::Found(value),
+            MemPageResult::DurableValueRef(value_ref) => {
+                OwnedReadResult::Found(self.read_durable_value_ref_owned(value_ref))
+            }
+            MemPageResult::WalRef {
+                wal_pos,
+                value_offset,
+                value_len,
+                external_value_ref,
+            } => {
+                let wal = self
+                    .wal
+                    .as_ref()
+                    .expect("wal-backed page-delta read requires WAL");
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = wal
+                        .read_page_delta_value_blob_at(
+                            wal_pos,
+                            value_offset,
+                            value_len,
+                            &mut ref_bytes,
+                        )
+                        .expect("failed to read durable value ref from WAL");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in WAL-backed page-delta");
+                    OwnedReadResult::Found(self.read_durable_value_ref_owned(value_ref))
+                } else {
+                    let mut value = vec![0u8; value_len];
+                    let len = wal
+                        .read_page_delta_value_blob_at(wal_pos, value_offset, value_len, &mut value)
+                        .expect("failed to read page-delta value blob from WAL");
+                    value.truncate(len);
+                    OwnedReadResult::Found(value)
+                }
+            }
+            MemPageResult::ValueLogRef {
+                blob_pos,
+                value_offset,
+                value_len,
+                external_value_ref,
+            } => {
+                let value_log = self
+                    .page_delta_value_log
+                    .as_ref()
+                    .expect("value-log-backed page-delta read requires value log");
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, &mut ref_bytes)
+                        .expect("failed to read durable value ref from page-delta value log");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in value-log-backed page-delta");
+                    OwnedReadResult::Found(self.read_durable_value_ref_owned(value_ref))
+                } else {
+                    let mut value = vec![0u8; value_len];
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, &mut value)
+                        .expect("failed to read page-delta value blob from value log");
+                    value.truncate(len);
+                    OwnedReadResult::Found(value)
+                }
+            }
+            MemPageResult::Deleted => OwnedReadResult::Deleted,
+        }
+    }
+
+    fn page_delta_read_result_shared(&self, mem_result: MemPageResult) -> SharedReadResult {
+        match mem_result {
+            MemPageResult::Found(value) => SharedReadResult::Found(ByteView::from(value)),
+            MemPageResult::DurableValueRef(value_ref) => {
+                SharedReadResult::Found(self.read_durable_value_ref_shared(value_ref))
+            }
+            MemPageResult::WalRef {
+                wal_pos,
+                value_offset,
+                value_len,
+                external_value_ref,
+            } => {
+                let wal = self
+                    .wal
+                    .as_ref()
+                    .expect("wal-backed page-delta read requires WAL");
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = wal
+                        .read_page_delta_value_blob_at(
+                            wal_pos,
+                            value_offset,
+                            value_len,
+                            &mut ref_bytes,
+                        )
+                        .expect("failed to read durable value ref from WAL");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in WAL-backed page-delta");
+                    SharedReadResult::Found(self.read_durable_value_ref_shared(value_ref))
+                } else {
+                    let mut value = vec![0u8; value_len];
+                    let len = wal
+                        .read_page_delta_value_blob_at(wal_pos, value_offset, value_len, &mut value)
+                        .expect("failed to read page-delta value blob from WAL");
+                    value.truncate(len);
+                    SharedReadResult::Found(ByteView::from(value))
+                }
+            }
+            MemPageResult::ValueLogRef {
+                blob_pos,
+                value_offset,
+                value_len,
+                external_value_ref,
+            } => {
+                let value_log = self
+                    .page_delta_value_log
+                    .as_ref()
+                    .expect("value-log-backed page-delta read requires value log");
+                if external_value_ref {
+                    let mut ref_bytes = [0u8; DurableValueRef::STORED_LEN];
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, &mut ref_bytes)
+                        .expect("failed to read durable value ref from page-delta value log");
+                    let value_ref = DurableValueRef::decode(&ref_bytes[..len])
+                        .expect("invalid durable value ref stored in value-log-backed page-delta");
+                    SharedReadResult::Found(self.read_durable_value_ref_shared(value_ref))
+                } else {
+                    let mut value = vec![0u8; value_len];
+                    let len = value_log
+                        .read_blob_at(blob_pos, value_offset, value_len, &mut value)
+                        .expect("failed to read page-delta value blob from value log");
+                    value.truncate(len);
+                    SharedReadResult::Found(ByteView::from(value))
+                }
+            }
+            MemPageResult::Deleted => SharedReadResult::Deleted,
+        }
+    }
+
     fn read_durable_value_ref(&self, value_ref: DurableValueRef, out_buffer: &mut [u8]) -> usize {
-        let value_log = self
-            .durable_value_log
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            if let Some(len) = cache.get_copy(value_ref, out_buffer) {
+                return len;
+            }
+        }
+
+        if let Some(value_log) = self.durable_value_log.as_ref() {
+            let len = value_log
+                .read_value_ref(value_ref, out_buffer)
+                .expect("failed to read durable value from value log");
+            if let Some(cache) = self.durable_value_read_cache.as_ref() {
+                cache.insert(value_ref, &out_buffer[..len]);
+            }
+            return len;
+        }
+
+        let wal = self
+            .wal
             .as_ref()
-            .expect("durable value ref read requires a value log");
-        value_log
-            .read_value_ref(value_ref, out_buffer)
-            .expect("failed to read durable value from value log")
+            .expect("external value ref read requires a value log or WAL");
+        let (len, op_type) = wal
+            .read_write_value_by_wal_pos(value_ref.blob_pos, out_buffer, None)
+            .expect("failed to read large value from WAL");
+        debug_assert!(matches!(op_type, OpType::Insert | OpType::Cache));
+        debug_assert_eq!(len, value_ref.value_len as usize);
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            cache.insert(value_ref, &out_buffer[..len]);
+        }
+        len
+    }
+
+    fn read_durable_value_ref_owned(&self, value_ref: DurableValueRef) -> Vec<u8> {
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            if let Some(value) = cache.get_owned(value_ref) {
+                return value;
+            }
+        }
+
+        if let Some(value_log) = self.durable_value_log.as_ref() {
+            let mut value = vec![0u8; value_ref.value_len as usize];
+            let len = value_log
+                .read_value_ref(value_ref, &mut value)
+                .expect("failed to read durable value from value log");
+            value.truncate(len);
+            if let Some(cache) = self.durable_value_read_cache.as_ref() {
+                cache.insert(value_ref, &value);
+            }
+            return value;
+        }
+
+        let wal = self
+            .wal
+            .as_ref()
+            .expect("external value ref read requires a value log or WAL");
+        let mut value = vec![0u8; value_ref.value_len as usize];
+        let (len, op_type) = wal
+            .read_write_value_by_wal_pos(value_ref.blob_pos, &mut value, None)
+            .expect("failed to read large value from WAL");
+        debug_assert!(matches!(op_type, OpType::Insert | OpType::Cache));
+        debug_assert_eq!(len, value_ref.value_len as usize);
+        value.truncate(len);
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            cache.insert(value_ref, &value);
+        }
+        value
+    }
+
+    fn read_durable_value_ref_shared(&self, value_ref: DurableValueRef) -> ByteView {
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            if let Some(value) = cache.get_shared(value_ref) {
+                return value;
+            }
+        }
+
+        let value = if let Some(value_log) = self.durable_value_log.as_ref() {
+            let mut buffer = vec![0u8; value_ref.value_len as usize];
+            let len = value_log
+                .read_value_ref(value_ref, &mut buffer)
+                .expect("failed to read durable value from value log");
+            buffer.truncate(len);
+            ByteView::from(buffer)
+        } else {
+            let wal = self
+                .wal
+                .as_ref()
+                .expect("external value ref read requires a value log or WAL");
+            let mut buffer = vec![0u8; value_ref.value_len as usize];
+            let (len, op_type) = wal
+                .read_write_value_by_wal_pos(value_ref.blob_pos, &mut buffer, None)
+                .expect("failed to read large value from WAL");
+            debug_assert!(matches!(op_type, OpType::Insert | OpType::Cache));
+            debug_assert_eq!(len, value_ref.value_len as usize);
+            buffer.truncate(len);
+            ByteView::from(buffer)
+        };
+
+        if let Some(cache) = self.durable_value_read_cache.as_ref() {
+            cache.insert_shared(value_ref, value.clone());
+        }
+
+        value
     }
 
     pub(crate) fn materialize_stored_value_owned(&self, value: &StoredValue) -> Vec<u8> {
@@ -6977,6 +9066,41 @@ impl BfTree {
         }
     }
 
+    fn stored_value_ref_for_base_page<'a>(
+        &'a self,
+        value: &'a StoredValue,
+        materialized_value: &'a mut Vec<u8>,
+    ) -> StoredValueRef<'a> {
+        match value {
+            StoredValue::Inline(value) => StoredValueRef::Inline(value),
+            StoredValue::DurableRef(value_ref) if self.durable_value_log.is_some() => {
+                StoredValueRef::DurableRef(*value_ref)
+            }
+            StoredValue::DurableRef(value_ref) => {
+                materialized_value.resize(value_ref.value_len as usize, 0);
+                let len = self.read_durable_value_ref(*value_ref, materialized_value);
+                StoredValueRef::Inline(&materialized_value[..len])
+            }
+        }
+    }
+
+    fn stored_value_ref_for_hot_page<'a>(
+        &'a self,
+        value: &'a StoredValue,
+        wal_pos: u64,
+    ) -> StoredValueRef<'a> {
+        match value {
+            StoredValue::Inline(value) => {
+                if wal_pos > 0 {
+                    self.prepare_insert_value(value, Some(wal_pos))
+                } else {
+                    StoredValueRef::Inline(value)
+                }
+            }
+            StoredValue::DurableRef(value_ref) => StoredValueRef::DurableRef(*value_ref),
+        }
+    }
+
     fn resolve_leaf_value_ref_by_key(
         &self,
         leaf: &LeafNode,
@@ -6985,6 +9109,789 @@ impl BfTree {
     ) -> Option<u32> {
         let value_ref = leaf.value_ref_by_key(key)?;
         Some(self.read_durable_value_ref(value_ref, out_buffer) as u32)
+    }
+
+    fn materialize_leaf_lookup_owned(&self, lookup: LeafLookupResult<'_>) -> OwnedReadResult {
+        match lookup {
+            LeafLookupResult::Deleted => OwnedReadResult::Deleted,
+            LeafLookupResult::NotFound => OwnedReadResult::NotFound,
+            LeafLookupResult::FoundInline { value, .. } => OwnedReadResult::Found(value.to_vec()),
+            LeafLookupResult::FoundExternal { value_ref, .. } => {
+                OwnedReadResult::Found(self.read_durable_value_ref_owned(value_ref))
+            }
+        }
+    }
+
+    fn materialize_leaf_lookup_shared(&self, lookup: LeafLookupResult<'_>) -> SharedReadResult {
+        match lookup {
+            LeafLookupResult::Deleted => SharedReadResult::Deleted,
+            LeafLookupResult::NotFound => SharedReadResult::NotFound,
+            LeafLookupResult::FoundInline { value, .. } => {
+                SharedReadResult::Found(ByteView::new(value))
+            }
+            LeafLookupResult::FoundExternal { value_ref, .. } => {
+                SharedReadResult::Found(self.read_durable_value_ref_shared(value_ref))
+            }
+        }
+    }
+
+    fn lookup_leaf_owned(
+        &self,
+        leaf: &LeafNode,
+        key: &[u8],
+        binary_search: bool,
+    ) -> OwnedReadResult {
+        let mut lookup = leaf.lookup_by_key_inner(key, binary_search);
+        if matches!(lookup, LeafLookupResult::NotFound) && binary_search {
+            lookup = leaf.lookup_by_key_inner(key, false);
+        }
+        self.materialize_leaf_lookup_owned(lookup)
+    }
+
+    fn lookup_leaf_shared(
+        &self,
+        leaf: &LeafNode,
+        key: &[u8],
+        binary_search: bool,
+    ) -> SharedReadResult {
+        let mut lookup = leaf.lookup_by_key_inner(key, binary_search);
+        if matches!(lookup, LeafLookupResult::NotFound) && binary_search {
+            lookup = leaf.lookup_by_key_inner(key, false);
+        }
+        self.materialize_leaf_lookup_shared(lookup)
+    }
+
+    #[inline]
+    fn lookup_leaf_owned_and_note(
+        &self,
+        node: PageID,
+        leaf: &LeafNode,
+        key: &[u8],
+        binary_search: bool,
+    ) -> OwnedReadResult {
+        let _ = node;
+        self.lookup_leaf_owned(leaf, key, binary_search)
+    }
+
+    #[inline]
+    fn lookup_leaf_shared_and_note(
+        &self,
+        node: PageID,
+        leaf: &LeafNode,
+        key: &[u8],
+        binary_search: bool,
+    ) -> SharedReadResult {
+        let _ = node;
+        self.lookup_leaf_shared(leaf, key, binary_search)
+    }
+
+    fn read_owned_from_routed_leaf(
+        &self,
+        key: &[u8],
+        node: PageID,
+        parent: Option<ReadGuard<'_>>,
+        mut leaf: LeafEntrySLocked<'_>,
+    ) -> Result<OwnedReadResult, TreeError> {
+        if self.wal.is_some() {
+            if self
+                .tombstones_maybe_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && self.tombstones.contains(key)
+            {
+                return Ok(OwnedReadResult::Deleted);
+            }
+
+            if let Some(ref page_delta_log) = self.page_delta_log {
+                if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    let read_result = self.page_delta_read_result_owned(mem_result);
+                    self.maybe_compact_page_delta_on_read(page_delta_log, node.as_id() as usize);
+                    return Ok(read_result);
+                }
+            }
+
+            if let Some(ref mem_pages) = self.mem_pages {
+                if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    return Ok(self.page_delta_read_result_owned(mem_result));
+                }
+            }
+        }
+
+        if let Some(ref sealed_overlay) = self.sealed_overlay {
+            if let Some(overlay_result) = sealed_overlay.get(node.as_id() as usize, key) {
+                self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                    &overlay_result,
+                ));
+                return Ok(self.page_delta_read_result_owned(overlay_result));
+            }
+        }
+
+        match leaf.get_page_location().clone() {
+            PageLocation::Full(ptr) => {
+                counter!(FullPageRead);
+                let result = {
+                    let current_leaf = leaf.load_cache_page(ptr);
+                    histogram!(HitMiniPage, current_leaf.meta.node_size as u64);
+                    let result = self.lookup_leaf_owned_and_note(node, current_leaf, key, true);
+                    if matches!(result, OwnedReadResult::Found(_))
+                        && self.wal.is_some()
+                        && self
+                            .tombstones_maybe_present
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        && self.tombstones.contains(key)
+                    {
+                        OwnedReadResult::Deleted
+                    } else {
+                        result
+                    }
+                };
+
+                if !matches!(result, OwnedReadResult::NotFound)
+                    && leaf.cache_page_about_to_evict(&self.storage)
+                {
+                    let mut x_leaf = match leaf.try_upgrade() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.record_point_read_hit(PointReadHitSource::Cb);
+                            return Ok(result);
+                        }
+                    };
+                    _ = x_leaf.move_cache_page_to_tail(&self.storage);
+                }
+
+                self.record_point_read_hit(PointReadHitSource::Cb);
+                Ok(result)
+            }
+            PageLocation::Mini(ptr) => {
+                counter!(MiniPageRead);
+                let (result, hit_source) = {
+                    let mini_page = leaf.load_cache_page(ptr);
+                    histogram!(HitMiniPage, mini_page.meta.node_size as u64);
+                    let result = self.lookup_leaf_owned_and_note(
+                        node,
+                        mini_page,
+                        key,
+                        self.config.mini_page_binary_search,
+                    );
+                    match result {
+                        OwnedReadResult::Found(_) | OwnedReadResult::Deleted => {
+                            let result = if matches!(result, OwnedReadResult::Found(_))
+                                && self.wal.is_some()
+                                && self
+                                    .tombstones_maybe_present
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                && self.tombstones.contains(key)
+                            {
+                                OwnedReadResult::Deleted
+                            } else {
+                                result
+                            };
+                            (result, PointReadHitSource::Cb)
+                        }
+                        OwnedReadResult::NotFound => {
+                            if self.cache_only {
+                                (OwnedReadResult::NotFound, PointReadHitSource::Base)
+                            } else {
+                                counter!(MiniPageReadMiss);
+                                let base_offset = mini_page.next_level.as_offset();
+                                if self.wal.is_some()
+                                    && self
+                                        .tombstones_maybe_present
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                    && self.tombstones.contains(key)
+                                {
+                                    (OwnedReadResult::Deleted, PointReadHitSource::Base)
+                                } else if let Some(ref page_delta_log) = self.page_delta_log {
+                                    if let Some(mem_result) =
+                                        page_delta_log.get(node.as_id() as usize, key)
+                                    {
+                                        let hit_source =
+                                            Self::point_read_hit_source_from_mem_result(
+                                                &mem_result,
+                                            );
+                                        let read_result =
+                                            self.page_delta_read_result_owned(mem_result);
+                                        self.maybe_compact_page_delta_on_read(
+                                            page_delta_log,
+                                            node.as_id() as usize,
+                                        );
+                                        (read_result, hit_source)
+                                    } else if let Some(ref mem_pages) = self.mem_pages {
+                                        if let Some(mem_result) =
+                                            mem_pages.get(node.as_id() as usize, key)
+                                        {
+                                            let hit_source =
+                                                Self::point_read_hit_source_from_mem_result(
+                                                    &mem_result,
+                                                );
+                                            (
+                                                self.page_delta_read_result_owned(mem_result),
+                                                hit_source,
+                                            )
+                                        } else {
+                                            let base_leaf = leaf.load_base_page(base_offset);
+                                            (
+                                                self.lookup_leaf_owned_and_note(
+                                                    node, base_leaf, key, true,
+                                                ),
+                                                PointReadHitSource::Base,
+                                            )
+                                        }
+                                    } else {
+                                        let base_leaf = leaf.load_base_page(base_offset);
+                                        (
+                                            self.lookup_leaf_owned_and_note(
+                                                node, base_leaf, key, true,
+                                            ),
+                                            PointReadHitSource::Base,
+                                        )
+                                    }
+                                } else if let Some(ref mem_pages) = self.mem_pages {
+                                    if let Some(mem_result) =
+                                        mem_pages.get(node.as_id() as usize, key)
+                                    {
+                                        let hit_source =
+                                            Self::point_read_hit_source_from_mem_result(
+                                                &mem_result,
+                                            );
+                                        (self.page_delta_read_result_owned(mem_result), hit_source)
+                                    } else {
+                                        let base_leaf = leaf.load_base_page(base_offset);
+                                        (
+                                            self.lookup_leaf_owned_and_note(
+                                                node, base_leaf, key, true,
+                                            ),
+                                            PointReadHitSource::Base,
+                                        )
+                                    }
+                                } else {
+                                    let base_leaf = leaf.load_base_page(base_offset);
+                                    (
+                                        self.lookup_leaf_owned_and_note(node, base_leaf, key, true),
+                                        PointReadHitSource::Base,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if matches!(hit_source, PointReadHitSource::Cb)
+                    && !matches!(result, OwnedReadResult::NotFound)
+                    && leaf.cache_page_about_to_evict(&self.storage)
+                {
+                    let mut x_leaf = match leaf.try_upgrade() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.record_point_read_hit(hit_source);
+                            return Ok(result);
+                        }
+                    };
+                    _ = x_leaf.move_cache_page_to_tail(&self.storage);
+                } else if matches!(hit_source, PointReadHitSource::Base)
+                    && matches!(result, OwnedReadResult::Found(_))
+                    && parent.is_some()
+                    && self.should_promote_read()
+                {
+                    if let Ok(x_leaf) = leaf.try_upgrade() {
+                        match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
+                            Ok(_) | Err(TreeError::Locked) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                self.record_point_read_hit(hit_source);
+                Ok(result)
+            }
+            PageLocation::Base(offset) => {
+                counter!(BasePageRead);
+                if self.cache_only {
+                    panic!("Attempt to read a base page while in cache-only mode.");
+                }
+
+                let (result, base_page_hit) = {
+                    let base_leaf = leaf.load_base_page(offset);
+                    if self.wal.is_some()
+                        && self
+                            .tombstones_maybe_present
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        && self.tombstones.contains(key)
+                    {
+                        (OwnedReadResult::Deleted, false)
+                    } else if let Some(ref page_delta_log) = self.page_delta_log {
+                        if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
+                            let read_result = self.page_delta_read_result_owned(mem_result);
+                            self.maybe_compact_page_delta_on_read(
+                                page_delta_log,
+                                node.as_id() as usize,
+                            );
+                            (read_result, false)
+                        } else if let Some(ref mem_pages) = self.mem_pages {
+                            if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                                (self.page_delta_read_result_owned(mem_result), false)
+                            } else {
+                                (
+                                    self.lookup_leaf_owned_and_note(node, base_leaf, key, true),
+                                    true,
+                                )
+                            }
+                        } else {
+                            (
+                                self.lookup_leaf_owned_and_note(node, base_leaf, key, true),
+                                true,
+                            )
+                        }
+                    } else if let Some(ref mem_pages) = self.mem_pages {
+                        if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                            (self.page_delta_read_result_owned(mem_result), false)
+                        } else {
+                            (
+                                self.lookup_leaf_owned_and_note(node, base_leaf, key, true),
+                                true,
+                            )
+                        }
+                    } else {
+                        (
+                            self.lookup_leaf_owned_and_note(node, base_leaf, key, true),
+                            true,
+                        )
+                    }
+                };
+
+                if base_page_hit
+                    && matches!(result, OwnedReadResult::Found(_))
+                    && parent.is_some()
+                    && self.should_promote_read()
+                {
+                    if let Ok(x_leaf) = leaf.try_upgrade() {
+                        match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
+                            Ok(_) | Err(TreeError::Locked) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                self.record_point_read_hit(PointReadHitSource::Base);
+                Ok(result)
+            }
+            PageLocation::Null => {
+                self.record_point_read_hit(PointReadHitSource::Base);
+                Ok(OwnedReadResult::NotFound)
+            }
+        }
+    }
+
+    fn read_shared_from_routed_leaf(
+        &self,
+        key: &[u8],
+        node: PageID,
+        parent: Option<ReadGuard<'_>>,
+        mut leaf: LeafEntrySLocked<'_>,
+    ) -> Result<SharedReadResult, TreeError> {
+        if self.wal.is_some() {
+            if self
+                .tombstones_maybe_present
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && self.tombstones.contains(key)
+            {
+                return Ok(SharedReadResult::Deleted);
+            }
+
+            if let Some(ref page_delta_log) = self.page_delta_log {
+                if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    let read_result = self.page_delta_read_result_shared(mem_result);
+                    self.maybe_compact_page_delta_on_read(page_delta_log, node.as_id() as usize);
+                    return Ok(read_result);
+                }
+            }
+
+            if let Some(ref mem_pages) = self.mem_pages {
+                if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                    self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                        &mem_result,
+                    ));
+                    return Ok(self.page_delta_read_result_shared(mem_result));
+                }
+            }
+        }
+
+        if let Some(ref sealed_overlay) = self.sealed_overlay {
+            if let Some(overlay_result) = sealed_overlay.get(node.as_id() as usize, key) {
+                self.record_point_read_hit(Self::point_read_hit_source_from_mem_result(
+                    &overlay_result,
+                ));
+                return Ok(self.page_delta_read_result_shared(overlay_result));
+            }
+        }
+
+        match leaf.get_page_location().clone() {
+            PageLocation::Full(ptr) => {
+                counter!(FullPageRead);
+                let result = {
+                    let current_leaf = leaf.load_cache_page(ptr);
+                    histogram!(HitMiniPage, current_leaf.meta.node_size as u64);
+                    let result = self.lookup_leaf_shared_and_note(node, current_leaf, key, true);
+                    if matches!(result, SharedReadResult::Found(_))
+                        && self.wal.is_some()
+                        && self
+                            .tombstones_maybe_present
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        && self.tombstones.contains(key)
+                    {
+                        SharedReadResult::Deleted
+                    } else {
+                        result
+                    }
+                };
+
+                if !matches!(result, SharedReadResult::NotFound)
+                    && leaf.cache_page_about_to_evict(&self.storage)
+                {
+                    let mut x_leaf = match leaf.try_upgrade() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.record_point_read_hit(PointReadHitSource::Cb);
+                            return Ok(result);
+                        }
+                    };
+                    _ = x_leaf.move_cache_page_to_tail(&self.storage);
+                }
+
+                self.record_point_read_hit(PointReadHitSource::Cb);
+                Ok(result)
+            }
+            PageLocation::Mini(ptr) => {
+                counter!(MiniPageRead);
+                let (result, hit_source) = {
+                    let mini_page = leaf.load_cache_page(ptr);
+                    histogram!(HitMiniPage, mini_page.meta.node_size as u64);
+                    let result = self.lookup_leaf_shared_and_note(
+                        node,
+                        mini_page,
+                        key,
+                        self.config.mini_page_binary_search,
+                    );
+                    match result {
+                        SharedReadResult::Found(_) | SharedReadResult::Deleted => {
+                            let result = if matches!(result, SharedReadResult::Found(_))
+                                && self.wal.is_some()
+                                && self
+                                    .tombstones_maybe_present
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                && self.tombstones.contains(key)
+                            {
+                                SharedReadResult::Deleted
+                            } else {
+                                result
+                            };
+                            (result, PointReadHitSource::Cb)
+                        }
+                        SharedReadResult::NotFound => {
+                            if self.cache_only {
+                                (SharedReadResult::NotFound, PointReadHitSource::Base)
+                            } else {
+                                counter!(MiniPageReadMiss);
+                                let base_offset = mini_page.next_level.as_offset();
+                                if self.wal.is_some()
+                                    && self
+                                        .tombstones_maybe_present
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                    && self.tombstones.contains(key)
+                                {
+                                    (SharedReadResult::Deleted, PointReadHitSource::Base)
+                                } else if let Some(ref page_delta_log) = self.page_delta_log {
+                                    if let Some(mem_result) =
+                                        page_delta_log.get(node.as_id() as usize, key)
+                                    {
+                                        let hit_source =
+                                            Self::point_read_hit_source_from_mem_result(
+                                                &mem_result,
+                                            );
+                                        let read_result =
+                                            self.page_delta_read_result_shared(mem_result);
+                                        self.maybe_compact_page_delta_on_read(
+                                            page_delta_log,
+                                            node.as_id() as usize,
+                                        );
+                                        (read_result, hit_source)
+                                    } else if let Some(ref mem_pages) = self.mem_pages {
+                                        if let Some(mem_result) =
+                                            mem_pages.get(node.as_id() as usize, key)
+                                        {
+                                            let hit_source =
+                                                Self::point_read_hit_source_from_mem_result(
+                                                    &mem_result,
+                                                );
+                                            (
+                                                self.page_delta_read_result_shared(mem_result),
+                                                hit_source,
+                                            )
+                                        } else {
+                                            let base_leaf = leaf.load_base_page(base_offset);
+                                            (
+                                                self.lookup_leaf_shared_and_note(
+                                                    node, base_leaf, key, true,
+                                                ),
+                                                PointReadHitSource::Base,
+                                            )
+                                        }
+                                    } else {
+                                        let base_leaf = leaf.load_base_page(base_offset);
+                                        (
+                                            self.lookup_leaf_shared_and_note(
+                                                node, base_leaf, key, true,
+                                            ),
+                                            PointReadHitSource::Base,
+                                        )
+                                    }
+                                } else if let Some(ref mem_pages) = self.mem_pages {
+                                    if let Some(mem_result) =
+                                        mem_pages.get(node.as_id() as usize, key)
+                                    {
+                                        let hit_source =
+                                            Self::point_read_hit_source_from_mem_result(
+                                                &mem_result,
+                                            );
+                                        (self.page_delta_read_result_shared(mem_result), hit_source)
+                                    } else {
+                                        let base_leaf = leaf.load_base_page(base_offset);
+                                        (
+                                            self.lookup_leaf_shared_and_note(
+                                                node, base_leaf, key, true,
+                                            ),
+                                            PointReadHitSource::Base,
+                                        )
+                                    }
+                                } else {
+                                    let base_leaf = leaf.load_base_page(base_offset);
+                                    (
+                                        self.lookup_leaf_shared_and_note(
+                                            node, base_leaf, key, true,
+                                        ),
+                                        PointReadHitSource::Base,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                };
+
+                if matches!(hit_source, PointReadHitSource::Cb)
+                    && !matches!(result, SharedReadResult::NotFound)
+                    && leaf.cache_page_about_to_evict(&self.storage)
+                {
+                    let mut x_leaf = match leaf.try_upgrade() {
+                        Ok(v) => v,
+                        Err(_) => {
+                            self.record_point_read_hit(hit_source);
+                            return Ok(result);
+                        }
+                    };
+                    _ = x_leaf.move_cache_page_to_tail(&self.storage);
+                } else if matches!(hit_source, PointReadHitSource::Base)
+                    && matches!(result, SharedReadResult::Found(_))
+                    && parent.is_some()
+                    && self.should_promote_read()
+                {
+                    if let Ok(x_leaf) = leaf.try_upgrade() {
+                        match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
+                            Ok(_) | Err(TreeError::Locked) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                self.record_point_read_hit(hit_source);
+                Ok(result)
+            }
+            PageLocation::Base(offset) => {
+                counter!(BasePageRead);
+                if self.cache_only {
+                    panic!("Attempt to read a base page while in cache-only mode.");
+                }
+
+                let (result, base_page_hit) = {
+                    let base_leaf = leaf.load_base_page(offset);
+                    if self.wal.is_some()
+                        && self
+                            .tombstones_maybe_present
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        && self.tombstones.contains(key)
+                    {
+                        (SharedReadResult::Deleted, false)
+                    } else if let Some(ref page_delta_log) = self.page_delta_log {
+                        if let Some(mem_result) = page_delta_log.get(node.as_id() as usize, key) {
+                            let read_result = self.page_delta_read_result_shared(mem_result);
+                            self.maybe_compact_page_delta_on_read(
+                                page_delta_log,
+                                node.as_id() as usize,
+                            );
+                            (read_result, false)
+                        } else if let Some(ref mem_pages) = self.mem_pages {
+                            if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                                (self.page_delta_read_result_shared(mem_result), false)
+                            } else {
+                                (
+                                    self.lookup_leaf_shared_and_note(node, base_leaf, key, true),
+                                    true,
+                                )
+                            }
+                        } else {
+                            (
+                                self.lookup_leaf_shared_and_note(node, base_leaf, key, true),
+                                true,
+                            )
+                        }
+                    } else if let Some(ref mem_pages) = self.mem_pages {
+                        if let Some(mem_result) = mem_pages.get(node.as_id() as usize, key) {
+                            (self.page_delta_read_result_shared(mem_result), false)
+                        } else {
+                            (
+                                self.lookup_leaf_shared_and_note(node, base_leaf, key, true),
+                                true,
+                            )
+                        }
+                    } else {
+                        (
+                            self.lookup_leaf_shared_and_note(node, base_leaf, key, true),
+                            true,
+                        )
+                    }
+                };
+
+                if base_page_hit
+                    && matches!(result, SharedReadResult::Found(_))
+                    && parent.is_some()
+                    && self.should_promote_read()
+                {
+                    if let Ok(x_leaf) = leaf.try_upgrade() {
+                        match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
+                            Ok(_) | Err(TreeError::Locked) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+
+                self.record_point_read_hit(PointReadHitSource::Base);
+                Ok(result)
+            }
+            PageLocation::Null => {
+                self.record_point_read_hit(PointReadHitSource::Base);
+                Ok(SharedReadResult::NotFound)
+            }
+        }
+    }
+
+    fn debug_dump_missing_read_state(&self, key: &[u8]) {
+        if std::env::var_os("BFTREE_DEBUG_MISSING_READ").is_none() {
+            return;
+        }
+
+        fn key_hex(bytes: &[u8]) -> String {
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{:02x}", byte);
+            }
+            out
+        }
+
+        fn leaf_exact_presence(leaf: &LeafNode, key: &[u8]) -> String {
+            let mut found = false;
+            for meta in leaf.meta_iter() {
+                if leaf.get_full_key(meta).as_slice() == key {
+                    found = true;
+                    break;
+                }
+            }
+            let pos = leaf.lower_bound(key) as usize;
+            let candidate = if pos < leaf.meta.meta_count_with_fence() as usize {
+                let meta = leaf.get_kv_meta(pos);
+                key_hex(&leaf.get_full_key(meta))
+            } else {
+                "<end>".to_string()
+            };
+            format!(
+                "exact={} lower_bound={} candidate={}",
+                found, pos, candidate
+            )
+        }
+
+        let route = self.traverse_to_leaf(key, true).ok();
+        let pid = route.as_ref().map(|(pid, _)| pid.as_id());
+
+        let page_delta = self
+            .page_delta_log
+            .as_ref()
+            .zip(pid)
+            .is_some_and(|(log, pid)| log.get(pid as usize, key).is_some());
+        let mem_page = self
+            .mem_pages
+            .as_ref()
+            .zip(pid)
+            .is_some_and(|(pages, pid)| pages.get(pid as usize, key).is_some());
+        let sealed_overlay = self
+            .sealed_overlay
+            .as_ref()
+            .zip(pid)
+            .is_some_and(|(overlay, pid)| overlay.get(pid as usize, key).is_some());
+
+        let leaf_summary = route.as_ref().map(|(pid, _)| {
+            let mut leaf_entry = self.mapping_table().get(pid);
+            match leaf_entry.get_page_location().clone() {
+                PageLocation::Base(offset) => {
+                    let leaf = leaf_entry.load_base_page(offset);
+                    format!(
+                        "pid={} loc=base {}",
+                        pid.as_id(),
+                        leaf_exact_presence(leaf, key)
+                    )
+                }
+                PageLocation::Full(ptr) => {
+                    let leaf = leaf_entry.load_cache_page(ptr);
+                    format!(
+                        "pid={} loc=full {}",
+                        pid.as_id(),
+                        leaf_exact_presence(leaf, key)
+                    )
+                }
+                PageLocation::Mini(ptr) => {
+                    let leaf = leaf_entry.load_cache_page(ptr);
+                    let current = leaf_exact_presence(leaf, key);
+                    let base = if leaf.next_level.is_null() {
+                        "exact=false".to_string()
+                    } else {
+                        let base_leaf = leaf_entry.load_base_page(leaf.next_level.as_offset());
+                        leaf_exact_presence(base_leaf, key)
+                    };
+                    format!(
+                        "pid={} loc=mini current=[{}] base=[{}]",
+                        pid.as_id(),
+                        current,
+                        base
+                    )
+                }
+                PageLocation::Null => format!("pid={} loc=null", pid.as_id()),
+            }
+        });
+
+        eprintln!(
+            "bf-tree missing read: key={} route={} page_delta={} mem_page={} sealed_overlay={}",
+            key_hex(key),
+            leaf_summary.unwrap_or_else(|| "unroutable".to_string()),
+            page_delta,
+            mem_page,
+            sealed_overlay,
+        );
     }
 
     pub(crate) fn resolve_leaf_value_ref_by_pos(
@@ -7015,6 +9922,29 @@ impl BfTree {
             records.push((leaf.get_full_key(meta), value, meta.op_type()));
         }
         records
+    }
+
+    fn materialize_leaf_rewrite_batch(&self, leaf: &LeafNode) -> Option<PageRecords> {
+        let mut changed = false;
+        let mut records = Vec::with_capacity(leaf.meta.meta_count_without_fence() as usize);
+        for meta in leaf.meta_iter() {
+            let value = if let Some(value_ref) = leaf.get_value_ref(meta) {
+                changed = true;
+                // Keep large values external while rerouting this batch. They are
+                // materialized only at the final base-page write step so split/merge
+                // fallback paths do not try to carry multi-KB payloads through
+                // mini-pages again.
+                StoredValue::DurableRef(value_ref)
+            } else {
+                StoredValue::Inline(leaf.get_value(meta).to_vec())
+            };
+            let op_type = match meta.op_type() {
+                OpType::Cache => OpType::Insert,
+                other => other,
+            };
+            records.push((leaf.get_full_key(meta), value, op_type, 0));
+        }
+        changed.then_some(records)
     }
 
     fn read_inner(
@@ -7189,20 +10119,40 @@ impl BfTree {
                     }
                 };
 
-                if let Some(len) = {
-                    let current_leaf = match leaf.get_page_location().clone() {
-                        PageLocation::Base(offset) => leaf.load_base_page(offset),
-                        PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
-                            leaf.load_cache_page(ptr)
+                if let Some(len) = match leaf.get_page_location().clone() {
+                    PageLocation::Base(offset) => {
+                        let current_leaf = leaf.load_base_page(offset);
+                        self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                    }
+                    PageLocation::Full(ptr) => {
+                        let current_leaf = leaf.load_cache_page(ptr);
+                        self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                    }
+                    PageLocation::Mini(ptr) => {
+                        let current_leaf = leaf.load_cache_page(ptr);
+                        if let Some(len) =
+                            self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                        {
+                            Some(len)
+                        } else {
+                            let base_leaf =
+                                leaf.load_base_page(current_leaf.next_level.as_offset());
+                            self.resolve_leaf_value_ref_by_key(base_leaf, key, out_buffer)
                         }
-                        PageLocation::Null => unreachable!("read on null page"),
-                    };
-                    self.resolve_leaf_value_ref_by_key(current_leaf, key, out_buffer)
+                    }
+                    PageLocation::Null => unreachable!("read on null page"),
                 } {
                     let resolved = LeafReadResult::Found(len);
                     self.record_point_read_hit(PointReadHitSource::Base);
-                    if parent.is_none() || !self.should_promote_read() {
-                        return Ok(resolved);
+                    if parent.is_some() && self.should_promote_read() {
+                        let x_leaf = match leaf.try_upgrade() {
+                            Ok(x) => x,
+                            Err(_) => return Ok(resolved),
+                        };
+                        match self.upgrade_to_full_page(node.as_id(), x_leaf, parent.unwrap()) {
+                            Ok(_) | Err(TreeError::Locked) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                     return Ok(resolved);
                 }
@@ -7219,7 +10169,8 @@ impl BfTree {
                     }
                 };
 
-                if self.config.read_record_cache {
+                if self.config.read_record_cache && !self.should_externalize_large_value(v as usize)
+                {
                     // we do record cache.
                     // we roll dice to see if we should insert this value to mini page.
 
@@ -7278,6 +10229,60 @@ impl BfTree {
                 Ok(LeafReadResult::NotFound)
             }
         }
+    }
+
+    fn read_owned_inner(
+        &self,
+        key: &[u8],
+        aggressive_split: bool,
+    ) -> Result<OwnedReadResult, TreeError> {
+        if let Some(result) = self.point_overlay_read_owned(key) {
+            self.record_point_read_hit(PointReadHitSource::PointOverlay);
+            return Ok(result);
+        }
+
+        if let Some(result) = self.sealed_overlay_hashed_read_owned(key) {
+            self.record_point_read_hit(PointReadHitSource::SealedOverlay);
+            return Ok(result);
+        }
+
+        if let Some(result) = self.try_adaptive_owned_hint(key)? {
+            return Ok(result);
+        }
+
+        let (node, parent) = self.traverse_to_leaf(key, aggressive_split)?;
+        let leaf = self.mapping_table().get(&node);
+
+        check_parent!(self, node, parent);
+
+        self.read_owned_from_routed_leaf(key, node, parent, leaf)
+    }
+
+    fn read_shared_inner(
+        &self,
+        key: &[u8],
+        aggressive_split: bool,
+    ) -> Result<SharedReadResult, TreeError> {
+        if let Some(result) = self.point_overlay_read_shared(key) {
+            self.record_point_read_hit(PointReadHitSource::PointOverlay);
+            return Ok(result);
+        }
+
+        if let Some(result) = self.sealed_overlay_hashed_read_shared(key) {
+            self.record_point_read_hit(PointReadHitSource::SealedOverlay);
+            return Ok(result);
+        }
+
+        if let Some(result) = self.try_adaptive_shared_hint(key)? {
+            return Ok(result);
+        }
+
+        let (node, parent) = self.traverse_to_leaf(key, aggressive_split)?;
+        let leaf = self.mapping_table().get(&node);
+
+        check_parent!(self, node, parent);
+
+        self.read_shared_from_routed_leaf(key, node, parent, leaf)
     }
 
     fn upgrade_to_full_page<'a>(
@@ -8829,7 +11834,7 @@ mod tests {
     }
 
     #[test]
-    fn test_wal_recovery_large_values_with_durable_refs_without_persist() {
+    fn test_wal_recovery_large_values_without_persist() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("large-ref-recovery.db");
         let wal_path = dir.path().join("large-ref-recovery-wal");
@@ -8851,8 +11856,8 @@ mod tests {
                 let key = format!("large_{:04}", i);
                 tree.insert(key.as_bytes(), &large_value);
             }
-            // Simulate process crash: do not call persist(). WAL and value-log state
-            // should still be enough to recover after reopen.
+            // Simulate process crash: do not call persist(). WAL state should still be
+            // enough to recover after reopen.
         }
 
         {
@@ -8864,10 +11869,115 @@ mod tests {
                 assert_eq!(
                     result,
                     crate::nodes::leaf_node::LeafReadResult::Found(large_value.len() as u32),
-                    "failed to recover key {} from WAL/value-log replay",
+                    "failed to recover key {} from WAL replay",
                     key
                 );
                 assert_eq!(&buf[..large_value.len()], large_value.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn test_large_values_remain_readable_after_wal_pressure_materialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("large-inline-pressure.db");
+        let wal_path = dir.path().join("large-inline-pressure-wal");
+        let large_value = vec![b'v'; 2048];
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        config.page_delta_value_log_threshold(1024);
+        config.cooperative_checkpoint(true);
+        config.durable_value_read_cache_bytes(32 * 1024 * 1024);
+        config.evict_target_size(64 * 1024);
+        config.mem_pages_max_bytes(512 * 1024 * 1024);
+        config.mem_pages_max_pages(512 * 1024);
+        config.value_log_segment_bytes(64 * 1024 * 1024);
+
+        let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.total_budget(8 * 1024 * 1024);
+        wal_config.max_segment_size(1024 * 1024);
+        wal_config.allow_unbounded_growth(true);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap();
+        for i in 0..5_000u64 {
+            let key = format!("key_{:05}", i);
+            assert!(matches!(
+                tree.insert(key.as_bytes(), &large_value),
+                LeafInsertResult::Success
+            ));
+        }
+
+        let mut buf = vec![0u8; large_value.len()];
+        for i in 0..5_000u64 {
+            let key = format!("key_{:05}", i);
+            let result = tree.read(key.as_bytes(), &mut buf);
+            assert_eq!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::Found(large_value.len() as u32),
+                "missing key after wal-pressure materialization: {}",
+                key
+            );
+            assert_eq!(&buf[..large_value.len()], large_value.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_large_values_ycsb_like_after_leaf_materialization() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("large-inline-ycsb.db");
+        let wal_path = dir.path().join("large-inline-ycsb-wal");
+        let mut value = vec![0u8; 2048];
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        config.page_delta_value_log_threshold(1024);
+        config.cooperative_checkpoint(true);
+
+        let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.total_budget(256 * 1024 * 1024);
+        wal_config.max_segment_size(64 * 1024 * 1024);
+        wal_config.allow_unbounded_growth(true);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap();
+
+        const ITEM_COUNT: u64 = 1_000_000;
+        for i in 0..ITEM_COUNT {
+            value.fill((i & 0xFF) as u8);
+            let key = (i as u128).to_be_bytes();
+            assert!(matches!(
+                tree.insert(&key, &value),
+                LeafInsertResult::Success
+            ));
+        }
+
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut buf = vec![0u8; value.len()];
+        for step in 0..20_000u64 {
+            state ^= state << 7;
+            state ^= state >> 9;
+            state ^= state << 8;
+            let hot_key_space = ITEM_COUNT / 100;
+            let key_id = state % hot_key_space.max(1);
+            let key = (key_id as u128).to_be_bytes();
+
+            if step % 2 == 0 {
+                let result = tree.read(&key, &mut buf);
+                assert!(
+                    matches!(result, crate::nodes::leaf_node::LeafReadResult::Found(_)),
+                    "missing key {} at step {} with result {:?}",
+                    key_id,
+                    step,
+                    result
+                );
+            } else {
+                value.fill(((state >> 8) & 0xFF) as u8);
+                assert!(matches!(
+                    tree.insert(&key, &value),
+                    LeafInsertResult::Success
+                ));
             }
         }
     }
@@ -9360,7 +12470,47 @@ mod tests {
     }
 
     #[test]
-    fn test_large_values_survive_checkpoint_into_durable_value_refs() {
+    fn test_wal_backed_large_value_refs_keep_segments_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("large-wal-ref.db");
+        let wal_path = dir.path().join("large-wal-ref-wal");
+        let large_value = vec![b'v'; 256];
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 512 * 1024);
+            config.cb_min_record_size(4);
+            config.page_delta_value_log_threshold(64);
+            let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+            wal_config
+                .total_budget(16 * 1024)
+                .allow_unbounded_growth(true)
+                .max_segment_size(4 * 1024);
+            config.enable_write_ahead_log(Arc::new(wal_config));
+            config
+        };
+
+        let tree = BfTree::with_config(make_config(), None).unwrap();
+        for i in 0..512u64 {
+            let key = format!("key_{:06}", i);
+            tree.insert(key.as_bytes(), &large_value);
+        }
+
+        let mut buf = vec![0u8; large_value.len()];
+        for i in [0u64, 64, 255, 511] {
+            let key = format!("key_{:06}", i);
+            let result = tree.read(key.as_bytes(), &mut buf);
+            assert_eq!(
+                result,
+                crate::nodes::leaf_node::LeafReadResult::Found(large_value.len() as u32),
+                "failed to read {} after WAL segment rotation",
+                key
+            );
+            assert_eq!(&buf[..large_value.len()], large_value.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_large_values_survive_checkpoint_into_base_pages() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("value-ref.db");
         let wal_path = dir.path().join("value-ref-wal");
@@ -9401,10 +12551,6 @@ mod tests {
                 }
             }
 
-            let value_log_path = wal_path.join("values.log");
-            assert!(value_log_path.exists());
-            assert!(std::fs::metadata(&value_log_path).unwrap().len() > 0);
-
             tree.persist();
         }
 
@@ -9422,8 +12568,6 @@ mod tests {
             let meta = leaf.get_kv_meta(leaf.lower_bound(b"key_000000") as usize);
             assert_eq!(meta.value_len(), DurableValueRef::STORED_LEN as u16);
             assert!(meta.has_external_value_ref());
-            let value_ref = leaf.get_value_ref(meta).expect("missing durable value ref");
-            assert_eq!(value_ref.value_len, large_value.len() as u32);
             let mut buf = vec![0u8; large_value.len()];
             for i in 0..256u64 {
                 let key = format!("key_{:06}", i);
@@ -9438,7 +12582,74 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_reads_durable_value_refs_after_restart() {
+    fn test_overflow_slots_are_reused_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("overflow-reuse.db");
+
+        let make_config = || {
+            let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+            config.cb_min_record_size(4);
+            config.page_delta_value_log_threshold(64);
+            config
+        };
+
+        let lookup_value_ref = |tree: &BfTree, key: &[u8]| -> DurableValueRef {
+            let (pid, _parent) = tree.traverse_to_leaf(key, true).unwrap();
+            let mut leaf_entry = tree.mapping_table().get(&pid);
+            let leaf = match leaf_entry.get_page_location().clone() {
+                PageLocation::Base(offset) => leaf_entry.load_base_page(offset),
+                PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                    leaf_entry.load_cache_page(ptr)
+                }
+                PageLocation::Null => panic!("expected a real leaf page"),
+            };
+            leaf.value_ref_by_key(key)
+                .unwrap_or_else(|| panic!("missing durable value ref for {:?}", key))
+        };
+
+        let original_ref = {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let first_value = vec![b'a'; 256];
+            let second_value = vec![b'b'; 256];
+            assert!(matches!(
+                tree.insert(b"key1", &first_value),
+                LeafInsertResult::Success
+            ));
+            let original_ref = lookup_value_ref(&tree, b"key1");
+            assert!(matches!(
+                tree.insert(b"key1", &second_value),
+                LeafInsertResult::Success
+            ));
+            tree.persist();
+            original_ref
+        };
+
+        {
+            let tree = BfTree::with_config(make_config(), None).unwrap();
+            let third_value = vec![b'c'; 256];
+            assert!(matches!(
+                tree.insert(b"key2", &third_value),
+                LeafInsertResult::Success
+            ));
+            let reused_ref = lookup_value_ref(&tree, b"key2");
+            assert_eq!(
+                reused_ref.blob_pos, original_ref.blob_pos,
+                "expected reopened tree to reuse retired overflow slot"
+            );
+
+            let mut buf = vec![0u8; third_value.len()];
+            let key1 = tree.read(b"key1", &mut buf);
+            assert_eq!(key1, crate::nodes::leaf_node::LeafReadResult::Found(256));
+            assert_eq!(&buf[..256], vec![b'b'; 256].as_slice());
+
+            let key2 = tree.read(b"key2", &mut buf);
+            assert_eq!(key2, crate::nodes::leaf_node::LeafReadResult::Found(256));
+            assert_eq!(&buf[..256], third_value.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_scan_reads_large_values_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("scan-value-ref.db");
         let wal_path = dir.path().join("scan-value-ref-wal");
@@ -9504,5 +12715,38 @@ mod tests {
             }
             assert_eq!(seen, 32);
         }
+    }
+
+    #[test]
+    fn test_read_owned_returns_large_external_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("read-owned.db");
+        let wal_path = dir.path().join("read-owned-wal");
+
+        let mut config = Config::new(db_path.to_str().unwrap(), 1024 * 1024);
+        config.cb_min_record_size(4);
+        config.page_delta_value_log_threshold(64);
+        let mut wal_config = crate::config::WalConfig::new(wal_path.to_str().unwrap());
+        wal_config.segment_size(4 * 1024 * 1024);
+        config.enable_write_ahead_log(Arc::new(wal_config));
+
+        let tree = BfTree::with_config(config, None).unwrap();
+        let value = b"owned-read-".repeat(256);
+
+        tree.insert(b"key", &value);
+
+        let owned = tree.read_owned(b"key");
+        assert_eq!(owned.as_deref(), Some(value.as_slice()));
+
+        let shared = tree.read_shared(b"key");
+        assert_eq!(shared.as_deref(), Some(value.as_slice()));
+
+        let mut buffer = vec![0u8; value.len()];
+        let result = tree.read(b"key", &mut buffer);
+        assert_eq!(
+            result,
+            crate::nodes::leaf_node::LeafReadResult::Found(value.len() as u32)
+        );
+        assert_eq!(&buffer[..value.len()], value.as_slice());
     }
 }

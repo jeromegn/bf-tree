@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 
 use crate::nodes::{InnerNode, InnerNodeBuilder, PageID, INNER_NODE_SIZE};
 use crate::storage::PageLocation;
-use crate::utils::{inner_lock::ReadGuard, BfsVisitor, NodeInfo};
+use crate::utils::{
+    hash::{fx_hash_map, FxHashMap},
+    inner_lock::ReadGuard,
+    BfsVisitor, NodeInfo,
+};
 use crate::BfTree;
 
 const META_MAGIC: &[u8; 8] = b"BFTMETA\0";
@@ -220,11 +224,11 @@ impl BfTree {
     /// Returns (root_page_id, reconstructed inner node pointers mapping)
     pub(crate) fn reconstruct_inner_nodes(
         meta: &TreeMetadata,
-    ) -> (u64, std::collections::HashMap<u64, *mut InnerNode>) {
-        use std::collections::{HashMap, VecDeque};
+    ) -> (u64, FxHashMap<u64, *mut InnerNode>) {
+        use std::collections::VecDeque;
 
         // Deserialize inner nodes and build old_ptr → new_ptr mapping.
-        let mut ptr_map: HashMap<u64, *mut InnerNode> = HashMap::new();
+        let mut ptr_map = fx_hash_map();
         for (old_ptr, data) in &meta.inner_nodes {
             let new_ptr = InnerNodeBuilder::new().build_from_slice(data);
             ptr_map.insert(*old_ptr, new_ptr);

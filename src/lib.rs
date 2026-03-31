@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 #![doc = include_str!("../README.md")]
+mod adaptive_hint;
 mod bench;
+mod blob_cache;
 pub mod circular_buffer;
 mod config;
 mod error;
@@ -39,6 +41,8 @@ mod value_log;
 
 #[doc(hidden)]
 pub use bench::WalAppendBench;
+pub use blob_cache::BlobCacheStats;
+pub use byteview::ByteView;
 pub use config::{Config, StorageBackend, WalConfig};
 pub use error::ConfigError;
 pub use internal_metrics::INTERNAL_METRICS_ENABLED;
@@ -46,8 +50,9 @@ pub use mem_page_store::{MemPageResult, MemPageStore};
 pub use nodes::leaf_node::{LeafReadResult, OpType};
 pub use range_scan::{ScanIter, ScanReturnField};
 pub use tree::{
-    BfTree, LeafInsertResult, OwnedWriteBatch, PageDeltaLogPruneStats, PageDeltaLogStats,
-    PointReadHitStats, ScanIterError, WalMetrics, WriteBatch, WriteBatchError,
+    BfTree, DurableValueLogVacuumConfig, DurableValueLogVacuumHandle, LeafInsertResult,
+    MaintenanceWorkerConfig, MaintenanceWorkerHandle, OwnedWriteBatch, PageDeltaLogPruneStats,
+    PageDeltaLogStats, PointReadHitStats, ScanIterError, WalMetrics, WriteBatch, WriteBatchError,
 };
 pub use wal::WalReader;
 

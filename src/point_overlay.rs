@@ -1,10 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-use dashmap::DashMap;
 
 use crate::nodes::leaf_node::OpType;
 use crate::sync::{Mutex, RwLock};
+use crate::utils::hash::{fx_hash_map, rapid_dash_map, FxHashMap, RapidDashMap};
 
 #[derive(Clone)]
 pub(crate) enum PointOverlayEntry {
@@ -37,10 +36,10 @@ pub(crate) struct PointOverlayQueuedWalRef {
 }
 
 pub(crate) struct PointOverlayStore {
-    inline_u64_entries: Vec<RwLock<HashMap<u64, PointOverlayEntry>>>,
+    inline_u64_entries: Vec<RwLock<FxHashMap<u64, PointOverlayEntry>>>,
     inline_u64_drain_queues: Vec<Mutex<VecDeque<PointOverlayQueuedWalRef>>>,
     inline_u64_drain_cursor: AtomicU64,
-    entries: DashMap<Vec<u8>, PointOverlayEntry>,
+    entries: RapidDashMap<Vec<u8>, PointOverlayEntry>,
     cached_min_wal_pos: AtomicU64,
     cached_min_dirty: AtomicBool,
 }
@@ -51,13 +50,13 @@ impl PointOverlayStore {
     pub(crate) fn new() -> Self {
         Self {
             inline_u64_entries: (0..INLINE_U64_SHARD_COUNT)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(fx_hash_map()))
                 .collect(),
             inline_u64_drain_queues: (0..INLINE_U64_SHARD_COUNT)
                 .map(|_| Mutex::new(VecDeque::new()))
                 .collect(),
             inline_u64_drain_cursor: AtomicU64::new(0),
-            entries: DashMap::new(),
+            entries: rapid_dash_map(),
             cached_min_wal_pos: AtomicU64::new(u64::MAX),
             cached_min_dirty: AtomicBool::new(false),
         }

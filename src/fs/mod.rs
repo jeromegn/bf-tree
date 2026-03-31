@@ -48,6 +48,12 @@ pub(crate) trait VfsImpl: Send + Sync {
         // Default no-op
     }
 
+    /// Reserve raw file headroom for future allocations without consuming offsets yet.
+    /// Default no-op for backends that don't support or need it.
+    fn reserve_bytes(&self, _additional_len: usize) {
+        // Default no-op
+    }
+
     fn open(path: impl AsRef<std::path::Path>) -> Self
     where
         Self: Sized;
@@ -112,6 +118,10 @@ impl OffsetAlloc {
 
     pub(crate) fn alloc(&self, size: usize) -> usize {
         self.next_available_offset.fetch_add(size, Ordering::AcqRel)
+    }
+
+    pub(crate) fn next_available_offset(&self) -> usize {
+        self.next_available_offset.load(Ordering::Acquire)
     }
 
     pub(crate) fn dealloc_offset(&self, _offset: usize) {

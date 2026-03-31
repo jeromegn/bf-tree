@@ -53,6 +53,7 @@ const PREVIEW_SIZE: usize = 2;
 
 const LOW_FENCE_IDX: usize = 0;
 const HIGH_FENCE_IDX: usize = 1;
+const LEAF_LINEAR_SEARCH_THRESHOLD: u16 = 32;
 
 const OP_TYPE_SHIFT: u16 = 14;
 const KEY_LEN_MASK: u16 = 0x3F_FF; // lower 14 bits on the key_len
@@ -66,6 +67,18 @@ const EXTERNAL_VALUE_REF_BIT_MASK: u16 = 0x40_00;
 // lower 14 bits store the physical bytes carried in the leaf page. This still
 // covers the current MAX_VALUE_LEN (16,332B).
 const VALUE_LEN_MASK: u16 = 0x3F_FF;
+
+#[inline]
+fn cmp_small_key_parts(lhs: &[u8], rhs: &[u8]) -> Ordering {
+    let common_len = lhs.len().min(rhs.len());
+    for idx in 0..common_len {
+        let cmp = lhs[idx].cmp(&rhs[idx]);
+        if cmp != Ordering::Equal {
+            return cmp;
+        }
+    }
+    lhs.len().cmp(&rhs.len())
+}
 
 pub(crate) fn common_prefix_len(low_fence: &[u8], high_fence: &[u8]) -> u16 {
     let mut prefix_len = 0;
@@ -105,7 +118,6 @@ impl LeafKVMeta {
         for i in 0..std::cmp::min(key.len().saturating_sub(prefix_len as usize), PREVIEW_SIZE) {
             meta.preview_bytes[i] = key[i + prefix_len as usize];
         }
-
         // The initial value is not referenced, this is important because during the Garbage reclaim of the delta chain,
         // we will call Insert to reset the states, which calls this function.
         meta.clear_ref();
@@ -399,6 +411,83 @@ impl LeafNode {
         }
     }
 
+    #[inline]
+    fn fixed_width_be_u64_cmp(
+        &self,
+        meta: &LeafKVMeta,
+        search_key_postfix: &[u8],
+    ) -> Option<Ordering> {
+        let remaining_len = meta.get_key_len() as usize - self.prefix_len as usize;
+        if remaining_len != 8 || search_key_postfix.len() != 8 {
+            return None;
+        }
+        let remaining_key = self.get_remaining_key(meta);
+        let lhs = u64::from_be_bytes(remaining_key.try_into().expect("8-byte key"));
+        let rhs = u64::from_be_bytes(search_key_postfix.try_into().expect("8-byte key"));
+        Some(lhs.cmp(&rhs))
+    }
+
+    #[inline]
+    fn fixed_width_prefixed_be_u64_value(&self, meta: &LeafKVMeta, prefix_u64: u64) -> Option<u64> {
+        if meta.get_key_len() as usize != std::mem::size_of::<u64>() {
+            return None;
+        }
+        let remaining_key = self.get_remaining_key(meta);
+        let remaining_u64 = u64::from_be_bytes(remaining_key.try_into().expect("8-byte key"));
+        Some(prefix_u64 | remaining_u64)
+    }
+
+    #[inline]
+    fn fixed_width_prefixed_be_u64_cmp(
+        &self,
+        meta: &LeafKVMeta,
+        search_key_u64: u64,
+        prefix_u64: u64,
+    ) -> Option<Ordering> {
+        Some(
+            self.fixed_width_prefixed_be_u64_value(meta, prefix_u64)?
+                .cmp(&search_key_u64),
+        )
+    }
+
+    #[inline]
+    pub(crate) fn full_key_be_u64(&self, meta: &LeafKVMeta) -> Option<u64> {
+        if meta.get_key_len() as usize != std::mem::size_of::<u64>() {
+            return None;
+        }
+        let prefix = self.get_prefix();
+        let remaining = self.get_remaining_key(meta);
+        let mut key = [0u8; std::mem::size_of::<u64>()];
+        let prefix_len = prefix.len();
+        key[..prefix_len].copy_from_slice(prefix);
+        key[prefix_len..prefix_len + remaining.len()].copy_from_slice(remaining);
+        Some(u64::from_be_bytes(key))
+    }
+
+    #[inline]
+    fn lookup_result_from_meta(&self, kv_meta: &LeafKVMeta) -> LeafLookupResult<'_> {
+        if !kv_meta.is_referenced() {
+            kv_meta.mark_as_ref();
+        }
+
+        if kv_meta.op_type().is_absent() {
+            return LeafLookupResult::Deleted;
+        }
+
+        let logical_len = self.get_logical_value_len(kv_meta) as u32;
+        if let Some(value_ref) = self.get_value_ref(kv_meta) {
+            LeafLookupResult::FoundExternal {
+                value_ref,
+                logical_len,
+            }
+        } else {
+            LeafLookupResult::FoundInline {
+                value: self.get_value(kv_meta),
+                logical_len,
+            }
+        }
+    }
+
     pub(crate) fn get_prefix(&self) -> &[u8] {
         let m = self.get_kv_meta(LOW_FENCE_IDX);
         let key_offset = m.get_offset();
@@ -562,9 +651,11 @@ impl LeafNode {
         if pos < value_count_with_fence as usize {
             let prefix_len = self.prefix_len as usize;
             let pos_meta = self.get_kv_meta(pos);
-            let pos_key = self.get_remaining_key(pos_meta);
             let search_key_postfix = &key[prefix_len..];
-            if pos_key.cmp(search_key_postfix) == Ordering::Equal {
+            let key_cmp = self
+                .fixed_width_be_u64_cmp(pos_meta, search_key_postfix)
+                .unwrap_or_else(|| self.get_remaining_key(pos_meta).cmp(search_key_postfix));
+            if key_cmp == Ordering::Equal {
                 counter!(LeafInsertDuplicate);
                 if op_type == OpType::Delete {
                     let pos_meta = self.get_kv_meta_mut(pos);
@@ -1255,6 +1346,21 @@ impl LeafNode {
     /// By convention, key_cmp(meta, key) returns the ordering matching the expression meta <operator> key if true.
     #[inline]
     pub(crate) fn key_cmp(&self, meta: &LeafKVMeta, key: &[u8]) -> Ordering {
+        let search_key_postfix = &key[self.prefix_len as usize..];
+        if key.len() == std::mem::size_of::<u64>()
+            && meta.get_key_len() as usize == std::mem::size_of::<u64>()
+        {
+            let search_key_u64 = u64::from_be_bytes(key.try_into().expect("8-byte key"));
+            return self
+                .full_key_be_u64(meta)
+                .expect("8-byte key")
+                .cmp(&search_key_u64);
+        }
+
+        if let Some(cmp) = self.fixed_width_be_u64_cmp(meta, search_key_postfix) {
+            return cmp;
+        }
+
         let search_key_prefix = &key[(self.prefix_len as usize)..]
             [..std::cmp::min(key.len() - self.prefix_len as usize, PREVIEW_SIZE)];
 
@@ -1262,12 +1368,11 @@ impl LeafNode {
             PREVIEW_SIZE,
             meta.get_key_len() as usize - self.prefix_len as usize,
         )];
-        let mut cmp = prefix_key.cmp(search_key_prefix);
+        let mut cmp = cmp_small_key_parts(prefix_key, search_key_prefix);
 
         // If the prefix matches, compare the full key
         if cmp == Ordering::Equal {
             let full_key = self.get_remaining_key(meta);
-            let search_key_postfix = &key[self.prefix_len as usize..];
             cmp = full_key.cmp(search_key_postfix);
         }
         cmp
@@ -1301,26 +1406,26 @@ impl LeafNode {
     pub(crate) fn lower_bound(&self, key: &[u8]) -> u16 {
         let mut lower = self.first_meta_pos_after_fence();
         let mut upper = self.meta.meta_count_with_fence();
-
-        let search_key_prefix = &key[(self.prefix_len as usize)..]
-            [..std::cmp::min(key.len() - self.prefix_len as usize, PREVIEW_SIZE)];
+        if upper.saturating_sub(lower) <= LEAF_LINEAR_SEARCH_THRESHOLD {
+            return self.linear_lower_bound(key);
+        }
+        let prefix_len = self.prefix_len as usize;
+        let search_key_postfix = &key[prefix_len..];
+        let search_key_prefix =
+            &key[prefix_len..][..std::cmp::min(key.len() - prefix_len, PREVIEW_SIZE)];
 
         debug_assert!(key.len() >= self.prefix_len as usize);
 
         while lower < upper {
             let mid = lower + (upper - lower) / 2;
             let key_meta = self.get_kv_meta(mid as usize);
+            let prefix_key = &key_meta.preview_bytes
+                [..std::cmp::min(PREVIEW_SIZE, key_meta.get_key_len() as usize - prefix_len)];
+            let mut cmp = cmp_small_key_parts(prefix_key, search_key_prefix);
 
-            let prefix_key = &key_meta.preview_bytes[..std::cmp::min(
-                PREVIEW_SIZE,
-                key_meta.get_key_len() as usize - self.prefix_len as usize,
-            )];
-            let mut cmp = prefix_key.cmp(search_key_prefix);
-
-            // If the prefix matches, compare the full key
+            // If prefix compare is the same, we need to compare the full key.
             if cmp == Ordering::Equal {
                 let remaining_key = self.get_remaining_key(key_meta);
-                let search_key_postfix = &key[self.prefix_len as usize..];
                 cmp = remaining_key.cmp(search_key_postfix);
             }
 
@@ -1702,6 +1807,139 @@ impl LeafNode {
         true
     }
 
+    pub(crate) fn materialize_external_value_refs<F>(&mut self, mut resolve: F) -> bool
+    where
+        F: FnMut(DurableValueRef, &mut Vec<u8>) -> usize,
+    {
+        let mut records = Vec::new();
+        let mut changed = false;
+
+        for meta in self.meta_iter() {
+            let op_type = meta.op_type();
+            let key = self.get_full_key(meta);
+            let value = if let Some(value_ref) = self.get_value_ref(meta) {
+                changed = true;
+                let mut value = vec![0u8; value_ref.value_len as usize];
+                let len = resolve(value_ref, &mut value);
+                value.truncate(len);
+                value
+            } else {
+                self.get_value(meta).to_vec()
+            };
+            records.push((key, value, op_type));
+        }
+
+        if !changed {
+            return false;
+        }
+
+        let has_fence = self.has_fence();
+        let (low_fence, high_fence) = if has_fence {
+            (self.get_low_fence_key(), self.get_high_fence_key())
+        } else {
+            (vec![], vec![])
+        };
+        let node_size = self.meta.node_size;
+        let owner_pid = self.owner_pid();
+        let cache_only = self.meta.is_cache_only_leaf();
+
+        self.initialize(
+            &low_fence,
+            &high_fence,
+            node_size as usize,
+            self.next_level,
+            has_fence,
+            cache_only,
+        );
+        if let Some(owner_pid) = owner_pid {
+            self.set_owner_pid(owner_pid);
+        }
+
+        for (key, value, op_type) in records {
+            let inserted = self.insert(&key, &value, op_type, 0);
+            assert!(inserted);
+        }
+
+        true
+    }
+
+    pub(crate) fn try_materialize_external_value_refs<F>(&mut self, mut resolve: F) -> bool
+    where
+        F: FnMut(DurableValueRef, &mut Vec<u8>) -> usize,
+    {
+        let mut records = Vec::new();
+        let mut changed = false;
+
+        for meta in self.meta_iter() {
+            let op_type = meta.op_type();
+            let key = self.get_full_key(meta);
+            let value = if let Some(value_ref) = self.get_value_ref(meta) {
+                changed = true;
+                let mut value = vec![0u8; value_ref.value_len as usize];
+                let len = resolve(value_ref, &mut value);
+                value.truncate(len);
+                value
+            } else {
+                self.get_value(meta).to_vec()
+            };
+            records.push((key, value, op_type));
+        }
+
+        if !changed {
+            return false;
+        }
+
+        let has_fence = self.has_fence();
+        let (low_fence, high_fence) = if has_fence {
+            (self.get_low_fence_key(), self.get_high_fence_key())
+        } else {
+            (vec![], vec![])
+        };
+        let node_size = self.meta.node_size as usize;
+        let owner_pid = self.owner_pid();
+        let cache_only = self.meta.is_cache_only_leaf();
+        let next_level = self.next_level;
+
+        let temp_ptr = Self::make_base_page(node_size);
+        let temp_ref = unsafe { &mut *temp_ptr };
+        temp_ref.initialize(
+            &low_fence,
+            &high_fence,
+            node_size,
+            next_level,
+            has_fence,
+            cache_only,
+        );
+        if let Some(owner_pid) = owner_pid {
+            temp_ref.set_owner_pid(owner_pid);
+        }
+
+        let mut fits = true;
+        for (key, value, op_type) in &records {
+            if !temp_ref.insert(key, value, *op_type, 0) {
+                fits = false;
+                break;
+            }
+        }
+
+        if fits {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    temp_ptr as *const u8,
+                    self as *mut Self as *mut u8,
+                    node_size,
+                );
+            }
+        }
+
+        let layout = Layout::from_size_align(node_size, std::mem::align_of::<LeafNode>()).unwrap();
+        unsafe {
+            std::alloc::dealloc(temp_ptr as *mut u8, layout);
+        }
+
+        fits
+    }
+
     /// For mini page only.
     /// After consolidation, every tombstone records are removed, every insert records become cache records.
     #[allow(dead_code)]
@@ -1851,6 +2089,10 @@ impl LeafNode {
         self.read_by_key_inner(search_key, out_buffer, true)
     }
 
+    pub(crate) fn lookup_by_key(&self, search_key: &[u8]) -> LeafLookupResult<'_> {
+        self.lookup_by_key_inner(search_key, true)
+    }
+
     /// Read by key.
     #[must_use]
     pub(crate) fn read_by_key_inner(
@@ -1859,6 +2101,30 @@ impl LeafNode {
         out_buffer: &mut [u8],
         binary_search: bool,
     ) -> LeafReadResult {
+        match self.lookup_by_key_inner(search_key, binary_search) {
+            LeafLookupResult::Deleted => LeafReadResult::Deleted,
+            LeafLookupResult::NotFound => LeafReadResult::NotFound,
+            LeafLookupResult::FoundInline { value, logical_len } => {
+                out_buffer[..value.len()].copy_from_slice(value);
+                LeafReadResult::Found(logical_len)
+            }
+            LeafLookupResult::FoundExternal {
+                value_ref,
+                logical_len,
+            } => {
+                let encoded = value_ref.encode();
+                out_buffer[..encoded.len()].copy_from_slice(&encoded);
+                LeafReadResult::Found(logical_len)
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn lookup_by_key_inner(
+        &self,
+        search_key: &[u8],
+        binary_search: bool,
+    ) -> LeafLookupResult<'_> {
         let val_count = self.meta.meta_count_with_fence();
         let pos = if binary_search {
             self.lower_bound(search_key)
@@ -1868,31 +2134,22 @@ impl LeafNode {
 
         if pos >= val_count {
             counter!(LeafNotFoundDueToRange);
-            return LeafReadResult::NotFound;
+            return LeafLookupResult::NotFound;
         }
 
         let kv_meta = self.get_kv_meta(pos as usize);
-        let target_key = self.get_remaining_key(kv_meta);
 
-        // If the key is not already referenced, we need to mark it as referenced.
-        if !kv_meta.is_referenced() {
-            kv_meta.mark_as_ref();
-        }
-
-        let input_post_key = &search_key[self.prefix_len as usize..];
-        let cmp = target_key.cmp(input_post_key);
+        let prefix_len = self.prefix_len as usize;
+        let input_post_key = &search_key[prefix_len..];
+        let cmp = self
+            .fixed_width_be_u64_cmp(kv_meta, input_post_key)
+            .unwrap_or_else(|| self.get_remaining_key(kv_meta).cmp(input_post_key));
 
         if cmp != Ordering::Equal {
             counter!(LeafNotFoundDueToKey);
-            LeafReadResult::NotFound
+            LeafLookupResult::NotFound
         } else {
-            if kv_meta.op_type().is_absent() {
-                return LeafReadResult::Deleted;
-            }
-            let val_len = self.get_logical_value_len(kv_meta) as u32;
-            let val_ref = self.get_value(kv_meta);
-            out_buffer[..val_ref.len()].copy_from_slice(val_ref);
-            LeafReadResult::Found(val_len)
+            self.lookup_result_from_meta(kv_meta)
         }
     }
 
@@ -2207,6 +2464,19 @@ pub enum LeafReadResult {
     InvalidKey,
 }
 
+pub(crate) enum LeafLookupResult<'a> {
+    Deleted,
+    NotFound,
+    FoundInline {
+        value: &'a [u8],
+        logical_len: u32,
+    },
+    FoundExternal {
+        value_ref: DurableValueRef,
+        logical_len: u32,
+    },
+}
+
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
@@ -2300,6 +2570,27 @@ mod tests {
 
         meta.mark_as_deleted();
         assert!(meta.is_deleted());
+    }
+
+    #[test]
+    fn test_lower_bound_matches_linear_lower_bound_for_dense_u64_leaf() {
+        let leaf = unsafe { &mut *LeafNode::make_base_page(4096) };
+
+        for n in 0u64..40 {
+            let key = n.to_be_bytes();
+            assert!(leaf.insert(&key, &key, OpType::Insert, 8));
+        }
+
+        for n in 0u64..48 {
+            let key = n.to_be_bytes();
+            assert_eq!(leaf.lower_bound(&key), leaf.linear_lower_bound(&key));
+        }
+
+        let max_key = u64::MAX.to_be_bytes();
+        assert_eq!(
+            leaf.lower_bound(&max_key),
+            leaf.linear_lower_bound(&max_key)
+        );
     }
 
     /// This test verifies that the merge split key divides

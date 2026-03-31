@@ -27,7 +27,7 @@ use crate::{
         inner_lock::ReadGuard,
         rw_lock::{RwLockReadGuard, RwLockWriteGuard},
     },
-    value_log::StoredValueRef,
+    value_log::{DurableValueRef, StoredValueRef},
 };
 use core::panic;
 use std::{
@@ -182,18 +182,27 @@ pub(crate) trait LeafOperations {
         mini_page_binary_search: bool,
         cache_only: bool,
     ) -> ReadResult {
+        fn retry_linear_on_miss(leaf: &LeafNode, key: &[u8], out_buffer: &mut [u8]) -> LeafResult {
+            let out = leaf.read_by_key(key, out_buffer);
+            if matches!(out, LeafResult::NotFound) {
+                leaf.read_by_key_inner(key, out_buffer, false)
+            } else {
+                out
+            }
+        }
+
         let page_loc = self.get_page_location();
 
         let next_level = match page_loc {
             PageLocation::Base(offset) => {
                 let base_ref = self.load_base_page(*offset);
-                let out = base_ref.read_by_key(key, out_buffer);
+                let out = retry_linear_on_miss(base_ref, key, out_buffer);
                 return ReadResult::Base(out);
             }
             PageLocation::Full(ptr) => {
                 counter!(FullPageRead);
                 let base_ref = self.load_cache_page(*ptr);
-                let out = base_ref.read_by_key(key, out_buffer);
+                let out = retry_linear_on_miss(base_ref, key, out_buffer);
                 histogram!(HitMiniPage, base_ref.meta.node_size as u64);
                 return ReadResult::Full(out);
             }
@@ -201,6 +210,11 @@ pub(crate) trait LeafOperations {
                 counter!(MiniPageRead);
                 let mini_page = self.load_cache_page(*ptr);
                 let out = mini_page.read_by_key_inner(key, out_buffer, mini_page_binary_search);
+                let out = if matches!(out, LeafResult::NotFound) {
+                    mini_page.read_by_key_inner(key, out_buffer, false)
+                } else {
+                    out
+                };
                 histogram!(HitMiniPage, mini_page.meta.node_size as u64);
                 match out {
                     LeafResult::Found(_) | LeafResult::Deleted | LeafResult::InvalidKey => {
@@ -225,7 +239,7 @@ pub(crate) trait LeafOperations {
 
         let base_ref = self.load_base_page(next_level.as_offset());
 
-        let out = base_ref.read_by_key(key, out_buffer);
+        let out = retry_linear_on_miss(base_ref, key, out_buffer);
         ReadResult::Base(out)
     }
 
@@ -508,6 +522,25 @@ impl<'a> LeafEntryXLocked<'a> {
         mut leaf_timing: Option<&mut LeafInsertPathTiming>,
         restart_metrics: Option<&WalMetrics>,
     ) -> Result<(), TreeError> {
+        let old_visible_value_ref = if durable_value_log.is_some() {
+            self.visible_external_value_ref_by_key(key, *cache_only)
+        } else {
+            None
+        };
+        macro_rules! retire_old_visible_ref {
+            () => {
+                if let (Some(value_log), Some(old_ref)) = (durable_value_log, old_visible_value_ref)
+                {
+                    if !matches!(
+                        value,
+                        StoredValueRef::DurableRef(new_ref)
+                            if op_type != OpType::Delete && new_ref == old_ref
+                    ) {
+                        value_log.retire_value_ref(old_ref);
+                    }
+                }
+            };
+        }
         let page_loc = self.raw_guard.deref().clone();
         match page_loc {
             PageLocation::Base(offset) => {
@@ -543,6 +576,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 .root_base_ns
                                 .saturating_add(t_branch.elapsed().as_nanos() as u64);
                         }
+                        retire_old_visible_ref!();
                         return Ok(());
                     }
                 }
@@ -581,6 +615,7 @@ impl<'a> LeafEntryXLocked<'a> {
                         .base_to_cache_ns
                         .saturating_add(t_branch.elapsed().as_nanos() as u64);
                 }
+                retire_old_visible_ref!();
                 Ok(())
             }
             PageLocation::Full(ptr) => {
@@ -603,6 +638,7 @@ impl<'a> LeafEntryXLocked<'a> {
                             .cache_direct_ns
                             .saturating_add(t_branch.elapsed().as_nanos() as u64);
                     }
+                    retire_old_visible_ref!();
                     return Ok(());
                 }
 
@@ -653,6 +689,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                     .cache_direct_ns
                                     .saturating_add(t_branch.elapsed().as_nanos() as u64);
                             }
+                            retire_old_visible_ref!();
                             return Ok(());
                         }
                     }
@@ -674,6 +711,7 @@ impl<'a> LeafEntryXLocked<'a> {
                             .cache_direct_ns
                             .saturating_add(t_branch.elapsed().as_nanos() as u64);
                     }
+                    retire_old_visible_ref!();
                     return Ok(());
                 }
 
@@ -722,6 +760,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 .cache_upgrade_ns
                                 .saturating_add(t_branch.elapsed().as_nanos() as u64);
                         }
+                        retire_old_visible_ref!();
                         Ok(())
                     }
                     None => {
@@ -757,6 +796,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                         .cache_direct_ns
                                         .saturating_add(t_branch.elapsed().as_nanos() as u64);
                                 }
+                                retire_old_visible_ref!();
                                 return Ok(());
                             }
 
@@ -844,6 +884,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                                     t_branch.elapsed().as_nanos() as u64,
                                                 );
                                         }
+                                        retire_old_visible_ref!();
                                         return Ok(());
                                     }
                                     _ => {
@@ -967,6 +1008,30 @@ impl<'a> LeafEntryXLocked<'a> {
             }
         };
         unreachable!()
+    }
+
+    fn visible_external_value_ref_by_key(
+        &mut self,
+        key: &[u8],
+        cache_only: bool,
+    ) -> Option<DurableValueRef> {
+        match self.raw_guard.deref().clone() {
+            PageLocation::Base(offset) => self.load_base_page(offset).value_ref_by_key(key),
+            PageLocation::Full(ptr) => self.load_cache_page(ptr).value_ref_by_key(key),
+            PageLocation::Mini(ptr) => {
+                let (mini_ref, base_offset) = {
+                    let mini_page = self.load_cache_page(ptr);
+                    (
+                        mini_page.value_ref_by_key(key),
+                        (!cache_only).then(|| mini_page.next_level.as_offset()),
+                    )
+                };
+                mini_ref.or_else(|| {
+                    base_offset.and_then(|offset| self.load_base_page(offset).value_ref_by_key(key))
+                })
+            }
+            PageLocation::Null => None,
+        }
     }
 
     pub(crate) fn merge_mini_page_and_dealloc(

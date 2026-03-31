@@ -2,8 +2,8 @@
 // Licensed under the MIT license.
 
 use crate::metric::RecorderImpl;
+use crate::utils::hash::{fx_hash_map, FxHashMap};
 use serde::{ser::SerializeStruct, Serialize, Serializer};
-use std::collections::HashMap;
 use variant_count::VariantCount;
 
 #[repr(u8)]
@@ -13,9 +13,17 @@ pub enum Histogram {
     HitMiniPage = 1,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct HistogramRecorder {
-    histograms: [HashMap<u16, usize>; Histogram::VARIANT_COUNT],
+    histograms: [FxHashMap<u16, usize>; Histogram::VARIANT_COUNT],
+}
+
+impl Default for HistogramRecorder {
+    fn default() -> Self {
+        Self {
+            histograms: std::array::from_fn(|_| fx_hash_map()),
+        }
+    }
 }
 
 impl HistogramRecorder {

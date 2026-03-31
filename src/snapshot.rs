@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
@@ -25,8 +25,12 @@ use crate::{
     storage::{make_vfs, LeafStorage, PageLocation, PageTable},
     sync::atomic::{AtomicBool, AtomicU64},
     tree::eviction_callback,
-    utils::{inner_lock::ReadGuard, BfsVisitor, NodeInfo},
-    value_log::ValueLog,
+    utils::{
+        hash::{fx_hash_map, rapid_dash_set},
+        inner_lock::ReadGuard,
+        BfsVisitor, NodeInfo,
+    },
+    value_log::{PersistedFreeValueSlot, ValueLog},
     wal::{LogEntry, LogEntryImpl, WriteAheadLog},
     BfTree, Config, StorageBackend, WalReader,
 };
@@ -154,7 +158,7 @@ impl BfTree {
         if root_page_id.is_inner_node_pointer() {
             let inner_mapping: Vec<(*const InnerNode, usize)> =
                 read_vec_from_offset(bf_meta.inner_offset, bf_meta.inner_size, &vfs);
-            let mut inner_map = HashMap::new();
+            let mut inner_map = fx_hash_map();
 
             for m in inner_mapping {
                 inner_map.insert(m.0, m.1);
@@ -217,34 +221,13 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
-        let page_delta_value_log =
-            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("page mode WAL must exist")
-                            .dir_path()
-                            .join("page_delta_values.log"),
-                    )
-                    .expect("failed to initialize page-delta value log"),
-                ))
-            } else {
-                None
-            };
-        let durable_value_log =
-            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("durable value log requires WAL")
-                            .dir_path()
-                            .join("values.log"),
-                    )
-                    .expect("failed to initialize durable value log"),
-                ))
-            } else {
-                None
-            };
+        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX).then(|| {
+            Arc::new(ValueLog::new_vfs_with_free_slots(
+                storage.vfs.clone(),
+                load_persisted_free_slots(&bf_meta, &storage.vfs),
+            ))
+        });
+        let page_delta_value_log = None;
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
@@ -271,6 +254,13 @@ impl BfTree {
         } else {
             None
         };
+        let durable_value_read_cache = (config.durable_value_read_cache_bytes > 0
+            && (durable_value_log.is_some() || wal.is_some()))
+        .then(|| {
+            Arc::new(crate::blob_cache::BlobCache::new(
+                config.durable_value_read_cache_bytes,
+            ))
+        });
         let point_overlay_enabled = AtomicBool::new(wal.is_some() && config.point_wal_overlay);
         let point_overlay_materialize_cursor =
             AtomicU64::new(wal.as_ref().map(|wal| wal.current_wal_pos()).unwrap_or(0));
@@ -280,6 +270,8 @@ impl BfTree {
             wal,
             page_delta_value_log,
             durable_value_log,
+            durable_value_read_cache,
+            adaptive_leaf_hints: crate::adaptive_hint::AdaptiveLeafHintCache::new(),
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
@@ -287,6 +279,10 @@ impl BfTree {
             point_overlay,
             point_overlay_enabled,
             point_overlay_materialize_cursor,
+            leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
+            leaf_materialize_cursor: AtomicU64::new(0),
+            leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
@@ -297,7 +293,10 @@ impl BfTree {
             foreground_evict_wait: crate::tree::ForegroundEvictWait::new(),
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             cooperative_checkpoint_seq: AtomicU64::new(0),
-            tombstones: dashmap::DashSet::new(),
+            maintenance_worker_active: AtomicBool::new(false),
+            maintenance_worker_requested: AtomicBool::new(false),
+            maintenance_worker_thread: std::sync::Mutex::new(None),
+            tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
@@ -354,7 +353,7 @@ impl BfTree {
         if root_page_id.is_inner_node_pointer() {
             let inner_mapping: Vec<(*const InnerNode, usize)> =
                 read_vec_from_offset(bf_meta.inner_offset, bf_meta.inner_size, &vfs);
-            let mut inner_map = HashMap::new();
+            let mut inner_map = fx_hash_map();
             for m in inner_mapping {
                 inner_map.insert(m.0, m.1);
             }
@@ -419,34 +418,13 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
-        let page_delta_value_log =
-            if use_page_delta_log && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("page mode WAL must exist")
-                            .dir_path()
-                            .join("page_delta_values.log"),
-                    )
-                    .expect("failed to initialize page-delta value log"),
-                ))
-            } else {
-                None
-            };
-        let durable_value_log =
-            if wal.is_some() && config.page_delta_value_log_threshold != usize::MAX {
-                Some(Arc::new(
-                    ValueLog::new(
-                        wal.as_ref()
-                            .expect("durable value log requires WAL")
-                            .dir_path()
-                            .join("values.log"),
-                    )
-                    .expect("failed to initialize durable value log"),
-                ))
-            } else {
-                None
-            };
+        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX).then(|| {
+            Arc::new(ValueLog::new_vfs_with_free_slots(
+                storage.vfs.clone(),
+                load_persisted_free_slots(&bf_meta, &storage.vfs),
+            ))
+        });
+        let page_delta_value_log = None;
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
             Some(MemPageStore::new())
@@ -464,6 +442,13 @@ impl BfTree {
         } else {
             None
         };
+        let durable_value_read_cache = (config.durable_value_read_cache_bytes > 0
+            && (durable_value_log.is_some() || wal.is_some()))
+        .then(|| {
+            Arc::new(crate::blob_cache::BlobCache::new(
+                config.durable_value_read_cache_bytes,
+            ))
+        });
         let point_overlay_enabled = AtomicBool::new(wal.is_some() && config.point_wal_overlay);
         let point_overlay_materialize_cursor =
             AtomicU64::new(wal.as_ref().map(|wal| wal.current_wal_pos()).unwrap_or(0));
@@ -489,6 +474,8 @@ impl BfTree {
             wal,
             page_delta_value_log,
             durable_value_log,
+            durable_value_read_cache,
+            adaptive_leaf_hints: crate::adaptive_hint::AdaptiveLeafHintCache::new(),
             commit_visibility_lock: std::sync::RwLock::new(()),
             mem_pages,
             page_delta_log,
@@ -496,6 +483,10 @@ impl BfTree {
             point_overlay,
             point_overlay_enabled,
             point_overlay_materialize_cursor,
+            leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
+            leaf_materialize_cursor: AtomicU64::new(0),
+            leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
             write_load_full_page: true,
             cache_only: false,
             mini_page_size_classes: size_classes,
@@ -506,7 +497,10 @@ impl BfTree {
             foreground_evict_wait: crate::tree::ForegroundEvictWait::new(),
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             cooperative_checkpoint_seq: AtomicU64::new(0),
-            tombstones: dashmap::DashSet::new(),
+            maintenance_worker_active: AtomicBool::new(false),
+            maintenance_worker_requested: AtomicBool::new(false),
+            maintenance_worker_thread: std::sync::Mutex::new(None),
+            tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
@@ -562,8 +556,20 @@ impl BfTree {
         }
 
         let (leaf_offset, leaf_size) = serialize_vec_to_disk(&leaf_mapping, &self.storage.vfs);
+        let overflow_free_slots = self
+            .durable_value_log
+            .as_ref()
+            .map(|value_log| value_log.persisted_free_slots())
+            .unwrap_or_default();
+        let (overflow_free_list_offset, overflow_free_list_size) =
+            serialize_vec_to_disk(&overflow_free_slots, &self.storage.vfs);
 
-        let file_size = (leaf_offset + align_to_sector_size(leaf_size)) as u64;
+        let file_size = snapshot_file_size(
+            leaf_offset,
+            leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
+        );
 
         let metadata = BfTreeMeta {
             magic_begin: *BF_TREE_MAGIC_BEGIN,
@@ -572,6 +578,8 @@ impl BfTree {
             inner_size,
             leaf_offset,
             leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
             file_size,
             magic_end: *BF_TREE_MAGIC_END,
         };
@@ -641,8 +649,20 @@ impl BfTree {
         }
 
         let (leaf_offset, leaf_size) = serialize_vec_to_disk(&leaf_mapping, &self.storage.vfs);
+        let overflow_free_slots = self
+            .durable_value_log
+            .as_ref()
+            .map(|value_log| value_log.persisted_free_slots())
+            .unwrap_or_default();
+        let (overflow_free_list_offset, overflow_free_list_size) =
+            serialize_vec_to_disk(&overflow_free_slots, &self.storage.vfs);
 
-        let file_size = (leaf_offset + align_to_sector_size(leaf_size)) as u64;
+        let file_size = snapshot_file_size(
+            leaf_offset,
+            leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
+        );
 
         let metadata = BfTreeMeta {
             magic_begin: *BF_TREE_MAGIC_BEGIN,
@@ -651,6 +671,8 @@ impl BfTree {
             inner_size,
             leaf_offset,
             leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
             file_size,
             magic_end: *BF_TREE_MAGIC_END,
         };
@@ -786,6 +808,8 @@ struct BfTreeMeta {
     inner_size: usize,
     leaf_offset: usize,
     leaf_size: usize,
+    overflow_free_list_offset: usize,
+    overflow_free_list_size: usize,
     file_size: u64,
     magic_end: [u8; 14],
 }
@@ -802,6 +826,46 @@ impl BfTreeMeta {
         assert_eq!(self.magic_begin, *BF_TREE_MAGIC_BEGIN);
         assert_eq!(self.magic_end, *BF_TREE_MAGIC_END);
     }
+}
+
+fn load_persisted_free_slots(
+    meta: &BfTreeMeta,
+    vfs: &Arc<dyn VfsImpl>,
+) -> Vec<PersistedFreeValueSlot> {
+    if meta.overflow_free_list_offset == 0 || meta.overflow_free_list_size == 0 {
+        return Vec::new();
+    }
+    let end = meta
+        .overflow_free_list_offset
+        .saturating_add(align_to_sector_size(meta.overflow_free_list_size)) as u64;
+    if meta.overflow_free_list_offset < DISK_PAGE_SIZE
+        || !meta
+            .overflow_free_list_offset
+            .is_multiple_of(DISK_PAGE_SIZE)
+        || !meta
+            .overflow_free_list_size
+            .is_multiple_of(std::mem::size_of::<PersistedFreeValueSlot>())
+        || end > meta.file_size
+    {
+        return Vec::new();
+    }
+    read_vec_from_offset(
+        meta.overflow_free_list_offset,
+        meta.overflow_free_list_size,
+        vfs,
+    )
+}
+
+fn snapshot_file_size(
+    leaf_offset: usize,
+    leaf_size: usize,
+    overflow_free_list_offset: usize,
+    overflow_free_list_size: usize,
+) -> u64 {
+    let leaf_end = leaf_offset.saturating_add(align_to_sector_size(leaf_size));
+    let overflow_end =
+        overflow_free_list_offset.saturating_add(align_to_sector_size(overflow_free_list_size));
+    leaf_end.max(overflow_end) as u64
 }
 
 /// Returns starting offset and total size written to disk.

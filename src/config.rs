@@ -58,7 +58,9 @@ pub struct Config {
     pub(crate) point_wal_overlay: bool,
     pub(crate) cooperative_checkpoint: bool,
     pub(crate) page_delta_value_log_threshold: usize,
+    pub(crate) durable_value_read_cache_bytes: usize,
     pub(crate) slow_insert_trace_threshold_ns: u64,
+    pub(crate) stall_trace_threshold_ns: u64,
 }
 
 impl Clone for Config {
@@ -89,7 +91,9 @@ impl Clone for Config {
             point_wal_overlay: self.point_wal_overlay,
             cooperative_checkpoint: self.cooperative_checkpoint,
             page_delta_value_log_threshold: self.page_delta_value_log_threshold,
+            durable_value_read_cache_bytes: self.durable_value_read_cache_bytes,
             slow_insert_trace_threshold_ns: self.slow_insert_trace_threshold_ns,
+            stall_trace_threshold_ns: self.stall_trace_threshold_ns,
         }
     }
 }
@@ -165,7 +169,9 @@ impl Default for Config {
             point_wal_overlay: false,
             cooperative_checkpoint: false,
             page_delta_value_log_threshold: usize::MAX,
+            durable_value_read_cache_bytes: 0,
             slow_insert_trace_threshold_ns: 0,
+            stall_trace_threshold_ns: 0,
         }
     }
 }
@@ -235,7 +241,9 @@ impl Config {
             point_wal_overlay: false,
             cooperative_checkpoint: false,
             page_delta_value_log_threshold: usize::MAX,
+            durable_value_read_cache_bytes: 0,
             slow_insert_trace_threshold_ns: 0,
+            stall_trace_threshold_ns: 0,
         }
     }
 
@@ -399,6 +407,20 @@ impl Config {
         self
     }
 
+    pub fn value_log_segment_bytes(&mut self, _size: usize) -> &mut Self {
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Size of the bounded read-through cache for large externalized values.
+    /// This is separate from the mini-page circular buffer and only caches the
+    /// raw value bytes behind durable/WAL-backed value refs.
+    pub fn durable_value_read_cache_bytes(&mut self, bytes: usize) -> &mut Self {
+        self.durable_value_read_cache_bytes = bytes;
+        self
+    }
+
     /// Default: disabled (0)
     ///
     /// Emit a structured trace log for any insert that takes at least this many
@@ -414,6 +436,24 @@ impl Config {
     /// nanoseconds end-to-end.
     pub fn slow_insert_trace_threshold_ns(&mut self, threshold_ns: u64) -> &mut Self {
         self.slow_insert_trace_threshold_ns = threshold_ns;
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit diagnostic logs for checkpoint/WAL operations that exceed this many
+    /// milliseconds. Intended for debugging rare global stalls.
+    pub fn stall_trace_ms(&mut self, threshold_ms: u64) -> &mut Self {
+        self.stall_trace_threshold_ns = threshold_ms.saturating_mul(1_000_000);
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit diagnostic logs for checkpoint/WAL operations that exceed this many
+    /// nanoseconds. Intended for debugging rare global stalls.
+    pub fn stall_trace_threshold_ns(&mut self, threshold_ns: u64) -> &mut Self {
+        self.stall_trace_threshold_ns = threshold_ns;
         self
     }
 
@@ -615,6 +655,7 @@ pub struct WalConfig {
     pub(crate) allow_unbounded_growth: bool,
     pub(crate) max_segment_size: Option<usize>,
     pub(crate) storage_backend: StorageBackend,
+    pub(crate) stall_trace_threshold_ns: u64,
 }
 
 impl WalConfig {
@@ -633,6 +674,7 @@ impl WalConfig {
             allow_unbounded_growth: false,
             max_segment_size: None,
             storage_backend: StorageBackend::Std,
+            stall_trace_threshold_ns: 0,
         }
     }
 
@@ -690,6 +732,24 @@ impl WalConfig {
     /// Change the storage backend for potentially better performance, e.g., IoUring on Linux.
     pub fn storage_backend(&mut self, backend: StorageBackend) -> &mut Self {
         self.storage_backend = backend;
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit diagnostic logs for WAL operations that exceed this many
+    /// milliseconds. Intended for debugging rare global stalls.
+    pub fn stall_trace_ms(&mut self, threshold_ms: u64) -> &mut Self {
+        self.stall_trace_threshold_ns = threshold_ms.saturating_mul(1_000_000);
+        self
+    }
+
+    /// Default: disabled (0)
+    ///
+    /// Emit diagnostic logs for WAL operations that exceed this many
+    /// nanoseconds. Intended for debugging rare global stalls.
+    pub fn stall_trace_threshold_ns(&mut self, threshold_ns: u64) -> &mut Self {
+        self.stall_trace_threshold_ns = threshold_ns;
         self
     }
 }

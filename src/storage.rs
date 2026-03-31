@@ -168,6 +168,10 @@ impl PageTable {
         PageTableIter::new(self)
     }
 
+    pub(crate) fn peek_next_id(&self) -> u64 {
+        self.table.peek_next_id()
+    }
+
     /// Add a mini-page into the mapping table
     pub(crate) fn insert_mini_page_mapping(
         &self,

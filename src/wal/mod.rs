@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
@@ -31,6 +31,7 @@ use operations::parse_batch_marker;
 const NO_LIVE_POS: u64 = 0;
 const MIN_SEGMENT_FILE_SIZE: usize = 1024 * 1024;
 const MAX_SEGMENT_FILE_SIZE: usize = 16 * 1024 * 1024;
+const MAX_CACHED_SEALED_SEGMENT_FILES: usize = 128;
 const PAGE_DELTA_VALUE_BLOB_TAG: u8 = 0xFF;
 const PAGE_DELTA_VALUE_BLOB_HEADER_LEN: usize = 9;
 
@@ -68,9 +69,79 @@ struct WalState {
     segments: BTreeMap<u64, WalSegmentMeta>,
 }
 
+#[derive(Default)]
+struct ReclaimResult {
+    freed_space: bool,
+    deleted_segments: Vec<(u64, PathBuf)>,
+}
+
+impl ReclaimResult {
+    fn merge(&mut self, other: Self) {
+        self.freed_space |= other.freed_space;
+        self.deleted_segments.extend(other.deleted_segments);
+    }
+}
+
+#[derive(Default)]
+struct SealedSegmentFileCache {
+    files: BTreeMap<u64, Arc<std::fs::File>>,
+    lru: VecDeque<u64>,
+}
+
+impl SealedSegmentFileCache {
+    fn get(&mut self, segment_id: u64) -> Option<Arc<std::fs::File>> {
+        let file = self.files.get(&segment_id).cloned();
+        if file.is_some() {
+            self.touch(segment_id);
+        }
+        file
+    }
+
+    fn insert(&mut self, segment_id: u64, file: Arc<std::fs::File>) -> Arc<std::fs::File> {
+        if let Some(existing) = self.files.get(&segment_id).cloned() {
+            self.touch(segment_id);
+            return existing;
+        }
+
+        self.files.insert(segment_id, Arc::clone(&file));
+        self.touch(segment_id);
+        self.evict_overflow();
+        file
+    }
+
+    fn remove(&mut self, segment_id: u64) {
+        self.files.remove(&segment_id);
+        self.lru.retain(|id| *id != segment_id);
+    }
+
+    fn clear(&mut self) {
+        self.files.clear();
+        self.lru.clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    fn touch(&mut self, segment_id: u64) {
+        self.lru.retain(|id| *id != segment_id);
+        self.lru.push_back(segment_id);
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.files.len() > MAX_CACHED_SEALED_SEGMENT_FILES {
+            let Some(oldest) = self.lru.pop_front() else {
+                break;
+            };
+            self.files.remove(&oldest);
+        }
+    }
+}
+
 pub(crate) struct WriteAheadLog {
     state: Mutex<WalState>,
-    sealed_segment_files: Mutex<BTreeMap<u64, Arc<std::fs::File>>>,
+    sealed_segment_files: Mutex<SealedSegmentFileCache>,
     space_available: Condvar,
     next_lsn: AtomicU64,
     total_appended_bytes: AtomicU64,
@@ -108,7 +179,7 @@ impl WriteAheadLog {
         });
         Arc::new(Self {
             state: Mutex::new(state),
-            sealed_segment_files: Mutex::new(BTreeMap::new()),
+            sealed_segment_files: Mutex::new(SealedSegmentFileCache::default()),
             space_available: Condvar::new(),
             next_lsn: AtomicU64::new(0),
             total_appended_bytes: AtomicU64::new(0),
@@ -124,6 +195,24 @@ impl WriteAheadLog {
 
     pub(crate) fn dir_path(&self) -> &Path {
         &self.config.file_path
+    }
+
+    fn stall_trace_threshold_ns(&self) -> u64 {
+        self.config.stall_trace_threshold_ns
+    }
+
+    fn maybe_log_stall(&self, kind: &str, total_ns: u64, details: impl FnOnce() -> String) {
+        let threshold_ns = self.stall_trace_threshold_ns();
+        if threshold_ns == 0 || total_ns < threshold_ns {
+            return;
+        }
+
+        eprintln!(
+            "bf-tree stall: wal {} total={:.1}ms {}",
+            kind,
+            total_ns as f64 / 1_000_000.0,
+            details()
+        );
     }
 
     fn scan_entries(&self, min_lsn: u64) -> Vec<(Vec<u8>, StoredValue, OpType)> {
@@ -300,10 +389,10 @@ impl WriteAheadLog {
             lock_wait_ns += lock_wait_elapsed;
             lock_wait_max_ns = lock_wait_max_ns.max(lock_wait_elapsed);
             let locked_start = std::time::Instant::now();
-            let mut reclaimed_space = false;
+            let mut reclaim_result = ReclaimResult::default();
 
             let reclaim_start = std::time::Instant::now();
-            reclaimed_space |= self.reclaim_locked(&mut state, false);
+            reclaim_result.merge(self.reclaim_locked(&mut state, false));
             reclaim_ns += reclaim_start.elapsed().as_nanos() as u64;
 
             if state.active_len + required_bytes > self.segment_file_size {
@@ -312,22 +401,35 @@ impl WriteAheadLog {
                     .expect("Failed to rotate WAL");
                 rotate_ns += rotate_start.elapsed().as_nanos() as u64;
                 let reclaim_start = std::time::Instant::now();
-                reclaimed_space |= self.reclaim_locked(&mut state, false);
+                reclaim_result.merge(self.reclaim_locked(&mut state, false));
                 reclaim_ns += reclaim_start.elapsed().as_nanos() as u64;
             }
 
             if state.used_bytes + required_bytes > self.append_budget_limit() {
                 locked_ns += locked_start.elapsed().as_nanos() as u64;
-                if reclaimed_space {
-                    self.space_available.notify_all();
-                }
+                let used_before_wait = state.used_bytes;
+                drop(state);
+                self.finish_reclaim_result(reclaim_result);
                 let wait_start = std::time::Instant::now();
+                let mut state = self.state.lock().unwrap();
                 state = self.space_available.wait(state).unwrap();
+                let used_after_wait = state.used_bytes;
                 drop(state);
                 let wait_elapsed = wait_start.elapsed().as_nanos() as u64;
                 wait_ns += wait_elapsed;
                 wait_max_ns = wait_max_ns.max(wait_elapsed);
                 wait_loops += 1;
+                self.maybe_log_stall("append_wait", wait_elapsed, || {
+                    format!(
+                        "required={}B used_before={:.1}MB used_after={:.1}MB budget={:.1}MB overcommit={:.1}MB loops={}",
+                        required_bytes,
+                        used_before_wait as f64 / 1_048_576.0,
+                        used_after_wait as f64 / 1_048_576.0,
+                        self.total_budget as f64 / 1_048_576.0,
+                        self.overcommit_budget as f64 / 1_048_576.0,
+                        wait_loops
+                    )
+                });
                 continue;
             }
 
@@ -357,9 +459,8 @@ impl WriteAheadLog {
             write_end_sentinel(&mut state.active_mmap, active_len);
             write_ns += write_start.elapsed().as_nanos() as u64;
             locked_ns += locked_start.elapsed().as_nanos() as u64;
-            if reclaimed_space {
-                self.space_available.notify_all();
-            }
+            drop(state);
+            self.finish_reclaim_result(reclaim_result);
 
             self.total_appended_bytes
                 .fetch_add(required_bytes as u64, Ordering::Relaxed);
@@ -420,6 +521,18 @@ impl WriteAheadLog {
             .active_mmap
             .flush_async()
             .expect("Failed to flush active WAL segment");
+    }
+
+    pub(crate) fn fsync_active(&self) {
+        let state = self.state.lock().unwrap();
+        state
+            .active_mmap
+            .flush()
+            .expect("Failed to flush active WAL segment");
+        state
+            .active_file
+            .sync_data()
+            .expect("Failed to fsync active WAL segment");
     }
 
     pub(crate) fn fsync(&self) {
@@ -528,7 +641,7 @@ impl WriteAheadLog {
                     &state.active_mmap,
                     offset,
                     state.active_len,
-                    key_len,
+                    Some(key_len),
                     out_buffer,
                     durable_value_log,
                 );
@@ -542,7 +655,53 @@ impl WriteAheadLog {
             &file,
             offset,
             segment_len,
-            key_len,
+            Some(key_len),
+            out_buffer,
+            durable_value_log,
+        )
+    }
+
+    pub(crate) fn read_write_value_by_wal_pos(
+        &self,
+        wal_pos: u64,
+        out_buffer: &mut [u8],
+        durable_value_log: Option<&ValueLog>,
+    ) -> std::io::Result<(usize, OpType)> {
+        let segment_id = wal_segment_id(wal_pos);
+        let offset = wal_offset(wal_pos);
+
+        let (segment_path, segment_len) = {
+            let state = self.state.lock().unwrap();
+            let meta = state.segments.get(&segment_id).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "WAL segment {} not found for wal_pos {}",
+                        segment_id, wal_pos
+                    ),
+                )
+            })?;
+
+            if segment_id == state.active_id {
+                return read_value_from_segment_slice(
+                    &state.active_mmap,
+                    offset,
+                    state.active_len,
+                    None,
+                    out_buffer,
+                    durable_value_log,
+                );
+            } else {
+                (meta.path.clone(), meta.len)
+            }
+        };
+
+        let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
+        read_value_from_segment_file(
+            &file,
+            offset,
+            segment_len,
+            None,
             out_buffer,
             durable_value_log,
         )
@@ -647,7 +806,17 @@ impl WriteAheadLog {
     pub(crate) fn set_oldest_live_pos(&self, pos: Option<u64>) {
         self.oldest_live_pos
             .store(pos.unwrap_or(NO_LIVE_POS), Ordering::Release);
+        let reclaim_start = std::time::Instant::now();
         self.reclaim();
+        let reclaim_ns = reclaim_start.elapsed().as_nanos() as u64;
+        self.maybe_log_stall("reclaim", reclaim_ns, || {
+            format!(
+                "oldest_live_pos={} used={:.1}MB segments={}",
+                pos.unwrap_or(NO_LIVE_POS),
+                self.used_bytes() as f64 / 1_048_576.0,
+                self.segment_count()
+            )
+        });
     }
 
     pub(crate) fn advance_safe_cursor(&self, new_safe_pos: usize) {
@@ -658,14 +827,13 @@ impl WriteAheadLog {
 
     fn reclaim(&self) {
         let mut state = self.state.lock().unwrap();
-        let freed = self.reclaim_locked(&mut state, true);
+        let reclaim_result = self.reclaim_locked(&mut state, true);
         drop(state);
-        if freed {
-            self.space_available.notify_all();
-        }
+        self.finish_reclaim_result(reclaim_result);
     }
 
-    fn reclaim_locked(&self, state: &mut WalState, allow_active_reset: bool) -> bool {
+    fn reclaim_locked(&self, state: &mut WalState, allow_active_reset: bool) -> ReclaimResult {
+        let mut result = ReclaimResult::default();
         let used_before = state.used_bytes;
         let oldest_live = self.oldest_live_pos.load(Ordering::Acquire);
         if oldest_live == NO_LIVE_POS {
@@ -675,8 +843,9 @@ impl WriteAheadLog {
                 .filter_map(|(id, meta)| meta.sealed.then_some(*id))
                 .collect();
             for id in sealed_ids {
-                self.remove_cached_segment_file(id);
-                delete_segment_locked(state, id);
+                if let Some(meta) = detach_segment_locked(state, id) {
+                    result.deleted_segments.push((id, meta.path));
+                }
             }
             if allow_active_reset && state.active_len > 0 {
                 state.used_bytes = state.used_bytes.saturating_sub(state.active_len);
@@ -686,7 +855,8 @@ impl WriteAheadLog {
                 }
                 write_end_sentinel(&mut state.active_mmap, 0);
             }
-            return state.used_bytes < used_before;
+            result.freed_space = state.used_bytes < used_before;
+            return result;
         }
 
         let live_segment_id = wal_segment_id(oldest_live);
@@ -696,10 +866,33 @@ impl WriteAheadLog {
             .filter_map(|(id, meta)| (*id < live_segment_id && meta.sealed).then_some(*id))
             .collect();
         for id in reclaimable {
-            self.remove_cached_segment_file(id);
-            delete_segment_locked(state, id);
+            if let Some(meta) = detach_segment_locked(state, id) {
+                result.deleted_segments.push((id, meta.path));
+            }
         }
-        state.used_bytes < used_before
+        result.freed_space = state.used_bytes < used_before;
+        result
+    }
+
+    fn finish_reclaim_result(&self, reclaim_result: ReclaimResult) {
+        let deleted_count = reclaim_result.deleted_segments.len();
+        let unlink_start = std::time::Instant::now();
+        if reclaim_result.freed_space {
+            self.space_available.notify_all();
+        }
+        for (segment_id, path) in reclaim_result.deleted_segments {
+            self.remove_cached_segment_file(segment_id);
+            let _ = std::fs::remove_file(path);
+        }
+        let unlink_ns = unlink_start.elapsed().as_nanos() as u64;
+        self.maybe_log_stall("unlink", unlink_ns, || {
+            format!(
+                "deleted_segments={} used={:.1}MB segments={}",
+                deleted_count,
+                self.used_bytes() as f64 / 1_048_576.0,
+                self.segment_count()
+            )
+        });
     }
 
     fn cached_sealed_segment_file(
@@ -707,33 +900,26 @@ impl WriteAheadLog {
         segment_id: u64,
         path: &Path,
     ) -> std::io::Result<Arc<std::fs::File>> {
-        if let Some(file) = self
-            .sealed_segment_files
-            .lock()
-            .unwrap()
-            .get(&segment_id)
-            .cloned()
-        {
+        if let Some(file) = self.sealed_segment_files.lock().unwrap().get(segment_id) {
             return Ok(file);
         }
 
         let opened = Arc::new(std::fs::OpenOptions::new().read(true).open(path)?);
         let mut cache = self.sealed_segment_files.lock().unwrap();
-        Ok(cache
-            .entry(segment_id)
-            .or_insert_with(|| Arc::clone(&opened))
-            .clone())
+        Ok(cache.insert(segment_id, opened))
     }
 
     fn remove_cached_segment_file(&self, segment_id: u64) {
-        self.sealed_segment_files
-            .lock()
-            .unwrap()
-            .remove(&segment_id);
+        self.sealed_segment_files.lock().unwrap().remove(segment_id);
     }
 
     fn clear_cached_segment_files(&self) {
         self.sealed_segment_files.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    fn cached_segment_file_count(&self) -> usize {
+        self.sealed_segment_files.lock().unwrap().len()
     }
 
     fn append_budget_limit(&self) -> usize {
@@ -741,6 +927,10 @@ impl WriteAheadLog {
             return usize::MAX;
         }
         self.total_budget.saturating_add(self.overcommit_budget)
+    }
+
+    pub(crate) fn segment_count(&self) -> usize {
+        self.state.lock().unwrap().segments.len()
     }
 }
 fn compute_segment_file_size(total_budget: usize) -> usize {
@@ -778,11 +968,44 @@ fn wal_offset(pos: u64) -> usize {
     (pos & u32::MAX as u64) as usize
 }
 
+pub(crate) fn wal_pos_is_at_least_bytes_behind(
+    head: u64,
+    candidate: u64,
+    min_distance_bytes: u64,
+    segment_file_size: usize,
+) -> bool {
+    if min_distance_bytes == 0 {
+        return true;
+    }
+    let segment_file_size = segment_file_size.max(1) as u64;
+    let head_segment = wal_segment_id(head);
+    let candidate_segment = wal_segment_id(candidate);
+    if candidate_segment > head_segment {
+        return false;
+    }
+
+    let head_offset = wal_offset(head) as u64;
+    let candidate_offset = wal_offset(candidate) as u64;
+    let distance = if head_segment == candidate_segment {
+        head_offset.saturating_sub(candidate_offset)
+    } else {
+        head_offset
+            .saturating_add(
+                head_segment
+                    .saturating_sub(candidate_segment)
+                    .saturating_sub(1)
+                    .saturating_mul(segment_file_size),
+            )
+            .saturating_add(segment_file_size.saturating_sub(candidate_offset))
+    };
+    distance >= min_distance_bytes
+}
+
 fn read_value_from_segment_slice(
     segment_data: &[u8],
     offset: usize,
     segment_len: usize,
-    key_len: usize,
+    key_len: Option<usize>,
     out_buffer: &mut [u8],
     durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
@@ -822,7 +1045,7 @@ fn read_value_from_segment_file(
     file: &std::fs::File,
     offset: usize,
     segment_len: usize,
-    key_len: usize,
+    key_len: Option<usize>,
     out_buffer: &mut [u8],
     durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
@@ -850,14 +1073,16 @@ fn read_value_from_segment_file(
     let op_type = decode_op_type(prefix[4])?;
     let flags = prefix[5];
 
-    if stored_key_len != key_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "WAL point-overlay key length mismatch: expected {}, found {}",
-                key_len, stored_key_len
-            ),
-        ));
+    if let Some(key_len) = key_len {
+        if stored_key_len != key_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "WAL point-overlay key length mismatch: expected {}, found {}",
+                    key_len, stored_key_len
+                ),
+            ));
+        }
     }
     if 6 + stored_key_len + value_len != header.log_len - LogHeader::size() {
         return Err(std::io::Error::new(
@@ -947,7 +1172,7 @@ fn read_entry_from_segment_file(
 
 fn read_value_from_data(
     data: &[u8],
-    key_len: usize,
+    key_len: Option<usize>,
     out_buffer: &mut [u8],
     durable_value_log: Option<&ValueLog>,
 ) -> std::io::Result<(usize, OpType)> {
@@ -963,14 +1188,16 @@ fn read_value_from_data(
     let op_type = decode_op_type(data[4])?;
     let flags = data[5];
 
-    if stored_key_len != key_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "WAL point-overlay key length mismatch: expected {}, found {}",
-                key_len, stored_key_len
-            ),
-        ));
+    if let Some(key_len) = key_len {
+        if stored_key_len != key_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "WAL point-overlay key length mismatch: expected {}, found {}",
+                    key_len, stored_key_len
+                ),
+            ));
+        }
     }
     if 6 + stored_key_len + value_len != data.len() {
         return Err(std::io::Error::new(
@@ -1535,14 +1762,13 @@ fn rotate_locked(
     Ok(())
 }
 
-fn delete_segment_locked(state: &mut WalState, id: u64) {
+fn detach_segment_locked(state: &mut WalState, id: u64) -> Option<WalSegmentMeta> {
     if id == state.active_id {
-        return;
+        return None;
     }
-    if let Some(meta) = state.segments.remove(&id) {
-        state.used_bytes = state.used_bytes.saturating_sub(meta.len);
-        let _ = std::fs::remove_file(meta.path);
-    }
+    let meta = state.segments.remove(&id)?;
+    state.used_bytes = state.used_bytes.saturating_sub(meta.len);
+    Some(meta)
 }
 
 fn reset_locked(anchor: &Path, state: &mut WalState) -> std::io::Result<()> {
@@ -1895,6 +2121,32 @@ mod tests {
         wal.remove_cached_segment_file(42);
         let third = wal.cached_sealed_segment_file(42, &segment_path).unwrap();
         assert!(!Arc::ptr_eq(&first, &third));
+
+        wal.clear_cached_segment_files();
+        let _ = std::fs::remove_dir_all(&wal.config.file_path);
+    }
+
+    #[test]
+    fn sealed_segment_file_cache_is_bounded() {
+        let wal = make_test_wal("wal_segment_cache_bounded.log", 4096);
+
+        let first_path = wal.config.file_path.join(segment_file_name(1));
+        std::fs::write(&first_path, b"first").unwrap();
+        let first = wal.cached_sealed_segment_file(1, &first_path).unwrap();
+
+        for id in 2..=(MAX_CACHED_SEALED_SEGMENT_FILES as u64 + 8) {
+            let path = wal.config.file_path.join(segment_file_name(id));
+            std::fs::write(&path, b"cached").unwrap();
+            let _ = wal.cached_sealed_segment_file(id, &path).unwrap();
+        }
+
+        assert_eq!(
+            wal.cached_segment_file_count(),
+            MAX_CACHED_SEALED_SEGMENT_FILES
+        );
+
+        let reopened = wal.cached_sealed_segment_file(1, &first_path).unwrap();
+        assert!(!Arc::ptr_eq(&first, &reopened));
 
         wal.clear_cached_segment_files();
         let _ = std::fs::remove_dir_all(&wal.config.file_path);

@@ -149,6 +149,27 @@ impl<'a> InnerNodeBuilder<'a> {
 }
 
 impl InnerNode {
+    #[inline]
+    fn fixed_width_be_u64_value(&self, meta: &InnerKVMeta) -> Option<u64> {
+        if meta.key_len as usize != std::mem::size_of::<u64>() {
+            return None;
+        }
+        let post_key = self.get_post_key_ref(meta);
+        let mut bytes = [0u8; std::mem::size_of::<u64>()];
+        bytes[..InnerKVMeta::KEY_LOOK_AHEAD_SIZE].copy_from_slice(&meta.key_prefix);
+        bytes[InnerKVMeta::KEY_LOOK_AHEAD_SIZE..].copy_from_slice(post_key);
+        Some(u64::from_be_bytes(bytes))
+    }
+
+    #[inline]
+    fn fixed_width_be_u64_cmp(&self, key: &[u8], meta: &InnerKVMeta) -> Option<Ordering> {
+        if key.len() != std::mem::size_of::<u64>() {
+            return None;
+        }
+        let search = u64::from_be_bytes(key.try_into().expect("8-byte key"));
+        Some(self.fixed_width_be_u64_value(meta)?.cmp(&search))
+    }
+
     pub(crate) fn free_node(ptr: *mut InnerNode) {
         let layout = std::alloc::Layout::from_size_align(INNER_NODE_SIZE, INNER_NODE_SIZE).unwrap();
         unsafe { std::alloc::dealloc(ptr as *mut u8, layout) }
@@ -265,6 +286,10 @@ impl InnerNode {
     }
 
     fn key_compare(&self, key: &[u8], meta: &InnerKVMeta) -> Ordering {
+        if let Some(cmp) = self.fixed_width_be_u64_cmp(key, meta) {
+            return cmp;
+        }
+
         let search_key_prefix = &key[0..std::cmp::min(InnerKVMeta::KEY_LOOK_AHEAD_SIZE, key.len())];
         let search_key_postfix = &key[std::cmp::min(InnerKVMeta::KEY_LOOK_AHEAD_SIZE, key.len())..];
         let prefix_key = &meta.key_prefix
@@ -291,18 +316,23 @@ impl InnerNode {
             let mid = lower + (upper - lower) / 2;
             let key_meta = self.get_kv_meta(mid);
 
-            let prefix_key = &key_meta.key_prefix
-                [0..std::cmp::min(InnerKVMeta::KEY_LOOK_AHEAD_SIZE, key_meta.key_len as usize)];
+            let cmp = if let Some(cmp) = self.fixed_width_be_u64_cmp(key, key_meta) {
+                cmp
+            } else {
+                let prefix_key = &key_meta.key_prefix
+                    [0..std::cmp::min(InnerKVMeta::KEY_LOOK_AHEAD_SIZE, key_meta.key_len as usize)];
 
-            let mut cmp = prefix_key.cmp(search_key_prefix);
+                let mut cmp = prefix_key.cmp(search_key_prefix);
 
-            // If prefix compare is the same, we need to compare the full key.
-            if cmp == Ordering::Equal
-                && (key_meta.key_len > InnerKVMeta::KEY_LOOK_AHEAD_SIZE as u16)
-            {
-                let rest_key = self.get_post_key_ref(key_meta);
-                cmp = rest_key.cmp(search_key_postfix);
-            }
+                // If prefix compare is the same, we need to compare the full key.
+                if cmp == Ordering::Equal
+                    && (key_meta.key_len > InnerKVMeta::KEY_LOOK_AHEAD_SIZE as u16)
+                {
+                    let rest_key = self.get_post_key_ref(key_meta);
+                    cmp = rest_key.cmp(search_key_postfix);
+                }
+                cmp
+            };
 
             match cmp {
                 Ordering::Greater => {
@@ -375,7 +405,8 @@ impl InnerNode {
                 .add(pos * std::mem::size_of::<InnerKVMeta>()) as *mut InnerKVMeta) = new_meta;
 
             std::ptr::copy_nonoverlapping(
-                key.as_ptr().add(InnerKVMeta::KEY_LOOK_AHEAD_SIZE),
+                key.as_ptr()
+                    .add(std::cmp::min(key.len(), InnerKVMeta::KEY_LOOK_AHEAD_SIZE)),
                 pair_ptr,
                 post_key_len,
             );

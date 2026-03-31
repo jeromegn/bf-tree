@@ -5,9 +5,14 @@ use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::{fs::VfsImpl, nodes::DISK_PAGE_SIZE};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DurableValueRef {
     pub(crate) blob_pos: u64,
     pub(crate) value_len: u32,
@@ -199,8 +204,77 @@ struct ValueLogState {
     len: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PersistedFreeValueSlot {
+    pub(crate) blob_pos: u64,
+    pub(crate) alloc_size: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct AppendValueStats {
+    pub(crate) total_ns: u64,
+    pub(crate) alloc_ns: u64,
+    pub(crate) write_ns: u64,
+    pub(crate) reused_slot: bool,
+    pub(crate) alloc_size: usize,
+}
+
+struct VfsValueLogState {
+    vfs: Arc<dyn VfsImpl>,
+    free_offsets_by_size: Mutex<std::collections::BTreeMap<usize, Vec<usize>>>,
+    last_packed_alloc_size: AtomicUsize,
+}
+
+enum ValueLogBackend {
+    File(Mutex<ValueLogState>),
+    Vfs(VfsValueLogState),
+}
+
 pub(crate) struct ValueLog {
-    state: Mutex<ValueLogState>,
+    backend: ValueLogBackend,
+}
+
+const MIN_PACKED_VALUE_SLOT_SIZE: usize = 512;
+
+fn align_allocation_size(value_len: usize) -> usize {
+    if value_len == 0 {
+        return DISK_PAGE_SIZE;
+    }
+    if value_len < DISK_PAGE_SIZE {
+        return value_len
+            .max(MIN_PACKED_VALUE_SLOT_SIZE)
+            .next_power_of_two()
+            .min(DISK_PAGE_SIZE);
+    }
+    value_len.div_ceil(DISK_PAGE_SIZE) * DISK_PAGE_SIZE
+}
+
+fn allocate_vfs_blob_offset(
+    state: &VfsValueLogState,
+    free_offsets_by_size: &mut std::collections::BTreeMap<usize, Vec<usize>>,
+    alloc_size: usize,
+) -> (usize, bool) {
+    if let Some(offset) = free_offsets_by_size
+        .get_mut(&alloc_size)
+        .and_then(|offsets| offsets.pop())
+    {
+        return (offset, true);
+    }
+
+    if alloc_size < DISK_PAGE_SIZE {
+        let page_offset = state.vfs.alloc_offset(DISK_PAGE_SIZE);
+        let slots_per_page = DISK_PAGE_SIZE / alloc_size;
+        if slots_per_page > 1 {
+            let offsets = free_offsets_by_size.entry(alloc_size).or_default();
+            for slot_idx in (1..slots_per_page).rev() {
+                offsets.push(page_offset + slot_idx * alloc_size);
+            }
+        }
+        return (page_offset, false);
+    }
+
+    (state.vfs.alloc_offset(alloc_size), false)
 }
 
 impl ValueLog {
@@ -216,16 +290,102 @@ impl ValueLog {
             .open(&path)?;
         let len = file.metadata()?.len();
         Ok(Self {
-            state: Mutex::new(ValueLogState { file, len }),
+            backend: ValueLogBackend::File(Mutex::new(ValueLogState { file, len })),
         })
     }
 
+    pub(crate) fn new_vfs(vfs: Arc<dyn VfsImpl>) -> Self {
+        Self::new_vfs_with_free_slots(vfs, Vec::new())
+    }
+
+    pub(crate) fn new_vfs_with_free_slots(
+        vfs: Arc<dyn VfsImpl>,
+        free_slots: Vec<PersistedFreeValueSlot>,
+    ) -> Self {
+        let mut free_offsets_by_size = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for slot in free_slots {
+            let Ok(alloc_size) = usize::try_from(slot.alloc_size) else {
+                continue;
+            };
+            let Ok(blob_pos) = usize::try_from(slot.blob_pos) else {
+                continue;
+            };
+            if alloc_size == 0 {
+                continue;
+            }
+            free_offsets_by_size
+                .entry(alloc_size)
+                .or_default()
+                .push(blob_pos);
+        }
+        Self {
+            backend: ValueLogBackend::Vfs(VfsValueLogState {
+                vfs,
+                free_offsets_by_size: Mutex::new(free_offsets_by_size),
+                last_packed_alloc_size: AtomicUsize::new(0),
+            }),
+        }
+    }
+
     pub(crate) fn append_blob(&self, values: &[u8]) -> io::Result<u64> {
-        let mut state = self.state.lock().expect("value log poisoned");
-        let pos = state.len;
-        write_all_at(&state.file, values, pos)?;
-        state.len = state.len.saturating_add(values.len() as u64);
-        Ok(pos)
+        Ok(self.append_blob_with_stats(values)?.0)
+    }
+
+    pub(crate) fn append_blob_with_stats(
+        &self,
+        values: &[u8],
+    ) -> io::Result<(u64, AppendValueStats)> {
+        let total_start = std::time::Instant::now();
+        match &self.backend {
+            ValueLogBackend::File(state) => {
+                let mut state = state.lock().expect("value log poisoned");
+                let pos = state.len;
+                let write_start = std::time::Instant::now();
+                write_all_at(&state.file, values, pos)?;
+                let write_ns = write_start.elapsed().as_nanos() as u64;
+                state.len = state.len.saturating_add(values.len() as u64);
+                Ok((
+                    pos,
+                    AppendValueStats {
+                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        alloc_ns: 0,
+                        write_ns,
+                        reused_slot: false,
+                        alloc_size: values.len(),
+                    },
+                ))
+            }
+            ValueLogBackend::Vfs(state) => {
+                let alloc_size = align_allocation_size(values.len());
+                if alloc_size < DISK_PAGE_SIZE {
+                    state.last_packed_alloc_size.store(alloc_size, Ordering::Release);
+                }
+                let alloc_start = std::time::Instant::now();
+                let (offset, reused_slot) = {
+                    let mut free_offsets = state
+                        .free_offsets_by_size
+                        .lock()
+                        .expect("value log free list poisoned");
+                    allocate_vfs_blob_offset(state, &mut free_offsets, alloc_size)
+                };
+                let alloc_ns = alloc_start.elapsed().as_nanos() as u64;
+                let write_start = std::time::Instant::now();
+                if !values.is_empty() {
+                    state.vfs.write(offset, values);
+                }
+                let write_ns = write_start.elapsed().as_nanos() as u64;
+                Ok((
+                    offset as u64,
+                    AppendValueStats {
+                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        alloc_ns,
+                        write_ns,
+                        reused_slot,
+                        alloc_size,
+                    },
+                ))
+            }
+        }
     }
 
     pub(crate) fn append_value(&self, value: &[u8]) -> io::Result<DurableValueRef> {
@@ -236,6 +396,18 @@ impl ValueLog {
         })
     }
 
+    pub(crate) fn append_value_with_stats(
+        &self,
+        value: &[u8],
+    ) -> io::Result<(DurableValueRef, AppendValueStats)> {
+        let (blob_pos, stats) = self.append_blob_with_stats(value)?;
+        Ok(DurableValueRef {
+            blob_pos,
+            value_len: value.len() as u32,
+        })
+        .map(|value_ref| (value_ref, stats))
+    }
+
     pub(crate) fn read_blob_at(
         &self,
         blob_pos: u64,
@@ -243,13 +415,20 @@ impl ValueLog {
         value_len: usize,
         out_buffer: &mut [u8],
     ) -> io::Result<usize> {
-        let state = self.state.lock().expect("value log poisoned");
         let len = value_len.min(out_buffer.len());
         if len == 0 {
             return Ok(0);
         }
         let start = blob_pos.saturating_add(value_offset as u64);
-        read_exact_at(&state.file, &mut out_buffer[..len], start)?;
+        match &self.backend {
+            ValueLogBackend::File(state) => {
+                let state = state.lock().expect("value log poisoned");
+                read_exact_at(&state.file, &mut out_buffer[..len], start)?;
+            }
+            ValueLogBackend::Vfs(state) => {
+                state.vfs.read(start as usize, &mut out_buffer[..len]);
+            }
+        }
         Ok(len)
     }
 
@@ -267,14 +446,119 @@ impl ValueLog {
     }
 
     pub(crate) fn flush(&self) -> io::Result<()> {
-        let state = self.state.lock().expect("value log poisoned");
-        state.file.sync_data()
+        match &self.backend {
+            ValueLogBackend::File(state) => {
+                let state = state.lock().expect("value log poisoned");
+                state.file.sync_data()
+            }
+            ValueLogBackend::Vfs(state) => {
+                state.vfs.flush();
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn requires_separate_flush(&self) -> bool {
+        matches!(self.backend, ValueLogBackend::File(_))
+    }
+
+    pub(crate) fn prefill_recent_packed_slots(
+        &self,
+        low_watermark_bytes: usize,
+        target_bytes: usize,
+    ) -> io::Result<usize> {
+        let ValueLogBackend::Vfs(state) = &self.backend else {
+            return Ok(0);
+        };
+
+        let alloc_size = state.last_packed_alloc_size.load(Ordering::Acquire);
+        if alloc_size == 0 || alloc_size >= DISK_PAGE_SIZE {
+            return Ok(0);
+        }
+
+        let slots_per_page = DISK_PAGE_SIZE / alloc_size;
+        if slots_per_page <= 1 {
+            return Ok(0);
+        }
+
+        let low_slots = (low_watermark_bytes / alloc_size).max(slots_per_page);
+        let target_slots = (target_bytes / alloc_size).max(low_slots);
+        let current_free = {
+            let free_offsets = state
+                .free_offsets_by_size
+                .lock()
+                .expect("value log free list poisoned");
+            free_offsets.get(&alloc_size).map(|offsets| offsets.len()).unwrap_or(0)
+        };
+        if current_free >= low_slots {
+            return Ok(0);
+        }
+
+        let needed_slots = target_slots.saturating_sub(current_free);
+        let pages_to_alloc = needed_slots.div_ceil(slots_per_page);
+        let zero_page = vec![0u8; DISK_PAGE_SIZE];
+        let mut prepared_offsets = Vec::with_capacity(pages_to_alloc.saturating_mul(slots_per_page));
+        for _ in 0..pages_to_alloc {
+            let page_offset = state.vfs.alloc_offset(DISK_PAGE_SIZE);
+            state.vfs.write(page_offset, &zero_page);
+            for slot_idx in (0..slots_per_page).rev() {
+                prepared_offsets.push(page_offset + slot_idx * alloc_size);
+            }
+        }
+
+        let slots_added = prepared_offsets.len();
+        let mut free_offsets = state
+            .free_offsets_by_size
+            .lock()
+            .expect("value log free list poisoned");
+        free_offsets
+            .entry(alloc_size)
+            .or_default()
+            .extend(prepared_offsets);
+        Ok(slots_added)
+    }
+
+    pub(crate) fn persisted_free_slots(&self) -> Vec<PersistedFreeValueSlot> {
+        let ValueLogBackend::Vfs(state) = &self.backend else {
+            return Vec::new();
+        };
+        let free_offsets = state
+            .free_offsets_by_size
+            .lock()
+            .expect("value log free list poisoned");
+        let mut slots = Vec::new();
+        for (&alloc_size, offsets) in free_offsets.iter() {
+            for &offset in offsets {
+                slots.push(PersistedFreeValueSlot {
+                    blob_pos: offset as u64,
+                    alloc_size: alloc_size as u64,
+                });
+            }
+        }
+        slots
+    }
+
+    pub(crate) fn retire_value_ref(&self, value_ref: DurableValueRef) {
+        let ValueLogBackend::Vfs(state) = &self.backend else {
+            return;
+        };
+        let alloc_size = align_allocation_size(value_ref.value_len as usize);
+        let mut free_offsets = state
+            .free_offsets_by_size
+            .lock()
+            .expect("value log free list poisoned");
+        free_offsets
+            .entry(alloc_size)
+            .or_default()
+            .push(value_ref.blob_pos as usize);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DurableValueRef, ValueLog};
+    use super::{DurableValueRef, PersistedFreeValueSlot, ValueLog};
+    use crate::fs::MemoryVfs;
+    use std::sync::Arc;
 
     #[test]
     fn value_log_appends_and_reads_blobs() {
@@ -299,5 +583,74 @@ mod tests {
         };
         let encoded = value_ref.encode();
         assert_eq!(DurableValueRef::decode(&encoded), Some(value_ref));
+    }
+
+    #[test]
+    fn vfs_value_log_reuses_retired_slots() {
+        let log = ValueLog::new_vfs(Arc::new(MemoryVfs::new()));
+
+        let first = log.append_value(b"abcdef").unwrap();
+        let second = log.append_value(b"ghijkl").unwrap();
+        assert_ne!(first.blob_pos, second.blob_pos);
+
+        log.retire_value_ref(first);
+
+        let third = log.append_value(b"mnopqr").unwrap();
+        assert_eq!(third.blob_pos, first.blob_pos);
+
+        let mut out = [0u8; 6];
+        let len = log.read_value_ref(third, &mut out).unwrap();
+        assert_eq!(len, 6);
+        assert_eq!(&out, b"mnopqr");
+    }
+
+    #[test]
+    fn vfs_value_log_packs_two_2k_values_per_disk_page() {
+        let log = ValueLog::new_vfs(Arc::new(MemoryVfs::new()));
+
+        let first = log.append_value(&vec![1u8; 2048]).unwrap();
+        let second = log.append_value(&vec![2u8; 2048]).unwrap();
+        let third = log.append_value(&vec![3u8; 2048]).unwrap();
+
+        assert_eq!(super::align_allocation_size(2048), 2048);
+        assert_eq!(second.blob_pos.abs_diff(first.blob_pos), 2048);
+        assert_ne!(third.blob_pos, first.blob_pos);
+        assert_ne!(third.blob_pos, second.blob_pos);
+    }
+
+    #[test]
+    fn vfs_value_log_reuses_packed_half_page_slots() {
+        let log = ValueLog::new_vfs(Arc::new(MemoryVfs::new()));
+
+        let first = log.append_value(&vec![1u8; 2048]).unwrap();
+        let second = log.append_value(&vec![2u8; 2048]).unwrap();
+        assert_eq!(second.blob_pos, first.blob_pos + 2048);
+
+        log.retire_value_ref(first);
+
+        let third = log.append_value(&vec![3u8; 2048]).unwrap();
+        assert_eq!(third.blob_pos, first.blob_pos);
+    }
+
+    #[test]
+    fn vfs_value_log_restores_persisted_free_slots() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let log = ValueLog::new_vfs(vfs.clone());
+
+        let first = log.append_value(b"abcdef").unwrap();
+        let second = log.append_value(b"ghijkl").unwrap();
+        assert_ne!(first.blob_pos, second.blob_pos);
+
+        log.retire_value_ref(first);
+        let free_slots = log.persisted_free_slots();
+        assert_eq!(free_slots.len(), 7);
+        assert!(free_slots.contains(&PersistedFreeValueSlot {
+            blob_pos: first.blob_pos,
+            alloc_size: super::align_allocation_size(first.value_len as usize) as u64,
+        }));
+
+        let restored = ValueLog::new_vfs_with_free_slots(vfs, free_slots);
+        let third = restored.append_value(b"mnopqr").unwrap();
+        assert_eq!(third.blob_pos, first.blob_pos);
     }
 }

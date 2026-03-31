@@ -1,10 +1,11 @@
 use std::cmp::Reverse;
-use std::collections::{hash_map::Entry, BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, BinaryHeap};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use crate::sync::RwLock;
+use crate::utils::hash::{fx_hash_map, FxHashMap, RapidHashSet};
 
 use crate::{
     mem_page_store::{MemPageResult, PageFragment, PageFragmentPrune, PageRecords},
@@ -17,6 +18,7 @@ use crate::{
 pub(crate) struct PageDeltaCandidate {
     pub(crate) page_offset: usize,
     pub(crate) min_wal_pos: u64,
+    pub(crate) max_wal_pos: u64,
     pub(crate) buffered_bytes: usize,
 }
 
@@ -131,6 +133,7 @@ struct PageDeltaChain {
     fragments: PageFragmentList,
     buffered_bytes: usize,
     min_wal_pos: u64,
+    max_wal_pos: u64,
     version: u64,
 }
 
@@ -176,11 +179,13 @@ impl PageDeltaChain {
     fn new(pid_id: u64, fragment: PageFragment) -> Self {
         let buffered_bytes = fragment.buffered_bytes();
         let min_wal_pos = fragment.min_wal_pos();
+        let max_wal_pos = fragment.max_wal_pos();
         Self {
             pid_id,
             fragments: PageFragmentList::new(fragment),
             buffered_bytes,
             min_wal_pos,
+            max_wal_pos,
             version: 0,
         }
     }
@@ -206,6 +211,7 @@ impl PageDeltaChain {
         self.offload_older_fragments(wal, value_log, value_log_threshold);
         self.recompute_buffered_bytes();
         self.recompute_min_wal_pos();
+        self.recompute_max_wal_pos();
         self.version = self.version.wrapping_add(1);
         let offloaded_value_bytes = old_resident_bytes
             .saturating_add(incoming_bytes)
@@ -223,10 +229,12 @@ impl PageDeltaChain {
         self.fragments.clear();
         self.buffered_bytes = 0;
         self.min_wal_pos = u64::MAX;
+        self.max_wal_pos = 0;
         self.version = self.version.wrapping_add(1);
         if let Some(fragment) = PageFragment::from_page_records(records) {
             self.buffered_bytes = fragment.buffered_bytes();
             self.min_wal_pos = fragment.min_wal_pos();
+            self.max_wal_pos = fragment.max_wal_pos();
             self.fragments.push_back(fragment);
         }
     }
@@ -271,6 +279,16 @@ impl PageDeltaChain {
             .unwrap_or(u64::MAX);
     }
 
+    fn recompute_max_wal_pos(&mut self) {
+        self.max_wal_pos = self
+            .fragments
+            .as_slice()
+            .iter()
+            .map(PageFragment::max_wal_pos)
+            .max()
+            .unwrap_or(0);
+    }
+
     fn recompute_buffered_bytes(&mut self) {
         self.buffered_bytes = self
             .fragments
@@ -282,7 +300,7 @@ impl PageDeltaChain {
 
     fn prune_shadowed_from_older_fragments(
         &mut self,
-        shadowed_keys: &HashSet<Vec<u8>>,
+        shadowed_keys: &RapidHashSet<Vec<u8>>,
     ) -> PageFragmentPrune {
         if self.fragments.len() <= 1 || shadowed_keys.is_empty() {
             return PageFragmentPrune::default();
@@ -361,6 +379,7 @@ impl PageDeltaChain {
         self.buffered_bytes = self.buffered_bytes.saturating_sub(pruned.removed_bytes);
         self.recompute_buffered_bytes();
         self.recompute_min_wal_pos();
+        self.recompute_max_wal_pos();
         self.version = self.version.wrapping_add(1);
         pruned
     }
@@ -426,13 +445,14 @@ impl PageDeltaEntry {
         Some(PageDeltaCandidate {
             page_offset,
             min_wal_pos: chain.min_wal_pos,
+            max_wal_pos: chain.max_wal_pos,
             buffered_bytes: chain.buffered_bytes,
         })
     }
 }
 
 pub(crate) struct PageDeltaLog {
-    shards: Box<[RwLock<HashMap<usize, Arc<PageDeltaEntry>>>]>,
+    shards: Box<[RwLock<FxHashMap<usize, Arc<PageDeltaEntry>>>]>,
     oldest_index: Mutex<BinaryHeap<Reverse<OldestIndexEntry>>>,
     total_bytes: AtomicUsize,
     total_pages: AtomicUsize,
@@ -447,11 +467,12 @@ impl PageDeltaLog {
     const SHARD_COUNT: usize = 64;
     const OLDEST_INDEX_REBUILD_FACTOR: usize = 8;
     const OLDEST_INDEX_REBUILD_MIN_EXCESS: usize = 4_096;
+    const RECENT_WAL_GRACE_CANDIDATE_SCAN_LIMIT: usize = 256;
 
     pub(crate) fn new() -> Self {
         Self {
             shards: (0..Self::SHARD_COUNT)
-                .map(|_| RwLock::new(HashMap::new()))
+                .map(|_| RwLock::new(fx_hash_map()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             oldest_index: Mutex::new(BinaryHeap::new()),
@@ -837,6 +858,117 @@ impl PageDeltaLog {
         self.oldest_index_candidate(false, false)
     }
 
+    pub(crate) fn select_oldest_candidate_with_min_wal_distance(
+        &self,
+        current_wal_pos: u64,
+        min_distance_bytes: u64,
+        segment_file_size: usize,
+    ) -> Option<PageDeltaCandidate> {
+        if self.page_count() <= Self::RECENT_WAL_GRACE_CANDIDATE_SCAN_LIMIT {
+            let mut best = None;
+            for shard in self.shards.iter() {
+                let entries = {
+                    let pages = shard.read().expect("page-delta shard poisoned");
+                    pages
+                        .iter()
+                        .map(|(&page_offset, entry)| (page_offset, Arc::clone(entry)))
+                        .collect::<Vec<_>>()
+                };
+                for (page_offset, entry) in entries {
+                    let Some(candidate) = entry.candidate(page_offset, false) else {
+                        continue;
+                    };
+                    if !crate::wal::wal_pos_is_at_least_bytes_behind(
+                        current_wal_pos,
+                        candidate.max_wal_pos,
+                        min_distance_bytes,
+                        segment_file_size,
+                    ) {
+                        continue;
+                    }
+                    if best
+                        .as_ref()
+                        .map(|current: &PageDeltaCandidate| {
+                            candidate.min_wal_pos < current.min_wal_pos
+                                || (candidate.min_wal_pos == current.min_wal_pos
+                                    && candidate.page_offset < current.page_offset)
+                        })
+                        .unwrap_or(true)
+                    {
+                        best = Some(candidate);
+                    }
+                }
+            }
+            return best;
+        }
+
+        let mut best = None;
+        let mut requeue = Vec::with_capacity(Self::RECENT_WAL_GRACE_CANDIDATE_SCAN_LIMIT);
+
+        for _ in 0..Self::RECENT_WAL_GRACE_CANDIDATE_SCAN_LIMIT {
+            let Some(entry) = ({
+                let mut oldest_index = self.oldest_index.lock().expect("oldest index poisoned");
+                oldest_index.pop().map(|Reverse(entry)| entry)
+            }) else {
+                break;
+            };
+
+            let Some(page) = self.page_entry(entry.page_offset) else {
+                continue;
+            };
+            if page.flush_inflight.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let candidate = {
+                let chain = page.chain.read().expect("page-delta entry poisoned");
+                if chain.is_empty()
+                    || chain.version != entry.version
+                    || chain.min_wal_pos != entry.min_wal_pos
+                {
+                    continue;
+                }
+
+                let candidate = PageDeltaCandidate {
+                    page_offset: entry.page_offset,
+                    min_wal_pos: chain.min_wal_pos,
+                    max_wal_pos: chain.max_wal_pos,
+                    buffered_bytes: chain.buffered_bytes,
+                };
+                requeue.push(entry);
+                candidate
+            };
+
+            if !crate::wal::wal_pos_is_at_least_bytes_behind(
+                current_wal_pos,
+                candidate.max_wal_pos,
+                min_distance_bytes,
+                segment_file_size,
+            ) {
+                continue;
+            }
+
+            if best
+                .as_ref()
+                .map(|current: &PageDeltaCandidate| {
+                    candidate.min_wal_pos < current.min_wal_pos
+                        || (candidate.min_wal_pos == current.min_wal_pos
+                            && candidate.page_offset < current.page_offset)
+                })
+                .unwrap_or(true)
+            {
+                best = Some(candidate);
+            }
+        }
+
+        if !requeue.is_empty() {
+            let mut oldest_index = self.oldest_index.lock().expect("oldest index poisoned");
+            oldest_index.extend(requeue.into_iter().map(Reverse));
+        }
+
+        best
+    }
+
     pub(crate) fn select_largest_candidate(&self) -> Option<PageDeltaCandidate> {
         let mut best = None;
         for shard in self.shards.iter() {
@@ -960,6 +1092,7 @@ impl PageDeltaLog {
                 PageDeltaCandidate {
                     page_offset: entry.page_offset,
                     min_wal_pos: chain.min_wal_pos,
+                    max_wal_pos: chain.max_wal_pos,
                     buffered_bytes: chain.buffered_bytes,
                 }
             };
@@ -979,7 +1112,7 @@ impl PageDeltaLog {
     fn shard(
         &self,
         page_offset: usize,
-    ) -> std::sync::RwLockReadGuard<'_, HashMap<usize, Arc<PageDeltaEntry>>> {
+    ) -> std::sync::RwLockReadGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
         self.shards[self.shard_index(page_offset)]
             .read()
             .expect("page-delta shard poisoned")
@@ -988,7 +1121,7 @@ impl PageDeltaLog {
     fn shard_mut(
         &self,
         page_offset: usize,
-    ) -> std::sync::RwLockWriteGuard<'_, HashMap<usize, Arc<PageDeltaEntry>>> {
+    ) -> std::sync::RwLockWriteGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
         self.shards[self.shard_index(page_offset)]
             .write()
             .expect("page-delta shard poisoned")
@@ -1309,6 +1442,48 @@ mod tests {
             .map(|(key, _, _, _)| key)
             .collect::<Vec<_>>();
         assert_eq!(keys, vec![b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]);
+    }
+
+    #[test]
+    fn page_delta_log_recent_wal_grace_skips_pages_with_recent_updates() {
+        let log = PageDeltaLog::new();
+        log.append_page_records(
+            1,
+            1,
+            vec![(
+                b"older".to_vec(),
+                inline(b"v".to_vec()),
+                OpType::Insert,
+                (1u64 << 32) | 64,
+            )],
+        );
+        log.append_page_records(
+            2,
+            2,
+            vec![(
+                b"cold".to_vec(),
+                inline(b"v".to_vec()),
+                OpType::Insert,
+                (1u64 << 32) | 128,
+            )],
+        );
+        log.append_page_records(
+            1,
+            1,
+            vec![(
+                b"recent".to_vec(),
+                inline(b"v".to_vec()),
+                OpType::Insert,
+                (3u64 << 32) | 512,
+            )],
+        );
+
+        let candidate = log
+            .select_oldest_candidate_with_min_wal_distance((3u64 << 32) | 1024, 4096, 4096)
+            .expect("a cold page should still be eligible");
+        assert_eq!(candidate.page_offset, 2);
+        assert_eq!(candidate.min_wal_pos, (1u64 << 32) | 128);
+        assert_eq!(candidate.max_wal_pos, (1u64 << 32) | 128);
     }
 
     #[test]

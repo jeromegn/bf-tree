@@ -1,11 +1,11 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use dashmap::{DashMap, DashSet};
 
 use crate::{
     mem_page_store::{MemPageResult, PageFragment, PageRecords},
     nodes::leaf_node::OpType,
+    utils::hash::{
+        fx_dash_map, fx_dash_set, fx_hash_map_with_capacity, FxDashMap, FxDashSet, FxHashMap,
+    },
     value_log::{DurableValueRef, StoredValue},
 };
 
@@ -63,9 +63,9 @@ struct LivePageState {
 pub(crate) struct PackedSealedGeneration {
     data: Vec<u8>,
     pages: Vec<PackedPageEntry>,
-    page_index: HashMap<usize, usize>,
-    overrides: DashMap<usize, PackedPageOverride>,
-    selected_pages: DashSet<usize>,
+    page_index: FxHashMap<usize, usize>,
+    overrides: FxDashMap<usize, PackedPageOverride>,
+    selected_pages: FxDashSet<usize>,
     live_bytes: AtomicUsize,
     live_pages: AtomicUsize,
 }
@@ -77,7 +77,7 @@ impl PackedSealedGeneration {
     ) -> Self {
         let mut data = Vec::new();
         let mut pages = Vec::with_capacity(fragments.len());
-        let mut page_index = HashMap::with_capacity(fragments.len());
+        let mut page_index = fx_hash_map_with_capacity(fragments.len());
         let mut live_bytes = 0usize;
 
         for (idx, (page_offset, pid_id, fragment)) in fragments.into_iter().enumerate() {
@@ -109,8 +109,8 @@ impl PackedSealedGeneration {
             data,
             pages,
             page_index,
-            overrides: DashMap::new(),
-            selected_pages: DashSet::new(),
+            overrides: fx_dash_map(),
+            selected_pages: fx_dash_set(),
             live_bytes: AtomicUsize::new(live_bytes),
             live_pages: AtomicUsize::new(live_pages),
         }

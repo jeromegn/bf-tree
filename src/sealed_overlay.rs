@@ -1,12 +1,13 @@
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-use dashmap::DashMap;
 
 use crate::mem_page_store::{MemPageResult, PageRecords};
 use crate::nodes::leaf_node::OpType;
 use crate::sync::RwLock;
+use crate::utils::hash::{
+    fx_dash_map, fx_hash_map, rapid_hash_set_with_capacity, FxDashMap, FxHashMap,
+};
 use crate::value_log::{DurableValueRef, StoredValue};
 
 #[derive(Clone)]
@@ -659,7 +660,7 @@ impl InlineSealedWalRefBucket {
 }
 
 pub(crate) struct SealedOverlayStore {
-    pages: DashMap<usize, SealedPage>,
+    pages: FxDashMap<usize, SealedPage>,
     inline_hashed_buckets: Vec<RwLock<InlineSealedWalRefBucket>>,
     inline_hashed_bucket_count: AtomicUsize,
     hashed_buckets: Vec<RwLock<SealedWalRefBucket>>,
@@ -671,7 +672,7 @@ pub(crate) struct SealedOverlayStore {
 impl SealedOverlayStore {
     pub(crate) fn new() -> Self {
         Self {
-            pages: DashMap::new(),
+            pages: fx_dash_map(),
             inline_hashed_buckets: (0..HASHED_BUCKET_COUNT)
                 .map(|_| RwLock::new(InlineSealedWalRefBucket::new()))
                 .collect(),
@@ -706,8 +707,8 @@ impl SealedOverlayStore {
             return 0;
         }
 
-        let mut bucketed_inline = HashMap::<usize, Vec<([u8; 8], u32, OpType, u64)>>::new();
-        let mut bucketed = HashMap::<usize, PageRecords>::new();
+        let mut bucketed_inline: FxHashMap<usize, Vec<([u8; 8], u32, OpType, u64)>> = fx_hash_map();
+        let mut bucketed: FxHashMap<usize, PageRecords> = fx_hash_map();
         for (key, value, op_type, wal_pos) in records {
             if let Some(inline_key) = key_as_inline_bytes(&key) {
                 bucketed_inline
@@ -768,7 +769,7 @@ impl SealedOverlayStore {
             return 0;
         }
 
-        let mut bucketed = HashMap::<usize, Vec<([u8; 8], u32, OpType, u64)>>::new();
+        let mut bucketed: FxHashMap<usize, Vec<([u8; 8], u32, OpType, u64)>> = fx_hash_map();
         for record @ (key, _value_len, _op_type, _wal_pos) in records {
             bucketed
                 .entry(hashed_bucket_index(&key))
@@ -894,8 +895,8 @@ impl SealedOverlayStore {
         }
 
         let mut out = Vec::with_capacity(max_records);
-        let mut seen_inline = HashSet::<u64>::with_capacity(max_records.min(65_536));
-        let mut seen_owned = HashSet::<Vec<u8>>::with_capacity(max_records.min(8_192));
+        let mut seen_inline = rapid_hash_set_with_capacity(max_records.min(65_536));
+        let mut seen_owned = rapid_hash_set_with_capacity(max_records.min(8_192));
         let start = self.hashed_drain_cursor.fetch_add(1, Ordering::Relaxed);
 
         for offset in 0..HASHED_BUCKET_COUNT {

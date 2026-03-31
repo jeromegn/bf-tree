@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use std::collections::HashMap;
+use crate::utils::hash::{fx_hash_map, FxHashMap};
 
 use super::States;
 
@@ -20,7 +20,7 @@ pub struct CircularBufferMetrics {
     pub begin_tombstone_cnt: usize,
     pub free_listed_cnt: usize,
     pub evicted_cnt: usize,
-    pub size_cnt: HashMap<usize, usize>,
+    pub size_cnt: FxHashMap<usize, usize>,
 }
 
 impl CircularBufferMetrics {
@@ -40,7 +40,7 @@ impl CircularBufferMetrics {
             begin_tombstone_cnt: 0,
             free_listed_cnt: 0,
             evicted_cnt: 0,
-            size_cnt: HashMap::new(),
+            size_cnt: fx_hash_map(),
         }
     }
 }

@@ -113,3 +113,26 @@ fn test_inner_insert_read() {
     }
     // runner.run(&strategy, test).unwrap();
 }
+
+#[test]
+fn test_inner_lower_bound_handles_dense_right_edge() {
+    let test_vfs = TestVfs::new();
+    let mut inner_builder = InnerNodeBuilder::new();
+    inner_builder
+        .set_disk_offset(DiskOffsetGuard::new(0, &test_vfs))
+        .set_children_is_leaf(true)
+        .set_left_most_page_id(PageID::new(0));
+    let inner = unsafe { &mut *inner_builder.build() };
+
+    for n in 0u64..40 {
+        let key = n.to_be_bytes();
+        assert!(inner.insert(&key, PageID::from_id(n)));
+    }
+
+    let max_present = 39u64.to_be_bytes();
+    let past_end = 40u64.to_be_bytes();
+    assert_eq!(inner.lower_bound(&max_present), 40);
+    assert_eq!(inner.lower_bound(&past_end), 40);
+
+    InnerNode::free_node(inner);
+}
