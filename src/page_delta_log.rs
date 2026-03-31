@@ -511,7 +511,7 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn min_oldest_lsn(&self) -> Option<u64> {
-        self.oldest_index_candidate(true, true)
+        self.oldest_index_candidate(true, true, &mut |_| false)
             .map(|candidate| candidate.min_wal_pos)
     }
 
@@ -855,7 +855,17 @@ impl PageDeltaLog {
     }
 
     pub(crate) fn select_oldest_candidate(&self) -> Option<PageDeltaCandidate> {
-        self.oldest_index_candidate(false, false)
+        self.select_oldest_candidate_with_skip(|_| false)
+    }
+
+    pub(crate) fn select_oldest_candidate_with_skip<F>(
+        &self,
+        mut skip: F,
+    ) -> Option<PageDeltaCandidate>
+    where
+        F: FnMut(&PageDeltaCandidate) -> bool,
+    {
+        self.oldest_index_candidate(false, false, &mut skip)
     }
 
     pub(crate) fn select_oldest_candidate_with_min_wal_distance(
@@ -864,6 +874,24 @@ impl PageDeltaLog {
         min_distance_bytes: u64,
         segment_file_size: usize,
     ) -> Option<PageDeltaCandidate> {
+        self.select_oldest_candidate_with_min_wal_distance_and_skip(
+            current_wal_pos,
+            min_distance_bytes,
+            segment_file_size,
+            |_| false,
+        )
+    }
+
+    pub(crate) fn select_oldest_candidate_with_min_wal_distance_and_skip<F>(
+        &self,
+        current_wal_pos: u64,
+        min_distance_bytes: u64,
+        segment_file_size: usize,
+        mut skip: F,
+    ) -> Option<PageDeltaCandidate>
+    where
+        F: FnMut(&PageDeltaCandidate) -> bool,
+    {
         if self.page_count() <= Self::RECENT_WAL_GRACE_CANDIDATE_SCAN_LIMIT {
             let mut best = None;
             for shard in self.shards.iter() {
@@ -884,6 +912,9 @@ impl PageDeltaLog {
                         min_distance_bytes,
                         segment_file_size,
                     ) {
+                        continue;
+                    }
+                    if skip(&candidate) {
                         continue;
                     }
                     if best
@@ -945,6 +976,9 @@ impl PageDeltaLog {
                 min_distance_bytes,
                 segment_file_size,
             ) {
+                continue;
+            }
+            if skip(&candidate) {
                 continue;
             }
 
@@ -1067,6 +1101,7 @@ impl PageDeltaLog {
         &self,
         include_inflight: bool,
         requeue_valid_entry: bool,
+        skip: &mut dyn FnMut(&PageDeltaCandidate) -> bool,
     ) -> Option<PageDeltaCandidate> {
         loop {
             let entry = {
@@ -1099,6 +1134,10 @@ impl PageDeltaLog {
 
             if requeue_valid_entry {
                 self.push_oldest_index(entry);
+            }
+
+            if skip(&candidate) {
+                continue;
             }
 
             return Some(candidate);

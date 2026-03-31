@@ -221,12 +221,17 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
-        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX).then(|| {
-            Arc::new(ValueLog::new_vfs_with_free_slots(
-                storage.vfs.clone(),
-                load_persisted_free_slots(&bf_meta, &storage.vfs),
-            ))
-        });
+        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX)
+            .then(|| {
+                ValueLog::open_durable_for_db_path(
+                    &config.file_path,
+                    storage.vfs.clone(),
+                    load_persisted_free_slots(&bf_meta, &storage.vfs),
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| ConfigError::General(format!("Failed to open durable value log: {e}")))?;
         let page_delta_value_log = None;
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
@@ -296,6 +301,9 @@ impl BfTree {
             maintenance_worker_active: AtomicBool::new(false),
             maintenance_worker_requested: AtomicBool::new(false),
             maintenance_worker_thread: std::sync::Mutex::new(None),
+            maintenance_candidate_cooldowns: std::sync::Mutex::new(
+                crate::utils::hash::fx_hash_map(),
+            ),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
@@ -418,12 +426,17 @@ impl BfTree {
             config.cache_only,
         );
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
-        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX).then(|| {
-            Arc::new(ValueLog::new_vfs_with_free_slots(
-                storage.vfs.clone(),
-                load_persisted_free_slots(&bf_meta, &storage.vfs),
-            ))
-        });
+        let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX)
+            .then(|| {
+                ValueLog::open_durable_for_db_path(
+                    &config.file_path,
+                    storage.vfs.clone(),
+                    load_persisted_free_slots(&bf_meta, &storage.vfs),
+                )
+                .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| ConfigError::General(format!("Failed to open durable value log: {e}")))?;
         let page_delta_value_log = None;
         let mem_pages = if wal.is_some() && !use_page_delta_log {
             use crate::mem_page_store::MemPageStore;
@@ -500,6 +513,9 @@ impl BfTree {
             maintenance_worker_active: AtomicBool::new(false),
             maintenance_worker_requested: AtomicBool::new(false),
             maintenance_worker_thread: std::sync::Mutex::new(None),
+            maintenance_candidate_cooldowns: std::sync::Mutex::new(
+                crate::utils::hash::fx_hash_map(),
+            ),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),

@@ -7,8 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        OnceLock,
-        Mutex,
+        Mutex, OnceLock,
     },
     time::Instant,
 };
@@ -148,6 +147,19 @@ impl StdVfs {
         let target_len = required_len
             .max(reserved_len.saturating_add(Self::PREALLOC_CHUNK_SIZE))
             .next_multiple_of(Self::PREALLOC_CHUNK_SIZE);
+        #[cfg(target_vendor = "apple")]
+        if !apple_physical_preallocation_enabled() {
+            self.reserved_len.store(target_len, Ordering::Release);
+            maybe_log_vfs_stall(
+                "ensure_capacity_logical",
+                total_start.elapsed().as_nanos() as u64,
+                format!(
+                    "reserved_len={} required_len={} target_len={}",
+                    reserved_len, required_len, target_len
+                ),
+            );
+            return;
+        }
         let prealloc_start = Instant::now();
         let _ = preallocate_physical_space(&self.file, target_len.saturating_sub(reserved_len));
         maybe_log_vfs_stall(
@@ -191,6 +203,17 @@ fn vfs_stall_trace_threshold_ns() -> u64 {
     })
 }
 
+#[cfg(target_vendor = "apple")]
+fn apple_physical_preallocation_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("BFTREE_APPLE_PREALLOCATE_PHYSICAL_SPACE")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(false)
+    })
+}
+
 fn maybe_log_vfs_stall(op: &str, total_ns: u64, detail: String) {
     let threshold = vfs_stall_trace_threshold_ns();
     if threshold == 0 || total_ns < threshold {
@@ -216,7 +239,7 @@ fn maybe_log_vfs_stall(op: &str, total_ns: u64, detail: String) {
 fn preallocate_physical_space(file: &File, additional_len: usize) -> io::Result<()> {
     use std::os::fd::AsRawFd;
 
-    if additional_len == 0 {
+    if additional_len == 0 || !apple_physical_preallocation_enabled() {
         return Ok(());
     }
 

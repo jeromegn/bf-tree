@@ -61,8 +61,9 @@ use crate::{
 };
 use std::{
     path::Path,
+    sync::Mutex,
     sync::OnceLock,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type DeferredEvictPage = (usize, u64, PageFragment);
@@ -81,6 +82,9 @@ const ALLOCATOR_COLLECT_RSS_BYTES: usize = 1536 * 1024 * 1024;
 const ALLOCATOR_COLLECT_PAGE_BACKLOG: usize = 128 * 1024;
 const ALLOCATOR_COLLECT_MIN_INTERVAL_MS: u64 = 1_000;
 const MI_OPTION_PURGE_DELAY: i32 = 14;
+const MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MIN_MS: u64 = 100;
+const MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MAX_MS: u64 = 1_000;
+const MAINTENANCE_SLOW_CANDIDATE_THRESHOLD_NS: u64 = 50 * 1_000_000;
 
 fn current_process_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "macos")]
@@ -1064,6 +1068,7 @@ pub struct BfTree {
     pub(crate) maintenance_worker_active: AtomicBool,
     pub(crate) maintenance_worker_requested: AtomicBool,
     pub(crate) maintenance_worker_thread: std::sync::Mutex<Option<std::thread::Thread>>,
+    pub(crate) maintenance_candidate_cooldowns: Mutex<FxHashMap<usize, Instant>>,
     /// Tombstone set: keys with pending Deletes that may not yet be
     /// reflected on all base pages (due to change_to_base_loc eviction
     /// + page splits). Checked during reads to prevent stale Inserts
@@ -1792,6 +1797,7 @@ impl BfTree {
                 maintenance_worker_active: AtomicBool::new(false),
                 maintenance_worker_requested: AtomicBool::new(false),
                 maintenance_worker_thread: std::sync::Mutex::new(None),
+                maintenance_candidate_cooldowns: Mutex::new(fx_hash_map()),
                 tombstones: rapid_dash_set(),
                 tombstones_maybe_present: AtomicBool::new(false),
                 point_read_hit_counters: PointReadHitCounters::default(),
@@ -1809,7 +1815,12 @@ impl BfTree {
         let root_id = root_id.raw() | Self::ROOT_IS_LEAF_MASK;
         let use_page_delta_log = wal.is_some() && !config.point_wal_overlay;
         let durable_value_log = (config.page_delta_value_log_threshold != usize::MAX)
-            .then(|| Arc::new(ValueLog::new_vfs(leaf_storage.vfs.clone())));
+            .then(|| {
+                ValueLog::new_durable_for_db_path(&config.file_path, leaf_storage.vfs.clone())
+                    .map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| ConfigError::General(format!("Failed to open durable value log: {e}")))?;
         let page_delta_value_log = None;
         let durable_value_read_cache = (config.durable_value_read_cache_bytes > 0
             && (durable_value_log.is_some() || wal.is_some()))
@@ -1888,6 +1899,7 @@ impl BfTree {
             maintenance_worker_active: AtomicBool::new(false),
             maintenance_worker_requested: AtomicBool::new(false),
             maintenance_worker_thread: std::sync::Mutex::new(None),
+            maintenance_candidate_cooldowns: Mutex::new(fx_hash_map()),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: PointReadHitCounters::default(),
@@ -1976,10 +1988,8 @@ impl BfTree {
                 {
                     worker_tree.storage.vfs.reserve_bytes(16 * 1024 * 1024);
                     if let Some(value_log) = worker_tree.durable_value_log.as_ref() {
-                        let _ = value_log.prefill_recent_packed_slots(
-                            1 * 1024 * 1024,
-                            4 * 1024 * 1024,
-                        );
+                        let _ =
+                            value_log.prefill_recent_packed_slots(1 * 1024 * 1024, 4 * 1024 * 1024);
                     }
                     let requested = worker_tree
                         .maintenance_worker_requested
@@ -2057,7 +2067,8 @@ impl BfTree {
             if let Some(page_delta_log) = &self.page_delta_log {
                 let page_delta_pages = page_delta_log.page_count();
                 let page_delta_bytes = page_delta_log.total_bytes();
-                let tiny_backlog_many_pages = page_delta_pages >= 2_048 && page_delta_bytes <= 4 * 1024 * 1024;
+                let tiny_backlog_many_pages =
+                    page_delta_pages >= 2_048 && page_delta_bytes <= 4 * 1024 * 1024;
                 if tiny_backlog_many_pages {
                     return wal.needs_checkpoint()
                         || wal.used_bytes() >= wal.checkpoint_pressure_severe_start();
@@ -4054,6 +4065,28 @@ impl BfTree {
         self.config.stall_trace_threshold_ns
     }
 
+    fn maintenance_candidate_cooldown_threshold_ns(&self) -> u64 {
+        let threshold = self.stall_trace_threshold_ns();
+        if threshold > 0 {
+            threshold
+        } else {
+            MAINTENANCE_SLOW_CANDIDATE_THRESHOLD_NS
+        }
+    }
+
+    fn note_maintenance_slow_candidate(&self, page_offset: usize, materialize_ns: u64) {
+        let cooldown_ms = (materialize_ns / 1_000_000).clamp(
+            MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MIN_MS,
+            MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MAX_MS,
+        );
+        let until = Instant::now() + Duration::from_millis(cooldown_ms);
+        let mut cooldowns = self
+            .maintenance_candidate_cooldowns
+            .lock()
+            .expect("maintenance cooldowns poisoned");
+        cooldowns.insert(page_offset, until);
+    }
+
     fn maybe_log_slow_insert(
         &self,
         key_len: usize,
@@ -4175,6 +4208,57 @@ impl BfTree {
             mem_pages_pages,
             recent_wal_grace_bytes as f64 / 1_048_576.0
         );
+    }
+
+    fn adaptive_recent_wal_grace_bytes_for_pressure(
+        configured_grace_bytes: usize,
+        wal_used_bytes: usize,
+        pressure_start_bytes: usize,
+        pressure_severe_bytes: usize,
+        segment_file_size_bytes: usize,
+    ) -> usize {
+        if configured_grace_bytes == 0 {
+            return 0;
+        }
+        if wal_used_bytes <= pressure_start_bytes {
+            return configured_grace_bytes;
+        }
+
+        let severe_floor = configured_grace_bytes / 4;
+        if pressure_severe_bytes > pressure_start_bytes && wal_used_bytes < pressure_severe_bytes {
+            let span = pressure_severe_bytes - pressure_start_bytes;
+            let over = wal_used_bytes - pressure_start_bytes;
+            let remaining = span.saturating_sub(over);
+            return severe_floor.saturating_add(
+                configured_grace_bytes
+                    .saturating_sub(severe_floor)
+                    .saturating_mul(remaining)
+                    / span.max(1),
+            );
+        }
+
+        let segment_span = segment_file_size_bytes.max(1).saturating_mul(2);
+        let zero_grace_at = pressure_severe_bytes.saturating_add(segment_span);
+        if wal_used_bytes >= zero_grace_at {
+            return 0;
+        }
+
+        let remaining = zero_grace_at.saturating_sub(wal_used_bytes);
+        severe_floor.saturating_mul(remaining) / segment_span.max(1)
+    }
+
+    fn adaptive_recent_wal_grace_bytes(
+        &self,
+        configured_grace_bytes: usize,
+        wal: &WriteAheadLog,
+    ) -> usize {
+        Self::adaptive_recent_wal_grace_bytes_for_pressure(
+            configured_grace_bytes,
+            wal.used_bytes(),
+            wal.checkpoint_pressure_start(),
+            wal.checkpoint_pressure_severe_start(),
+            wal.segment_file_size(),
+        )
     }
 
     /// Get the buffer metrics of the circular buffer.
@@ -6146,8 +6230,7 @@ impl BfTree {
         let result = {
             let visibility_read_wait_start = std::time::Instant::now();
             let _visibility_guard = self.commit_visibility_lock.read().unwrap();
-            timing.visibility_read_wait_ns =
-                visibility_read_wait_start.elapsed().as_nanos() as u64;
+            timing.visibility_read_wait_ns = visibility_read_wait_start.elapsed().as_nanos() as u64;
             let _post_wal_guard = InflightMetricGuard::new(&self.wal_metrics.post_wal_inflight);
             self.insert_inner(key, prepared_value, &backoff, aggressive_split, &mut timing)
         };
@@ -7025,11 +7108,14 @@ impl BfTree {
                 break;
             }
 
+            let batch_total_start = std::time::Instant::now();
             let first_key = pending[0].0.clone();
+            let traverse_start = std::time::Instant::now();
             let (pid, parent) = match self.traverse_to_leaf(&first_key, true) {
                 Ok(v) => v,
                 Err(_err) => break,
             };
+            let traverse_ns = traverse_start.elapsed().as_nanos() as u64;
             fallback_pid_id = pid.as_id();
 
             // Once we have routed to the real target leaf, use the blocking page
@@ -7050,8 +7136,10 @@ impl BfTree {
             let leaf_lock_hold_start = std::time::Instant::now();
 
             let pending_batch = std::mem::take(&mut pending);
+            let partition_start = std::time::Instant::now();
             let (batch_for_leaf, mut reroute_pending) =
                 self.partition_records_for_locked_leaf(&mut leaf_entry, pending_batch);
+            let partition_ns = partition_start.elapsed().as_nanos() as u64;
             if batch_for_leaf.is_empty() {
                 let leaf_lock_hold_ns = leaf_lock_hold_start.elapsed().as_nanos() as u64;
                 self.wal_metrics
@@ -7072,36 +7160,50 @@ impl BfTree {
                 continue;
             }
 
+            let apply_start = std::time::Instant::now();
             let (inserted, mut next_pending) =
                 self.apply_records_to_locked_leaf_no_split(&mut leaf_entry, batch_for_leaf);
+            let apply_ns = apply_start.elapsed().as_nanos() as u64;
             count += inserted;
             let mut retry = false;
             let mut defer_remaining = false;
+            let mut split_ns = 0u64;
+            let mut split_flushed_count = 0usize;
+            let mut split_attempted = false;
 
             if !next_pending.is_empty() {
                 match parent {
                     Some(parent) => {
+                        split_attempted = true;
+                        let split_start = std::time::Instant::now();
                         match self.flush_records_with_split(
                             &mut leaf_entry,
                             parent,
                             fallback_pid_id,
                             &next_pending,
                         ) {
-                            Ok(split_flushed) => {
-                                count += split_flushed;
-                                next_pending.drain(..split_flushed);
+                            Ok(flushed_by_split) => {
+                                split_ns = split_start.elapsed().as_nanos() as u64;
+                                split_flushed_count = flushed_by_split;
+                                count += flushed_by_split;
+                                next_pending.drain(..flushed_by_split);
                             }
                             Err(TreeError::NeedRestart) => {
+                                split_ns = split_start.elapsed().as_nanos() as u64;
                                 retry = true;
                             }
                             Err(TreeError::CircularBufferFull) => {
+                                split_ns = split_start.elapsed().as_nanos() as u64;
                                 // Don't inline-evict here. Promotion/drain callers can
                                 // safely requeue the remainder, and trying to evict from
                                 // inside a materialization batch can monopolize the whole
                                 // background path for seconds at a time.
                                 defer_remaining = true;
                             }
-                            Err(_err) => break,
+                            Err(_err) => {
+                                split_ns = split_start.elapsed().as_nanos() as u64;
+                                break;
+                            }
                         }
                     }
                     None => break,
@@ -7122,6 +7224,29 @@ impl BfTree {
             self.wal_metrics
                 .flush_leaf_records
                 .fetch_add(inserted as u64, Ordering::Relaxed);
+
+            let batch_total_ns = batch_total_start.elapsed().as_nanos() as u64;
+            let threshold_ns = self.stall_trace_threshold_ns();
+            if threshold_ns > 0 && batch_total_ns >= threshold_ns {
+                eprintln!(
+                    "bf-tree stall: materialize_batch total={:.1}ms traverse={:.1}ms lock_wait={:.1}ms partition={:.1}ms apply={:.1}ms split={:.1}ms lock_hold={:.1}ms pid={} hinted_pid={} inserted={} split_flushed={} remaining={} retry={} defer={} split_attempted={}",
+                    batch_total_ns as f64 / 1_000_000.0,
+                    traverse_ns as f64 / 1_000_000.0,
+                    leaf_lock_wait_ns as f64 / 1_000_000.0,
+                    partition_ns as f64 / 1_000_000.0,
+                    apply_ns as f64 / 1_000_000.0,
+                    split_ns as f64 / 1_000_000.0,
+                    leaf_lock_hold_start.elapsed().as_nanos() as f64 / 1_000_000.0,
+                    pid.as_id(),
+                    pid_id_hint,
+                    inserted,
+                    split_flushed_count,
+                    next_pending.len(),
+                    retry,
+                    defer_remaining,
+                    split_attempted,
+                );
+            }
 
             let reroute_needed = !reroute_pending.is_empty();
             if !reroute_pending.is_empty() {
@@ -7610,6 +7735,7 @@ impl BfTree {
         let mut total_records_flushed = 0usize;
         let mut total_requeued_records = 0usize;
         let mut leaf_routes: Option<Vec<LeafRouteEntry>> = None;
+        let maintenance_mode = deadline.is_some();
         let wal_recent_cutoff = if recent_wal_grace_bytes > 0 {
             self.wal.as_ref().map(|wal| {
                 (
@@ -7628,18 +7754,44 @@ impl BfTree {
             }
             let candidate_total_start = std::time::Instant::now();
             let select_start = std::time::Instant::now();
+            let cooldown_now = maintenance_mode.then(Instant::now);
+            let mut maintenance_cooldowns = if let Some(now) = cooldown_now {
+                let mut cooldowns = self
+                    .maintenance_candidate_cooldowns
+                    .lock()
+                    .expect("maintenance cooldowns poisoned");
+                cooldowns.retain(|_, until| *until > now);
+                Some(cooldowns)
+            } else {
+                None
+            };
             let candidate = match selection {
                 FlushSelection::OldestWal => wal_recent_cutoff
                     .and_then(|(current_wal_pos, min_distance_bytes, segment_file_size)| {
-                        page_delta_log.select_oldest_candidate_with_min_wal_distance(
+                        page_delta_log.select_oldest_candidate_with_min_wal_distance_and_skip(
                             current_wal_pos,
                             min_distance_bytes,
                             segment_file_size,
+                            |candidate| {
+                                maintenance_cooldowns.as_ref().is_some_and(|cooldowns| {
+                                    let now = cooldown_now.expect("maintenance cooldown timestamp");
+                                    cooldowns
+                                        .get(&candidate.page_offset)
+                                        .is_some_and(|until| *until > now)
+                                })
+                            },
                         )
                     })
                     .or_else(|| {
                         if recent_wal_grace_bytes == 0 {
-                            page_delta_log.select_oldest_candidate()
+                            page_delta_log.select_oldest_candidate_with_skip(|candidate| {
+                                maintenance_cooldowns.as_ref().is_some_and(|cooldowns| {
+                                    let now = cooldown_now.expect("maintenance cooldown timestamp");
+                                    cooldowns
+                                        .get(&candidate.page_offset)
+                                        .is_some_and(|until| *until > now)
+                                })
+                            })
                         } else {
                             None
                         }
@@ -7719,6 +7871,11 @@ impl BfTree {
                     &mut leaf_routes,
                 );
             let materialize_ns = materialize_start.elapsed().as_nanos() as u64;
+            if maintenance_mode
+                && materialize_ns >= self.maintenance_candidate_cooldown_threshold_ns()
+            {
+                self.note_maintenance_slow_candidate(candidate.page_offset, materialize_ns);
+            }
             let total_ns = candidate_total_start.elapsed().as_nanos() as u64;
             let threshold_ns = self.stall_trace_threshold_ns();
             if threshold_ns > 0 && total_ns >= threshold_ns {
@@ -7800,6 +7957,7 @@ impl BfTree {
         let mut target_used = None;
         let mut wal_used = None;
         let mut wal_severe_pressure = false;
+        let mut effective_recent_wal_grace_bytes = recent_wal_grace_bytes;
 
         if backlog_pages >= base_flush_pages.saturating_mul(16) || backlog_bytes >= 64 * 1024 * 1024
         {
@@ -7820,6 +7978,8 @@ impl BfTree {
         if let Some(wal) = &self.wal {
             let used = wal.used_bytes();
             wal_used = Some(used);
+            effective_recent_wal_grace_bytes =
+                self.adaptive_recent_wal_grace_bytes(recent_wal_grace_bytes, wal);
             if used >= wal.checkpoint_pressure_start() {
                 let severe = used >= wal.checkpoint_pressure_severe_start();
                 wal_severe_pressure = severe;
@@ -7833,24 +7993,31 @@ impl BfTree {
             }
         }
 
-        if recent_wal_grace_bytes > 0 && tiny_backlog_many_pages {
-            flush_pages = flush_pages.min(8);
+        if effective_recent_wal_grace_bytes > 0 && tiny_backlog_many_pages {
             max_passes = 1;
-            records_per_page_hint = records_per_page_hint.min(32);
-            deadline_ms = 1;
+            if wal_severe_pressure {
+                flush_pages = flush_pages.min(16);
+                records_per_page_hint = records_per_page_hint.min(64);
+                deadline_ms = deadline_ms.min(2);
+            } else {
+                flush_pages = flush_pages.min(8);
+                records_per_page_hint = records_per_page_hint.min(32);
+                deadline_ms = 1;
+            }
         }
 
-        if recent_wal_grace_bytes > 0 && tiny_backlog_many_pages && !wal_severe_pressure {
+        if effective_recent_wal_grace_bytes > 0 && tiny_backlog_many_pages && !wal_severe_pressure {
             if self.stall_trace_threshold_ns() > 0 {
                 let total_ns = checkpoint_start.elapsed().as_nanos() as u64;
                 if total_ns >= self.stall_trace_threshold_ns() {
                     eprintln!(
-                        "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop=0.0ms wal_reclaim=0.0ms collect=0.0ms backlog_pages={} backlog_bytes={:.1}MB passes=0 flushed=0 recent_wal_grace={:.1}MB skipped=tiny_backlog wal_live={:.1}MB",
+                        "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop=0.0ms wal_reclaim=0.0ms collect=0.0ms backlog_pages={} backlog_bytes={:.1}MB passes=0 flushed=0 recent_wal_grace={:.1}MB effective_recent_wal_grace={:.1}MB skipped=tiny_backlog wal_live={:.1}MB",
                         total_ns as f64 / 1_000_000.0,
                         compact_ns as f64 / 1_000_000.0,
                         backlog_pages,
                         backlog_bytes as f64 / 1_048_576.0,
                         recent_wal_grace_bytes as f64 / 1_048_576.0,
+                        effective_recent_wal_grace_bytes as f64 / 1_048_576.0,
                         wal_used.unwrap_or(0) as f64 / 1_048_576.0
                     );
                 }
@@ -7871,20 +8038,18 @@ impl BfTree {
         let mut passes_ran = 0usize;
         let mut flush_loop_ns = 0u64;
         let mut wal_reclaim_ns = 0u64;
+        let mut last_effective_recent_wal_grace_bytes = effective_recent_wal_grace_bytes;
         for _ in 0..max_passes {
             if std::time::Instant::now() >= deadline {
                 break;
             }
             passes_ran += 1;
             let effective_recent_wal_grace_bytes = if let Some(wal) = &self.wal {
-                if wal.used_bytes() >= wal.checkpoint_pressure_severe_start() {
-                    recent_wal_grace_bytes / 4
-                } else {
-                    recent_wal_grace_bytes
-                }
+                self.adaptive_recent_wal_grace_bytes(recent_wal_grace_bytes, wal)
             } else {
                 recent_wal_grace_bytes
             };
+            last_effective_recent_wal_grace_bytes = effective_recent_wal_grace_bytes;
 
             let flush_start = std::time::Instant::now();
             let (mut flushed, _) = self.flush_page_delta_log_with_record_budget_bounded(
@@ -7945,7 +8110,7 @@ impl BfTree {
         let total_ns = checkpoint_start.elapsed().as_nanos() as u64;
         if self.stall_trace_threshold_ns() > 0 && total_ns >= self.stall_trace_threshold_ns() {
             eprintln!(
-                "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop={:.1}ms wal_reclaim={:.1}ms collect={:.1}ms backlog_pages={} backlog_bytes={:.1}MB passes={} flushed={} recent_wal_grace={:.1}MB",
+                "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop={:.1}ms wal_reclaim={:.1}ms collect={:.1}ms backlog_pages={} backlog_bytes={:.1}MB passes={} flushed={} recent_wal_grace={:.1}MB effective_recent_wal_grace={:.1}MB",
                 total_ns as f64 / 1_000_000.0,
                 compact_ns as f64 / 1_000_000.0,
                 flush_loop_ns as f64 / 1_000_000.0,
@@ -7955,7 +8120,8 @@ impl BfTree {
                 backlog_bytes as f64 / 1_048_576.0,
                 passes_ran,
                 total_flushed,
-                recent_wal_grace_bytes as f64 / 1_048_576.0
+                recent_wal_grace_bytes as f64 / 1_048_576.0,
+                last_effective_recent_wal_grace_bytes as f64 / 1_048_576.0
             );
         }
 
@@ -10640,6 +10806,48 @@ mod tests {
         assert_eq!(plan.max_pages, 16);
         assert_eq!(plan.max_total_records, 16_384);
         assert!(plan.from_wal_hot);
+    }
+
+    #[test]
+    fn adaptive_recent_wal_grace_shrinks_with_pressure_and_hits_zero() {
+        let configured = 32 * 1024 * 1024;
+        let pressure_start = 192 * 1024 * 1024;
+        let pressure_severe = 224 * 1024 * 1024;
+        let segment = 64 * 1024 * 1024;
+
+        let healthy = BfTree::adaptive_recent_wal_grace_bytes_for_pressure(
+            configured,
+            pressure_start - 1,
+            pressure_start,
+            pressure_severe,
+            segment,
+        );
+        let warm = BfTree::adaptive_recent_wal_grace_bytes_for_pressure(
+            configured,
+            pressure_start + ((pressure_severe - pressure_start) / 2),
+            pressure_start,
+            pressure_severe,
+            segment,
+        );
+        let severe = BfTree::adaptive_recent_wal_grace_bytes_for_pressure(
+            configured,
+            pressure_severe,
+            pressure_start,
+            pressure_severe,
+            segment,
+        );
+        let critical = BfTree::adaptive_recent_wal_grace_bytes_for_pressure(
+            configured,
+            pressure_severe + segment * 2,
+            pressure_start,
+            pressure_severe,
+            segment,
+        );
+
+        assert_eq!(healthy, configured);
+        assert!(warm < healthy);
+        assert!(severe <= configured / 4);
+        assert_eq!(critical, 0);
     }
 
     #[test]

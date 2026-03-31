@@ -1,16 +1,20 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
-use crate::{fs::VfsImpl, nodes::DISK_PAGE_SIZE};
+use crate::{
+    fs::{OffsetAlloc, VfsImpl},
+    nodes::DISK_PAGE_SIZE,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DurableValueRef {
@@ -222,13 +226,24 @@ pub(crate) struct AppendValueStats {
 
 struct VfsValueLogState {
     vfs: Arc<dyn VfsImpl>,
-    free_offsets_by_size: Mutex<std::collections::BTreeMap<usize, Vec<usize>>>,
+    free_offsets_by_size: Mutex<BTreeMap<usize, Vec<usize>>>,
+    last_packed_alloc_size: AtomicUsize,
+}
+
+struct ChunkedValueLogState {
+    dir: PathBuf,
+    chunk_size: usize,
+    offset_alloc: OffsetAlloc,
+    alloc_lock: Mutex<()>,
+    open_files: Mutex<HashMap<usize, Arc<std::fs::File>>>,
+    free_offsets_by_size: Mutex<BTreeMap<usize, Vec<usize>>>,
     last_packed_alloc_size: AtomicUsize,
 }
 
 enum ValueLogBackend {
     File(Mutex<ValueLogState>),
     Vfs(VfsValueLogState),
+    Chunked(ChunkedValueLogState),
 }
 
 pub(crate) struct ValueLog {
@@ -236,6 +251,9 @@ pub(crate) struct ValueLog {
 }
 
 const MIN_PACKED_VALUE_SLOT_SIZE: usize = 512;
+const DEFAULT_CHUNKED_VALUE_LOG_CHUNK_SIZE: usize = 512 * 1024 * 1024;
+const CHUNKED_VALUE_LOG_MARKER_FILE: &str = "FORMAT";
+const CHUNKED_VALUE_LOG_MARKER_VERSION: &str = "bf-tree-overflow-chunks-v1";
 
 fn align_allocation_size(value_len: usize) -> usize {
     if value_len == 0 {
@@ -250,9 +268,103 @@ fn align_allocation_size(value_len: usize) -> usize {
     value_len.div_ceil(DISK_PAGE_SIZE) * DISK_PAGE_SIZE
 }
 
+fn normalize_chunk_size(chunk_size: usize) -> usize {
+    chunk_size
+        .max(DISK_PAGE_SIZE)
+        .next_multiple_of(DISK_PAGE_SIZE)
+}
+
+fn overflow_chunk_dir(db_path: &Path) -> PathBuf {
+    db_path.with_extension("overflow")
+}
+
+fn overflow_chunk_marker_path(dir: &Path) -> PathBuf {
+    dir.join(CHUNKED_VALUE_LOG_MARKER_FILE)
+}
+
+fn overflow_chunk_file_path(dir: &Path, chunk_id: usize) -> PathBuf {
+    dir.join(format!("chunk-{chunk_id:08x}.blob"))
+}
+
+fn parse_chunk_file_id(path: &Path) -> Option<usize> {
+    let file_name = path.file_name()?.to_str()?;
+    let suffix = file_name.strip_prefix("chunk-")?.strip_suffix(".blob")?;
+    usize::from_str_radix(suffix, 16).ok()
+}
+
+fn write_chunk_marker(dir: &Path, chunk_size: usize) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(
+        overflow_chunk_marker_path(dir),
+        format!("{CHUNKED_VALUE_LOG_MARKER_VERSION}\n{chunk_size}\n"),
+    )
+}
+
+fn read_chunk_marker(db_path: &Path) -> io::Result<Option<usize>> {
+    let marker_path = overflow_chunk_marker_path(&overflow_chunk_dir(db_path));
+    if !marker_path.exists() {
+        return Ok(None);
+    }
+    let marker = std::fs::read_to_string(marker_path)?;
+    let mut lines = marker.lines();
+    let Some(version) = lines.next() else {
+        return Ok(None);
+    };
+    if version != CHUNKED_VALUE_LOG_MARKER_VERSION {
+        return Ok(None);
+    }
+    let Some(chunk_size) = lines.next().and_then(|line| line.parse::<usize>().ok()) else {
+        return Ok(None);
+    };
+    Ok(Some(normalize_chunk_size(chunk_size)))
+}
+
+fn chunk_size_from_env() -> Option<usize> {
+    ["RSB_BFTREE_OVERFLOW_CHUNK_MB", "BFTREE_OVERFLOW_CHUNK_MB"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|mb| *mb > 0)
+        .map(|mb| normalize_chunk_size(mb.saturating_mul(1024 * 1024)))
+}
+
+fn scan_chunked_virtual_len(dir: &Path, chunk_size: usize) -> io::Result<usize> {
+    if !dir.exists() {
+        return Ok(0);
+    }
+
+    let mut max_end = 0usize;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(chunk_id) = parse_chunk_file_id(&path) else {
+            continue;
+        };
+        let len = entry.metadata()?.len() as usize;
+        let end = chunk_id
+            .saturating_mul(chunk_size)
+            .saturating_add(len.min(chunk_size));
+        max_end = max_end.max(end);
+    }
+    Ok(max_end)
+}
+
+fn open_chunk_file(dir: &Path, chunk_id: usize, create: bool) -> io::Result<Arc<std::fs::File>> {
+    let path = overflow_chunk_file_path(dir, chunk_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create(true);
+    }
+    options.open(path).map(Arc::new)
+}
+
 fn allocate_vfs_blob_offset(
     state: &VfsValueLogState,
-    free_offsets_by_size: &mut std::collections::BTreeMap<usize, Vec<usize>>,
+    free_offsets_by_size: &mut BTreeMap<usize, Vec<usize>>,
     alloc_size: usize,
 ) -> (usize, bool) {
     if let Some(offset) = free_offsets_by_size
@@ -277,6 +389,135 @@ fn allocate_vfs_blob_offset(
     (state.vfs.alloc_offset(alloc_size), false)
 }
 
+fn allocate_chunked_virtual_offset(state: &ChunkedValueLogState, alloc_size: usize) -> usize {
+    let _guard = state.alloc_lock.lock().expect("chunked value log poisoned");
+    let next_offset = state.offset_alloc.next_available_offset();
+    let chunk_offset = next_offset % state.chunk_size;
+    let remaining_in_chunk = state.chunk_size - chunk_offset;
+    if chunk_offset != 0 && remaining_in_chunk < alloc_size {
+        state.offset_alloc.alloc(remaining_in_chunk);
+    }
+    state.offset_alloc.alloc(alloc_size)
+}
+
+fn allocate_chunked_blob_offset(
+    state: &ChunkedValueLogState,
+    free_offsets_by_size: &mut BTreeMap<usize, Vec<usize>>,
+    alloc_size: usize,
+) -> (usize, bool) {
+    if let Some(offset) = free_offsets_by_size
+        .get_mut(&alloc_size)
+        .and_then(|offsets| offsets.pop())
+    {
+        return (offset, true);
+    }
+
+    if alloc_size < DISK_PAGE_SIZE {
+        let page_offset = allocate_chunked_virtual_offset(state, DISK_PAGE_SIZE);
+        let slots_per_page = DISK_PAGE_SIZE / alloc_size;
+        if slots_per_page > 1 {
+            let offsets = free_offsets_by_size.entry(alloc_size).or_default();
+            for slot_idx in (1..slots_per_page).rev() {
+                offsets.push(page_offset + slot_idx * alloc_size);
+            }
+        }
+        return (page_offset, false);
+    }
+
+    (allocate_chunked_virtual_offset(state, alloc_size), false)
+}
+
+fn chunked_write_all_at(
+    state: &ChunkedValueLogState,
+    mut offset: usize,
+    mut buffer: &[u8],
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let chunk_id = offset / state.chunk_size;
+        let chunk_offset = offset % state.chunk_size;
+        let chunk_len = (state.chunk_size - chunk_offset).min(buffer.len());
+        let file = state.chunk_file(chunk_id, true)?;
+        write_all_at(file.as_ref(), &buffer[..chunk_len], chunk_offset as u64)?;
+        buffer = &buffer[chunk_len..];
+        offset = offset.saturating_add(chunk_len);
+    }
+    Ok(())
+}
+
+fn chunked_read_exact_at(
+    state: &ChunkedValueLogState,
+    mut offset: usize,
+    mut buffer: &mut [u8],
+) -> io::Result<()> {
+    while !buffer.is_empty() {
+        let chunk_id = offset / state.chunk_size;
+        let chunk_offset = offset % state.chunk_size;
+        let chunk_len = (state.chunk_size - chunk_offset).min(buffer.len());
+        let file = state.chunk_file(chunk_id, false)?;
+        read_exact_at(file.as_ref(), &mut buffer[..chunk_len], chunk_offset as u64)?;
+        let (_, rest) = buffer.split_at_mut(chunk_len);
+        buffer = rest;
+        offset = offset.saturating_add(chunk_len);
+    }
+    Ok(())
+}
+
+impl ChunkedValueLogState {
+    fn new(
+        db_path: &Path,
+        free_slots: Vec<PersistedFreeValueSlot>,
+        chunk_size: usize,
+    ) -> io::Result<Self> {
+        let dir = overflow_chunk_dir(db_path);
+        let chunk_size = normalize_chunk_size(chunk_size);
+        write_chunk_marker(&dir, chunk_size)?;
+
+        let mut free_offsets_by_size = BTreeMap::<usize, Vec<usize>>::new();
+        for slot in free_slots {
+            let Ok(alloc_size) = usize::try_from(slot.alloc_size) else {
+                continue;
+            };
+            let Ok(blob_pos) = usize::try_from(slot.blob_pos) else {
+                continue;
+            };
+            if alloc_size == 0 {
+                continue;
+            }
+            free_offsets_by_size
+                .entry(alloc_size)
+                .or_default()
+                .push(blob_pos);
+        }
+
+        let next_virtual_offset = scan_chunked_virtual_len(&dir, chunk_size)?;
+        Ok(Self {
+            dir,
+            chunk_size,
+            offset_alloc: OffsetAlloc::new_with(next_virtual_offset),
+            alloc_lock: Mutex::new(()),
+            open_files: Mutex::new(HashMap::new()),
+            free_offsets_by_size: Mutex::new(free_offsets_by_size),
+            last_packed_alloc_size: AtomicUsize::new(0),
+        })
+    }
+
+    fn chunk_file(&self, chunk_id: usize, create: bool) -> io::Result<Arc<std::fs::File>> {
+        {
+            let open_files = self.open_files.lock().expect("chunked value log poisoned");
+            if let Some(file) = open_files.get(&chunk_id) {
+                return Ok(file.clone());
+            }
+        }
+
+        let file = open_chunk_file(&self.dir, chunk_id, create)?;
+        let mut open_files = self.open_files.lock().expect("chunked value log poisoned");
+        Ok(open_files
+            .entry(chunk_id)
+            .or_insert_with(|| file.clone())
+            .clone())
+    }
+}
+
 impl ValueLog {
     pub(crate) fn new(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
@@ -287,7 +528,7 @@ impl ValueLog {
             .create(true)
             .read(true)
             .write(true)
-            .open(&path)?;
+            .open(path)?;
         let len = file.metadata()?.len();
         Ok(Self {
             backend: ValueLogBackend::File(Mutex::new(ValueLogState { file, len })),
@@ -302,7 +543,7 @@ impl ValueLog {
         vfs: Arc<dyn VfsImpl>,
         free_slots: Vec<PersistedFreeValueSlot>,
     ) -> Self {
-        let mut free_offsets_by_size = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        let mut free_offsets_by_size = BTreeMap::<usize, Vec<usize>>::new();
         for slot in free_slots {
             let Ok(alloc_size) = usize::try_from(slot.alloc_size) else {
                 continue;
@@ -325,6 +566,72 @@ impl ValueLog {
                 last_packed_alloc_size: AtomicUsize::new(0),
             }),
         }
+    }
+
+    pub(crate) fn new_chunked(db_path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::new_chunked_with_free_slots(db_path, Vec::new())
+    }
+
+    pub(crate) fn new_chunked_with_free_slots(
+        db_path: impl AsRef<Path>,
+        free_slots: Vec<PersistedFreeValueSlot>,
+    ) -> io::Result<Self> {
+        Self::new_chunked_with_free_slots_and_chunk_size(
+            db_path,
+            free_slots,
+            chunk_size_from_env().unwrap_or(DEFAULT_CHUNKED_VALUE_LOG_CHUNK_SIZE),
+        )
+    }
+
+    fn new_chunked_with_free_slots_and_chunk_size(
+        db_path: impl AsRef<Path>,
+        free_slots: Vec<PersistedFreeValueSlot>,
+        chunk_size: usize,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            backend: ValueLogBackend::Chunked(ChunkedValueLogState::new(
+                db_path.as_ref(),
+                free_slots,
+                chunk_size,
+            )?),
+        })
+    }
+
+    pub(crate) fn new_durable_for_db_path(
+        db_path: impl AsRef<Path>,
+        vfs: Arc<dyn VfsImpl>,
+    ) -> io::Result<Self> {
+        Self::new_durable_for_db_path_with_free_slots(db_path, vfs, Vec::new(), true)
+    }
+
+    pub(crate) fn open_durable_for_db_path(
+        db_path: impl AsRef<Path>,
+        vfs: Arc<dyn VfsImpl>,
+        free_slots: Vec<PersistedFreeValueSlot>,
+    ) -> io::Result<Self> {
+        Self::new_durable_for_db_path_with_free_slots(db_path, vfs, free_slots, false)
+    }
+
+    fn new_durable_for_db_path_with_free_slots(
+        db_path: impl AsRef<Path>,
+        vfs: Arc<dyn VfsImpl>,
+        free_slots: Vec<PersistedFreeValueSlot>,
+        allow_env_create: bool,
+    ) -> io::Result<Self> {
+        let db_path = db_path.as_ref();
+        if let Some(chunk_size) = read_chunk_marker(db_path)? {
+            return Self::new_chunked_with_free_slots_and_chunk_size(
+                db_path, free_slots, chunk_size,
+            );
+        }
+        if allow_env_create {
+            return Self::new_chunked_with_free_slots_and_chunk_size(
+                db_path,
+                free_slots,
+                chunk_size_from_env().unwrap_or(DEFAULT_CHUNKED_VALUE_LOG_CHUNK_SIZE),
+            );
+        }
+        Ok(Self::new_vfs_with_free_slots(vfs, free_slots))
     }
 
     pub(crate) fn append_blob(&self, values: &[u8]) -> io::Result<u64> {
@@ -358,7 +665,9 @@ impl ValueLog {
             ValueLogBackend::Vfs(state) => {
                 let alloc_size = align_allocation_size(values.len());
                 if alloc_size < DISK_PAGE_SIZE {
-                    state.last_packed_alloc_size.store(alloc_size, Ordering::Release);
+                    state
+                        .last_packed_alloc_size
+                        .store(alloc_size, Ordering::Release);
                 }
                 let alloc_start = std::time::Instant::now();
                 let (offset, reused_slot) = {
@@ -372,6 +681,38 @@ impl ValueLog {
                 let write_start = std::time::Instant::now();
                 if !values.is_empty() {
                     state.vfs.write(offset, values);
+                }
+                let write_ns = write_start.elapsed().as_nanos() as u64;
+                Ok((
+                    offset as u64,
+                    AppendValueStats {
+                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        alloc_ns,
+                        write_ns,
+                        reused_slot,
+                        alloc_size,
+                    },
+                ))
+            }
+            ValueLogBackend::Chunked(state) => {
+                let alloc_size = align_allocation_size(values.len());
+                if alloc_size < DISK_PAGE_SIZE {
+                    state
+                        .last_packed_alloc_size
+                        .store(alloc_size, Ordering::Release);
+                }
+                let alloc_start = std::time::Instant::now();
+                let (offset, reused_slot) = {
+                    let mut free_offsets = state
+                        .free_offsets_by_size
+                        .lock()
+                        .expect("value log free list poisoned");
+                    allocate_chunked_blob_offset(state, &mut free_offsets, alloc_size)
+                };
+                let alloc_ns = alloc_start.elapsed().as_nanos() as u64;
+                let write_start = std::time::Instant::now();
+                if !values.is_empty() {
+                    chunked_write_all_at(state, offset, values)?;
                 }
                 let write_ns = write_start.elapsed().as_nanos() as u64;
                 Ok((
@@ -428,6 +769,9 @@ impl ValueLog {
             ValueLogBackend::Vfs(state) => {
                 state.vfs.read(start as usize, &mut out_buffer[..len]);
             }
+            ValueLogBackend::Chunked(state) => {
+                chunked_read_exact_at(state, start as usize, &mut out_buffer[..len])?;
+            }
         }
         Ok(len)
     }
@@ -455,11 +799,27 @@ impl ValueLog {
                 state.vfs.flush();
                 Ok(())
             }
+            ValueLogBackend::Chunked(state) => {
+                let files: Vec<_> = state
+                    .open_files
+                    .lock()
+                    .expect("chunked value log poisoned")
+                    .values()
+                    .cloned()
+                    .collect();
+                for file in files {
+                    file.sync_data()?;
+                }
+                Ok(())
+            }
         }
     }
 
     pub(crate) fn requires_separate_flush(&self) -> bool {
-        matches!(self.backend, ValueLogBackend::File(_))
+        matches!(
+            self.backend,
+            ValueLogBackend::File(_) | ValueLogBackend::Chunked(_)
+        )
     }
 
     pub(crate) fn prefill_recent_packed_slots(
@@ -467,97 +827,183 @@ impl ValueLog {
         low_watermark_bytes: usize,
         target_bytes: usize,
     ) -> io::Result<usize> {
-        let ValueLogBackend::Vfs(state) = &self.backend else {
-            return Ok(0);
-        };
+        match &self.backend {
+            ValueLogBackend::Vfs(state) => {
+                let alloc_size = state.last_packed_alloc_size.load(Ordering::Acquire);
+                if alloc_size == 0 || alloc_size >= DISK_PAGE_SIZE {
+                    return Ok(0);
+                }
 
-        let alloc_size = state.last_packed_alloc_size.load(Ordering::Acquire);
-        if alloc_size == 0 || alloc_size >= DISK_PAGE_SIZE {
-            return Ok(0);
-        }
+                let slots_per_page = DISK_PAGE_SIZE / alloc_size;
+                if slots_per_page <= 1 {
+                    return Ok(0);
+                }
 
-        let slots_per_page = DISK_PAGE_SIZE / alloc_size;
-        if slots_per_page <= 1 {
-            return Ok(0);
-        }
+                let low_slots = (low_watermark_bytes / alloc_size).max(slots_per_page);
+                let target_slots = (target_bytes / alloc_size).max(low_slots);
+                let current_free = {
+                    let free_offsets = state
+                        .free_offsets_by_size
+                        .lock()
+                        .expect("value log free list poisoned");
+                    free_offsets
+                        .get(&alloc_size)
+                        .map(|offsets| offsets.len())
+                        .unwrap_or(0)
+                };
+                if current_free >= low_slots {
+                    return Ok(0);
+                }
 
-        let low_slots = (low_watermark_bytes / alloc_size).max(slots_per_page);
-        let target_slots = (target_bytes / alloc_size).max(low_slots);
-        let current_free = {
-            let free_offsets = state
-                .free_offsets_by_size
-                .lock()
-                .expect("value log free list poisoned");
-            free_offsets.get(&alloc_size).map(|offsets| offsets.len()).unwrap_or(0)
-        };
-        if current_free >= low_slots {
-            return Ok(0);
-        }
+                let needed_slots = target_slots.saturating_sub(current_free);
+                let pages_to_alloc = needed_slots.div_ceil(slots_per_page);
+                let zero_page = vec![0u8; DISK_PAGE_SIZE];
+                let mut prepared_offsets =
+                    Vec::with_capacity(pages_to_alloc.saturating_mul(slots_per_page));
+                for _ in 0..pages_to_alloc {
+                    let page_offset = state.vfs.alloc_offset(DISK_PAGE_SIZE);
+                    state.vfs.write(page_offset, &zero_page);
+                    for slot_idx in (0..slots_per_page).rev() {
+                        prepared_offsets.push(page_offset + slot_idx * alloc_size);
+                    }
+                }
 
-        let needed_slots = target_slots.saturating_sub(current_free);
-        let pages_to_alloc = needed_slots.div_ceil(slots_per_page);
-        let zero_page = vec![0u8; DISK_PAGE_SIZE];
-        let mut prepared_offsets = Vec::with_capacity(pages_to_alloc.saturating_mul(slots_per_page));
-        for _ in 0..pages_to_alloc {
-            let page_offset = state.vfs.alloc_offset(DISK_PAGE_SIZE);
-            state.vfs.write(page_offset, &zero_page);
-            for slot_idx in (0..slots_per_page).rev() {
-                prepared_offsets.push(page_offset + slot_idx * alloc_size);
+                let slots_added = prepared_offsets.len();
+                let mut free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                free_offsets
+                    .entry(alloc_size)
+                    .or_default()
+                    .extend(prepared_offsets);
+                Ok(slots_added)
             }
-        }
+            ValueLogBackend::Chunked(state) => {
+                let alloc_size = state.last_packed_alloc_size.load(Ordering::Acquire);
+                if alloc_size == 0 || alloc_size >= DISK_PAGE_SIZE {
+                    return Ok(0);
+                }
 
-        let slots_added = prepared_offsets.len();
-        let mut free_offsets = state
-            .free_offsets_by_size
-            .lock()
-            .expect("value log free list poisoned");
-        free_offsets
-            .entry(alloc_size)
-            .or_default()
-            .extend(prepared_offsets);
-        Ok(slots_added)
+                let slots_per_page = DISK_PAGE_SIZE / alloc_size;
+                if slots_per_page <= 1 {
+                    return Ok(0);
+                }
+
+                let low_slots = (low_watermark_bytes / alloc_size).max(slots_per_page);
+                let target_slots = (target_bytes / alloc_size).max(low_slots);
+                let current_free = {
+                    let free_offsets = state
+                        .free_offsets_by_size
+                        .lock()
+                        .expect("value log free list poisoned");
+                    free_offsets
+                        .get(&alloc_size)
+                        .map(|offsets| offsets.len())
+                        .unwrap_or(0)
+                };
+                if current_free >= low_slots {
+                    return Ok(0);
+                }
+
+                let needed_slots = target_slots.saturating_sub(current_free);
+                let pages_to_alloc = needed_slots.div_ceil(slots_per_page);
+                let zero_page = vec![0u8; DISK_PAGE_SIZE];
+                let mut prepared_offsets =
+                    Vec::with_capacity(pages_to_alloc.saturating_mul(slots_per_page));
+                for _ in 0..pages_to_alloc {
+                    let page_offset = allocate_chunked_virtual_offset(state, DISK_PAGE_SIZE);
+                    chunked_write_all_at(state, page_offset, &zero_page)?;
+                    for slot_idx in (0..slots_per_page).rev() {
+                        prepared_offsets.push(page_offset + slot_idx * alloc_size);
+                    }
+                }
+
+                let slots_added = prepared_offsets.len();
+                let mut free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                free_offsets
+                    .entry(alloc_size)
+                    .or_default()
+                    .extend(prepared_offsets);
+                Ok(slots_added)
+            }
+            ValueLogBackend::File(_) => Ok(0),
+        }
     }
 
     pub(crate) fn persisted_free_slots(&self) -> Vec<PersistedFreeValueSlot> {
-        let ValueLogBackend::Vfs(state) = &self.backend else {
-            return Vec::new();
-        };
-        let free_offsets = state
-            .free_offsets_by_size
-            .lock()
-            .expect("value log free list poisoned");
-        let mut slots = Vec::new();
-        for (&alloc_size, offsets) in free_offsets.iter() {
-            for &offset in offsets {
-                slots.push(PersistedFreeValueSlot {
-                    blob_pos: offset as u64,
-                    alloc_size: alloc_size as u64,
-                });
+        match &self.backend {
+            ValueLogBackend::Vfs(state) => {
+                let free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                let mut slots = Vec::new();
+                for (&alloc_size, offsets) in free_offsets.iter() {
+                    for &offset in offsets {
+                        slots.push(PersistedFreeValueSlot {
+                            blob_pos: offset as u64,
+                            alloc_size: alloc_size as u64,
+                        });
+                    }
+                }
+                slots
             }
+            ValueLogBackend::Chunked(state) => {
+                let free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                let mut slots = Vec::new();
+                for (&alloc_size, offsets) in free_offsets.iter() {
+                    for &offset in offsets {
+                        slots.push(PersistedFreeValueSlot {
+                            blob_pos: offset as u64,
+                            alloc_size: alloc_size as u64,
+                        });
+                    }
+                }
+                slots
+            }
+            ValueLogBackend::File(_) => Vec::new(),
         }
-        slots
     }
 
     pub(crate) fn retire_value_ref(&self, value_ref: DurableValueRef) {
-        let ValueLogBackend::Vfs(state) = &self.backend else {
-            return;
-        };
         let alloc_size = align_allocation_size(value_ref.value_len as usize);
-        let mut free_offsets = state
-            .free_offsets_by_size
-            .lock()
-            .expect("value log free list poisoned");
-        free_offsets
-            .entry(alloc_size)
-            .or_default()
-            .push(value_ref.blob_pos as usize);
+        match &self.backend {
+            ValueLogBackend::Vfs(state) => {
+                let mut free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                free_offsets
+                    .entry(alloc_size)
+                    .or_default()
+                    .push(value_ref.blob_pos as usize);
+            }
+            ValueLogBackend::Chunked(state) => {
+                let mut free_offsets = state
+                    .free_offsets_by_size
+                    .lock()
+                    .expect("value log free list poisoned");
+                free_offsets
+                    .entry(alloc_size)
+                    .or_default()
+                    .push(value_ref.blob_pos as usize);
+            }
+            ValueLogBackend::File(_) => {}
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DurableValueRef, PersistedFreeValueSlot, ValueLog};
-    use crate::fs::MemoryVfs;
+    use super::{align_allocation_size, DurableValueRef, PersistedFreeValueSlot, ValueLog};
+    use crate::{fs::MemoryVfs, nodes::DISK_PAGE_SIZE};
     use std::sync::Arc;
 
     #[test]
@@ -612,7 +1058,7 @@ mod tests {
         let second = log.append_value(&vec![2u8; 2048]).unwrap();
         let third = log.append_value(&vec![3u8; 2048]).unwrap();
 
-        assert_eq!(super::align_allocation_size(2048), 2048);
+        assert_eq!(align_allocation_size(2048), 2048);
         assert_eq!(second.blob_pos.abs_diff(first.blob_pos), 2048);
         assert_ne!(third.blob_pos, first.blob_pos);
         assert_ne!(third.blob_pos, second.blob_pos);
@@ -646,11 +1092,110 @@ mod tests {
         assert_eq!(free_slots.len(), 7);
         assert!(free_slots.contains(&PersistedFreeValueSlot {
             blob_pos: first.blob_pos,
-            alloc_size: super::align_allocation_size(first.value_len as usize) as u64,
+            alloc_size: align_allocation_size(first.value_len as usize) as u64,
         }));
 
         let restored = ValueLog::new_vfs_with_free_slots(vfs, free_slots);
         let third = restored.append_value(b"mnopqr").unwrap();
         assert_eq!(third.blob_pos, first.blob_pos);
+    }
+
+    #[test]
+    fn chunked_value_log_reuses_retired_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+        let log = ValueLog::new_chunked(&db_path).unwrap();
+
+        let first = log.append_value(b"abcdef").unwrap();
+        let second = log.append_value(b"ghijkl").unwrap();
+        assert_ne!(first.blob_pos, second.blob_pos);
+
+        log.retire_value_ref(first);
+        let third = log.append_value(b"mnopqr").unwrap();
+        assert_eq!(third.blob_pos, first.blob_pos);
+    }
+
+    #[test]
+    fn chunked_value_log_restores_persisted_free_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+        let log = ValueLog::new_chunked(&db_path).unwrap();
+
+        let first = log.append_value(&vec![1u8; 2048]).unwrap();
+        let second = log.append_value(&vec![2u8; 2048]).unwrap();
+        assert_eq!(second.blob_pos, first.blob_pos + 2048);
+
+        log.retire_value_ref(first);
+        let free_slots = log.persisted_free_slots();
+        let restored = ValueLog::new_chunked_with_free_slots(&db_path, free_slots).unwrap();
+        let third = restored.append_value(&vec![3u8; 2048]).unwrap();
+        assert_eq!(third.blob_pos, first.blob_pos);
+    }
+
+    #[test]
+    fn chunked_value_log_reads_across_chunk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+        let log = ValueLog::new_chunked_with_free_slots_and_chunk_size(
+            &db_path,
+            Vec::new(),
+            DISK_PAGE_SIZE * 2,
+        )
+        .unwrap();
+
+        let value = vec![7u8; DISK_PAGE_SIZE * 3];
+        let value_ref = log.append_value(&value).unwrap();
+        let mut out = vec![0u8; value.len()];
+        let len = log.read_value_ref(value_ref, &mut out).unwrap();
+        assert_eq!(len, value.len());
+        assert_eq!(out, value);
+    }
+
+    #[test]
+    fn open_durable_for_db_path_reopens_chunked_backend_from_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+        let value_ref = {
+            let log = ValueLog::new_chunked_with_free_slots_and_chunk_size(
+                &db_path,
+                Vec::new(),
+                DISK_PAGE_SIZE * 2,
+            )
+            .unwrap();
+            log.append_value(b"hello chunked reopen").unwrap()
+        };
+
+        let reopened =
+            ValueLog::open_durable_for_db_path(&db_path, Arc::new(MemoryVfs::new()), Vec::new())
+                .unwrap();
+        let mut out = vec![0u8; value_ref.value_len as usize];
+        let len = reopened.read_value_ref(value_ref, &mut out).unwrap();
+        assert_eq!(len, value_ref.value_len as usize);
+        assert_eq!(&out, b"hello chunked reopen");
+    }
+
+    #[test]
+    fn new_durable_for_db_path_defaults_to_chunked_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+
+        let value_ref = {
+            let log =
+                ValueLog::new_durable_for_db_path(&db_path, Arc::new(MemoryVfs::new())).unwrap();
+            log.append_value(b"default chunked durable value log")
+                .unwrap()
+        };
+
+        let chunk_dir = db_path.with_extension("overflow");
+        assert!(chunk_dir.join("FORMAT").exists());
+        assert!(chunk_dir.exists());
+
+        let reopened =
+            ValueLog::open_durable_for_db_path(&db_path, Arc::new(MemoryVfs::new()), Vec::new())
+                .unwrap();
+        let mut out = vec![0u8; value_ref.value_len as usize];
+        let len = reopened.read_value_ref(value_ref, &mut out).unwrap();
+        assert_eq!(len, value_ref.value_len as usize);
+        assert_eq!(&out, b"default chunked durable value log");
     }
 }
