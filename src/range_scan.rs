@@ -251,7 +251,7 @@ impl<'b> ScanIterMut<'_, 'b> {
                         backoff.spin();
                         continue;
                     }
-                    Err(TreeError::NeedRestart) => {
+                    Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                         aggressive_split = true;
                         backoff.spin();
                         continue;
@@ -370,7 +370,7 @@ impl<'b> ScanIterMut<'_, 'b> {
                             aggressive_split = true;
                             continue;
                         }
-                        Err(TreeError::NeedRestart) => {
+                        Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                             aggressive_split = true;
                             backoff.spin();
                             continue;
@@ -435,7 +435,7 @@ impl<'b> ScanIter<'_, 'b> {
                         backoff.spin();
                         continue;
                     }
-                    Err(TreeError::NeedRestart) => {
+                    Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                         aggressive_split = true;
                         backoff.spin();
                         continue;
@@ -544,7 +544,7 @@ impl<'b> ScanIter<'_, 'b> {
                                 aggressive_split = true;
                                 continue;
                             }
-                            Err(TreeError::NeedRestart) => {
+                            Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                                 aggressive_split = true;
                                 backoff.spin();
                                 continue;
@@ -664,7 +664,7 @@ fn promote_or_merge_mini_page<'a>(
                     // we need to restart traverse to leaf, because merging splitted the base,
                     // which may cause us to land on the wrong leaf.
                     // retry on this might cause unnecessary IO (dropped the base), but it's rare.
-                    Err(TreeError::NeedRestart)
+                    Err(TreeError::NeedRestartSplit)
                 }
             }
         }

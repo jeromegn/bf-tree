@@ -304,6 +304,7 @@ impl BfTree {
             maintenance_candidate_cooldowns: std::sync::Mutex::new(
                 crate::utils::hash::fx_hash_map(),
             ),
+            hidden_retire_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
@@ -516,6 +517,7 @@ impl BfTree {
             maintenance_candidate_cooldowns: std::sync::Mutex::new(
                 crate::utils::hash::fx_hash_map(),
             ),
+            hidden_retire_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),

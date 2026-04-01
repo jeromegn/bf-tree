@@ -35,8 +35,17 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
+#[derive(Debug, Clone)]
+pub(crate) struct DeferredHiddenRetireCandidate {
+    pub(crate) pid_id: u64,
+    pub(crate) base_offset: usize,
+    pub(crate) key: Vec<u8>,
+    pub(crate) replacement_ref: Option<DurableValueRef>,
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct LeafInsertPathTiming {
+    pub(crate) old_ref_lookup_ns: u64,
     pub(crate) root_base_ns: u64,
     pub(crate) base_to_cache_ns: u64,
     pub(crate) cache_direct_ns: u64,
@@ -521,15 +530,17 @@ impl<'a> LeafEntryXLocked<'a> {
         mini_page_size_classes: &[usize],
         mut leaf_timing: Option<&mut LeafInsertPathTiming>,
         restart_metrics: Option<&WalMetrics>,
+        mut deferred_hidden_retire: Option<&mut Option<DeferredHiddenRetireCandidate>>,
     ) -> Result<(), TreeError> {
-        let old_visible_value_ref = if durable_value_log.is_some() {
-            self.visible_external_value_ref_by_key(key, *cache_only)
-        } else {
-            None
+        let mut old_visible_value_ref = None;
+        let replacement_ref = match value {
+            StoredValueRef::DurableRef(new_ref) if op_type != OpType::Delete => Some(new_ref),
+            _ => None,
         };
         macro_rules! retire_old_visible_ref {
             () => {
-                if let (Some(value_log), Some(old_ref)) = (durable_value_log, old_visible_value_ref)
+                if let (Some(value_log), Some(old_ref)) =
+                    (durable_value_log, old_visible_value_ref.take())
                 {
                     if !matches!(
                         value,
@@ -537,6 +548,20 @@ impl<'a> LeafEntryXLocked<'a> {
                             if op_type != OpType::Delete && new_ref == old_ref
                     ) {
                         value_log.retire_value_ref(old_ref);
+                    }
+                }
+            };
+        }
+        macro_rules! queue_hidden_old_ref_retire {
+            ($base_offset:expr) => {
+                if durable_value_log.is_some() && old_visible_value_ref.is_none() {
+                    if let Some(slot) = deferred_hidden_retire.as_deref_mut() {
+                        *slot = Some(DeferredHiddenRetireCandidate {
+                            pid_id,
+                            base_offset: $base_offset,
+                            key: key.to_vec(),
+                            replacement_ref,
+                        });
                     }
                 }
             };
@@ -551,13 +576,14 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 // Root leaf node does not have a corresponding mini-page
                 if parent.is_none() {
-                    let success = self.load_base_page_mut().insert_record_value(
+                    let insert_result = self.load_base_page_mut().insert_record_value_result(
                         key,
                         value,
                         op_type,
                         storage.config.max_fence_len,
                     );
-                    if !success {
+                    old_visible_value_ref = insert_result.old_value_ref;
+                    if !insert_result.inserted {
                         self.load_base_page_mut().set_split_flag();
                         if let Some(timing) = leaf_timing.as_mut() {
                             timing.root_base_ns = timing
@@ -569,7 +595,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 .write_root_base_split_restarts
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        return Err(TreeError::NeedRestart);
+                        return Err(TreeError::NeedRestartSplit);
                     } else {
                         if let Some(timing) = leaf_timing.as_mut() {
                             timing.root_base_ns = timing
@@ -581,30 +607,16 @@ impl<'a> LeafEntryXLocked<'a> {
                     }
                 }
 
-                let mini_page_size = LeafNode::get_chain_size_hint(
-                    key.len(),
-                    value.physical_len(),
+                self.install_delta_mini_page_and_insert(
+                    offset,
+                    key,
+                    value,
+                    op_type,
+                    storage,
                     mini_page_size_classes,
+                    pid_id,
                     *cache_only,
-                );
-                let mini_page_guard = storage.alloc_mini_page(mini_page_size)?;
-
-                LeafNode::initialize_mini_page(
-                    &mini_page_guard,
-                    mini_page_size,
-                    MiniPageNextLevel::new(offset),
-                    false,
-                );
-
-                let new_mini_ptr = mini_page_guard.as_ptr() as *mut LeafNode;
-                let mini_loc = PageLocation::Mini(new_mini_ptr);
-                self.create_cache_page_loc(mini_loc);
-
-                let mini_page_ref = self.load_cache_page_mut(new_mini_ptr);
-                mini_page_ref.set_owner_pid(pid_id);
-                let insert_success = mini_page_ref.insert_record_value(key, value, op_type, 0);
-                assert!(insert_success);
-                counter!(InsertCreatedMiniPage);
+                )?;
 
                 info!(
                     base_id = self.pid.raw(),
@@ -615,6 +627,7 @@ impl<'a> LeafEntryXLocked<'a> {
                         .base_to_cache_ns
                         .saturating_add(t_branch.elapsed().as_nanos() as u64);
                 }
+                queue_hidden_old_ref_retire!(offset);
                 retire_old_visible_ref!();
                 Ok(())
             }
@@ -626,13 +639,14 @@ impl<'a> LeafEntryXLocked<'a> {
 
                 histogram!(HitMiniPage, storage.config.leaf_page_size as u64);
                 let mini_page = unsafe { &mut *ptr };
-                let insert_success = mini_page.insert_record_value(
+                let insert_result = mini_page.insert_record_value_result(
                     key,
                     value,
                     op_type,
                     storage.config.max_fence_len,
                 );
-                if insert_success {
+                old_visible_value_ref = insert_result.old_value_ref;
+                if insert_result.inserted {
                     if let Some(timing) = leaf_timing.as_mut() {
                         timing.cache_direct_ns = timing
                             .cache_direct_ns
@@ -656,7 +670,7 @@ impl<'a> LeafEntryXLocked<'a> {
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
 
-                Err(TreeError::NeedRestart)
+                Err(TreeError::NeedRestartSplit)
             }
 
             PageLocation::Mini(ptr) => {
@@ -682,7 +696,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                     .write_root_mini_split_restarts
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            return Err(TreeError::NeedRestart);
+                            return Err(TreeError::NeedRestartSplit);
                         } else {
                             if let Some(timing) = leaf_timing.as_mut() {
                                 timing.cache_direct_ns = timing
@@ -696,20 +710,26 @@ impl<'a> LeafEntryXLocked<'a> {
                 }
 
                 let mini_page = self.load_cache_page_mut(ptr);
+                let hidden_retire_base_offset =
+                    (!(*cache_only)).then(|| mini_page.next_level.as_offset());
                 if !(*cache_only) {
                     debug_assert!(!mini_page.next_level.is_null());
                 } else {
                     assert!(mini_page.next_level.is_null());
                 }
                 histogram!(HitMiniPage, mini_page.meta.node_size as u64);
-                let insert_success = mini_page.insert_record_value(key, value, op_type, 0);
+                let insert_result = mini_page.insert_record_value_result(key, value, op_type, 0);
+                old_visible_value_ref = insert_result.old_value_ref;
 
-                if insert_success {
+                if insert_result.inserted {
                     counter!(InsertToMiniPageSuccess);
                     if let Some(timing) = leaf_timing.as_mut() {
                         timing.cache_direct_ns = timing
                             .cache_direct_ns
                             .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                    }
+                    if let Some(base_offset) = hidden_retire_base_offset {
+                        queue_hidden_old_ref_retire!(base_offset);
                     }
                     retire_old_visible_ref!();
                     return Ok(());
@@ -759,6 +779,9 @@ impl<'a> LeafEntryXLocked<'a> {
                             timing.cache_upgrade_ns = timing
                                 .cache_upgrade_ns
                                 .saturating_add(t_branch.elapsed().as_nanos() as u64);
+                        }
+                        if let Some(base_offset) = hidden_retire_base_offset {
+                            queue_hidden_old_ref_retire!(base_offset);
                         }
                         retire_old_visible_ref!();
                         Ok(())
@@ -899,7 +922,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                         .write_cache_only_parent_full_restarts
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
-                                return Err(TreeError::NeedRestart);
+                                return Err(TreeError::NeedRestartSplit);
                             }
                         } else {
                             // we are already too large, we need to do whole page cache.
@@ -953,7 +976,7 @@ impl<'a> LeafEntryXLocked<'a> {
                                 .write_mini_merge_restarts
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
-                        Err(TreeError::NeedRestart)
+                        Err(TreeError::NeedRestartSplit)
                     }
                 }
             }
@@ -963,6 +986,48 @@ impl<'a> LeafEntryXLocked<'a> {
 
     pub(crate) fn load_cache_page_mut<'b>(&self, ptr: *mut LeafNode) -> &'b mut LeafNode {
         unsafe { &mut *ptr }
+    }
+
+    fn install_delta_mini_page_and_insert(
+        &mut self,
+        base_offset: usize,
+        key: &[u8],
+        value: StoredValueRef<'_>,
+        op_type: OpType,
+        storage: &LeafStorage,
+        mini_page_size_classes: &[usize],
+        pid_id: u64,
+        cache_only: bool,
+    ) -> Result<(), TreeError> {
+        if cache_only {
+            panic!("delta mini-page insertion is invalid in cache-only mode");
+        }
+
+        let mini_page_size = LeafNode::get_chain_size_hint(
+            key.len(),
+            value.physical_len(),
+            mini_page_size_classes,
+            cache_only,
+        );
+        let mini_page_guard = storage.alloc_mini_page(mini_page_size)?;
+
+        LeafNode::initialize_mini_page(
+            &mini_page_guard,
+            mini_page_size,
+            MiniPageNextLevel::new(base_offset),
+            false,
+        );
+
+        let new_mini_ptr = mini_page_guard.as_ptr() as *mut LeafNode;
+        let mini_loc = PageLocation::Mini(new_mini_ptr);
+        self.create_cache_page_loc(mini_loc);
+
+        let mini_page_ref = self.load_cache_page_mut(new_mini_ptr);
+        mini_page_ref.set_owner_pid(pid_id);
+        let insert_success = mini_page_ref.insert_record_value(key, value, op_type, 0);
+        assert!(insert_success);
+        counter!(InsertCreatedMiniPage);
+        Ok(())
     }
 
     pub(crate) fn get_split_flag(&mut self) -> bool {
@@ -1322,7 +1387,7 @@ impl<'a> LeafEntryXLocked<'a> {
                     .write_merge_parent_full_restarts
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            Err(TreeError::NeedRestart)
+            Err(TreeError::NeedRestartSplit)
         }
     }
 

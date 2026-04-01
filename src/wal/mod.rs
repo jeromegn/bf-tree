@@ -43,8 +43,14 @@ pub(crate) trait LogEntryImpl<'a> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct AppendStats {
+    pub total_ns: u64,
     pub wait_ns: u64,
     pub wait_loops: u64,
+    pub lock_wait_ns: u64,
+    pub reclaim_ns: u64,
+    pub rotate_ns: u64,
+    pub write_ns: u64,
+    pub locked_ns: u64,
 }
 
 impl AppendStats {
@@ -67,6 +73,20 @@ struct WalState {
     active_len: usize,
     used_bytes: usize,
     segments: BTreeMap<u64, WalSegmentMeta>,
+    spare_segment: Option<PreparedSegment>,
+}
+
+struct PreparedSegment {
+    id: u64,
+    path: PathBuf,
+    file: std::fs::File,
+    mmap: MmapMut,
+}
+
+struct PendingSegmentTruncation {
+    segment_id: u64,
+    path: PathBuf,
+    len: usize,
 }
 
 #[derive(Default)]
@@ -142,10 +162,14 @@ impl SealedSegmentFileCache {
 pub(crate) struct WriteAheadLog {
     state: Mutex<WalState>,
     sealed_segment_files: Mutex<SealedSegmentFileCache>,
+    pending_segment_truncations: Mutex<VecDeque<PendingSegmentTruncation>>,
+    background_file_worker_thread: Mutex<Option<std::thread::Thread>>,
     space_available: Condvar,
     next_lsn: AtomicU64,
     total_appended_bytes: AtomicU64,
     oldest_live_pos: AtomicU64,
+    background_file_worker_started: std::sync::atomic::AtomicBool,
+    background_file_worker_requested: std::sync::atomic::AtomicBool,
     total_budget: usize,
     overcommit_budget: usize,
     allow_unbounded_growth: bool,
@@ -180,10 +204,14 @@ impl WriteAheadLog {
         Arc::new(Self {
             state: Mutex::new(state),
             sealed_segment_files: Mutex::new(SealedSegmentFileCache::default()),
+            pending_segment_truncations: Mutex::new(VecDeque::new()),
+            background_file_worker_thread: Mutex::new(None),
             space_available: Condvar::new(),
             next_lsn: AtomicU64::new(0),
             total_appended_bytes: AtomicU64::new(0),
             oldest_live_pos: AtomicU64::new(NO_LIVE_POS),
+            background_file_worker_started: std::sync::atomic::AtomicBool::new(false),
+            background_file_worker_requested: std::sync::atomic::AtomicBool::new(false),
             total_budget,
             overcommit_budget,
             allow_unbounded_growth: config.allow_unbounded_growth,
@@ -390,6 +418,7 @@ impl WriteAheadLog {
             lock_wait_max_ns = lock_wait_max_ns.max(lock_wait_elapsed);
             let locked_start = std::time::Instant::now();
             let mut reclaim_result = ReclaimResult::default();
+            let mut request_background_prepare = false;
 
             let reclaim_start = std::time::Instant::now();
             reclaim_result.merge(self.reclaim_locked(&mut state, false));
@@ -397,8 +426,16 @@ impl WriteAheadLog {
 
             if state.active_len + required_bytes > self.segment_file_size {
                 let rotate_start = std::time::Instant::now();
-                rotate_locked(&self.config.file_path, &mut state, self.segment_file_size)
-                    .expect("Failed to rotate WAL");
+                let pending_truncation =
+                    rotate_locked(&self.config.file_path, &mut state, self.segment_file_size)
+                        .expect("Failed to rotate WAL");
+                if let Some(pending_truncation) = pending_truncation {
+                    self.pending_segment_truncations
+                        .lock()
+                        .unwrap()
+                        .push_back(pending_truncation);
+                }
+                self.request_background_file_work();
                 rotate_ns += rotate_start.elapsed().as_nanos() as u64;
                 let reclaim_start = std::time::Instant::now();
                 reclaim_result.merge(self.reclaim_locked(&mut state, false));
@@ -457,10 +494,16 @@ impl WriteAheadLog {
                 meta.len = active_len;
             }
             write_end_sentinel(&mut state.active_mmap, active_len);
+            if state.spare_segment.is_none() && active_len >= self.segment_file_size / 2 {
+                request_background_prepare = true;
+            }
             write_ns += write_start.elapsed().as_nanos() as u64;
             locked_ns += locked_start.elapsed().as_nanos() as u64;
             drop(state);
             self.finish_reclaim_result(reclaim_result);
+            if request_background_prepare {
+                self.request_background_file_work();
+            }
 
             self.total_appended_bytes
                 .fetch_add(required_bytes as u64, Ordering::Relaxed);
@@ -498,8 +541,14 @@ impl WriteAheadLog {
                 lsn,
                 wal_pos as usize,
                 AppendStats {
+                    total_ns: append_start.elapsed().as_nanos() as u64,
                     wait_ns,
                     wait_loops,
+                    lock_wait_ns,
+                    reclaim_ns,
+                    rotate_ns,
+                    write_ns,
+                    locked_ns,
                 },
             );
         }
@@ -591,22 +640,28 @@ impl WriteAheadLog {
         self.segment_file_size
     }
 
+    fn checkpoint_pressure_budget(&self) -> usize {
+        self.total_budget
+            .max(self.segment_file_size.saturating_mul(4))
+    }
+
     pub(crate) fn checkpoint_pressure_start(&self) -> usize {
-        self.total_budget.saturating_sub(self.segment_file_size)
+        self.checkpoint_pressure_budget()
+            .saturating_sub(self.segment_file_size)
     }
 
     pub(crate) fn checkpoint_pressure_severe_start(&self) -> usize {
-        self.total_budget
+        self.checkpoint_pressure_budget()
             .saturating_sub((self.segment_file_size / 2).max(1))
     }
 
     pub(crate) fn checkpoint_pressure_target(&self) -> usize {
-        self.total_budget
+        self.checkpoint_pressure_budget()
             .saturating_sub(self.segment_file_size.saturating_mul(3))
     }
 
     pub(crate) fn needs_checkpoint(&self) -> bool {
-        self.used_bytes() > self.total_budget * 3 / 4
+        self.used_bytes() > self.checkpoint_pressure_budget() * 3 / 4
     }
 
     pub(crate) fn current_wal_pos(&self) -> u64 {
@@ -927,6 +982,133 @@ impl WriteAheadLog {
             return usize::MAX;
         }
         self.total_budget.saturating_add(self.overcommit_budget)
+    }
+
+    pub(crate) fn maybe_prepare_spare_segment(&self, min_active_bytes: usize) {
+        let next_id = {
+            let state = self.state.lock().unwrap();
+            if state.active_len < min_active_bytes || state.spare_segment.is_some() {
+                return;
+            }
+            state.active_id.saturating_add(1)
+        };
+
+        let path = segment_path(&self.config.file_path, next_id);
+        let prepared =
+            create_mapped_segment(&path, self.segment_file_size).map(|(file, mut mmap)| {
+                write_end_sentinel(&mut mmap, 0);
+                PreparedSegment {
+                    id: next_id,
+                    path,
+                    file,
+                    mmap,
+                }
+            });
+
+        let Ok(prepared) = prepared else {
+            return;
+        };
+
+        let mut state = self.state.lock().unwrap();
+        if state.active_id.saturating_add(1) == prepared.id
+            && state.spare_segment.is_none()
+            && !state.segments.contains_key(&prepared.id)
+        {
+            state.spare_segment = Some(prepared);
+            return;
+        }
+        drop(state);
+        let _ = std::fs::remove_file(prepared.path);
+    }
+
+    pub(crate) fn ensure_background_file_worker(self: &Arc<Self>) {
+        if self
+            .background_file_worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+
+        let weak = Arc::downgrade(self);
+        let thread = std::thread::Builder::new()
+            .name("bf-tree-wal-worker".to_string())
+            .spawn(move || loop {
+                let Some(wal) = weak.upgrade() else {
+                    break;
+                };
+
+                if wal
+                    .background_file_worker_requested
+                    .swap(false, Ordering::AcqRel)
+                {
+                    wal.process_pending_segment_truncations(1);
+                    wal.maybe_prepare_spare_segment(0);
+                    continue;
+                }
+
+                drop(wal);
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            })
+            .expect("Failed to spawn WAL background file worker");
+
+        *self.background_file_worker_thread.lock().unwrap() = Some(thread.thread().clone());
+        self.request_background_file_work();
+    }
+
+    pub(crate) fn request_background_file_work(&self) {
+        if !self.background_file_worker_started.load(Ordering::Acquire) {
+            return;
+        }
+        self.background_file_worker_requested
+            .store(true, Ordering::Release);
+        if let Some(thread) = self.background_file_worker_thread.lock().unwrap().as_ref() {
+            thread.unpark();
+        }
+    }
+
+    pub(crate) fn process_pending_segment_truncations(&self, max_count: usize) {
+        if max_count == 0 {
+            return;
+        }
+
+        let mut pending = Vec::new();
+        {
+            let mut queue = self.pending_segment_truncations.lock().unwrap();
+            for _ in 0..max_count {
+                let Some(item) = queue.pop_front() else {
+                    break;
+                };
+                pending.push(item);
+            }
+        }
+
+        for truncation in pending {
+            let start = std::time::Instant::now();
+            let result = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&truncation.path)
+                .and_then(|file| file.set_len(truncation.len as u64));
+            let elapsed = start.elapsed().as_nanos() as u64;
+            self.maybe_log_stall("truncate", elapsed, || {
+                format!(
+                    "segment={} len={:.1}MB path={}",
+                    truncation.segment_id,
+                    truncation.len as f64 / 1_048_576.0,
+                    truncation.path.display()
+                )
+            });
+            if let Err(err) = result {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "bf-tree stall: wal truncate error segment={} path={} err={}",
+                        truncation.segment_id,
+                        truncation.path.display(),
+                        err
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn segment_count(&self) -> usize {
@@ -1683,6 +1865,7 @@ fn create_fresh_state(anchor: &Path, segment_file_size: usize) -> std::io::Resul
         active_len: 0,
         used_bytes: 0,
         segments,
+        spare_segment: None,
     })
 }
 
@@ -1727,6 +1910,7 @@ fn load_state(anchor: &Path, segment_file_size: usize) -> Option<WalState> {
         active_len,
         used_bytes,
         segments,
+        spare_segment: None,
     })
 }
 
@@ -1734,21 +1918,40 @@ fn rotate_locked(
     anchor: &Path,
     state: &mut WalState,
     segment_file_size: usize,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<PendingSegmentTruncation>> {
     if let Some(meta) = state.segments.get_mut(&state.active_id) {
         meta.sealed = true;
         meta.len = state.active_len;
     }
 
     let next_id = state.active_id + 1;
-    let next_path = segment_path(anchor, next_id);
-    let (next_file, mut next_mmap) = create_mapped_segment(&next_path, segment_file_size)?;
-    write_end_sentinel(&mut next_mmap, 0);
+    let (next_path, next_file, next_mmap) = if let Some(prepared) = state.spare_segment.take() {
+        if prepared.id == next_id {
+            (prepared.path, prepared.file, prepared.mmap)
+        } else {
+            let _ = std::fs::remove_file(&prepared.path);
+            let path = segment_path(anchor, next_id);
+            let (file, mut mmap) = create_mapped_segment(&path, segment_file_size)?;
+            write_end_sentinel(&mut mmap, 0);
+            (path, file, mmap)
+        }
+    } else {
+        let path = segment_path(anchor, next_id);
+        let (file, mut mmap) = create_mapped_segment(&path, segment_file_size)?;
+        write_end_sentinel(&mut mmap, 0);
+        (path, file, mmap)
+    };
     let old_len = state.active_len;
+    let old_id = state.active_id;
+    let old_path = state
+        .segments
+        .get(&old_id)
+        .map(|meta| meta.path.clone())
+        .expect("active WAL segment missing from segment map");
     let old_file = std::mem::replace(&mut state.active_file, next_file);
     let old_mmap = std::mem::replace(&mut state.active_mmap, next_mmap);
     drop(old_mmap);
-    old_file.set_len(old_len as u64)?;
+    drop(old_file);
     state.active_id = next_id;
     state.active_len = 0;
     state.segments.insert(
@@ -1759,7 +1962,11 @@ fn rotate_locked(
             sealed: false,
         },
     );
-    Ok(())
+    Ok(Some(PendingSegmentTruncation {
+        segment_id: old_id,
+        path: old_path,
+        len: old_len,
+    }))
 }
 
 fn detach_segment_locked(state: &mut WalState, id: u64) -> Option<WalSegmentMeta> {
@@ -2061,6 +2268,29 @@ mod tests {
         assert_eq!(wal.checkpoint_pressure_start(), 192 * 1024 * 1024);
         assert_eq!(wal.checkpoint_pressure_severe_start(), 224 * 1024 * 1024);
         assert_eq!(wal.checkpoint_pressure_target(), 64 * 1024 * 1024);
+
+        drop(wal);
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_pressure_thresholds_floor_to_four_segments_when_segment_matches_budget() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_budget_floor_threshold_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config
+            .total_budget(256 * 1024 * 1024)
+            .allow_unbounded_growth(true)
+            .max_segment_size(256 * 1024 * 1024);
+
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        assert_eq!(wal.segment_file_size(), 256 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_start(), 768 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_severe_start(), 896 * 1024 * 1024);
+        assert_eq!(wal.checkpoint_pressure_target(), 256 * 1024 * 1024);
 
         drop(wal);
         let _ = std::fs::remove_dir_all(tmp_file);

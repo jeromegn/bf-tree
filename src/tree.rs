@@ -32,8 +32,8 @@ use crate::{
         PageRecords,
     },
     mini_page_op::{
-        upgrade_to_full_page, LeafEntrySLocked, LeafEntryXLocked, LeafInsertPathTiming,
-        LeafOperations, ReadResult,
+        upgrade_to_full_page, DeferredHiddenRetireCandidate, LeafEntrySLocked, LeafEntryXLocked,
+        LeafInsertPathTiming, LeafOperations, ReadResult,
     },
     nodes::{
         leaf_node::{LeafKVMeta, LeafLookupResult, LeafReadResult, MiniPageNextLevel, OpType},
@@ -60,6 +60,7 @@ use crate::{
     Config, StorageBackend,
 };
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::Mutex,
     sync::OnceLock,
@@ -85,6 +86,27 @@ const MI_OPTION_PURGE_DELAY: i32 = 14;
 const MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MIN_MS: u64 = 100;
 const MAINTENANCE_SLOW_CANDIDATE_COOLDOWN_MAX_MS: u64 = 1_000;
 const MAINTENANCE_SLOW_CANDIDATE_THRESHOLD_NS: u64 = 50 * 1_000_000;
+const BACKGROUND_MAINTENANCE_MAX_IDLE_WAL_SEGMENTS: usize = 1;
+const MAINTENANCE_TRACE_INTERVAL_SECS: u64 = 5;
+const TINY_BACKLOG_SKIP_MAX_WAL_BYTES: usize = 64 * 1024 * 1024;
+const TINY_BACKLOG_SKIP_MAX_PAGES: usize = 8_192;
+const MAINTENANCE_PRESSURED_PARK_MS: u64 = 1;
+const BACKGROUND_MAINTENANCE_PAGE_DELTA_WAKE_PAGES: usize = 1_024;
+const HIDDEN_RETIRE_QUEUE_MAX: usize = 65_536;
+const HIDDEN_RETIRE_DRAIN_BATCH: usize = 4_096;
+
+#[derive(Clone, Copy, Debug)]
+struct BackgroundCheckpointDecision {
+    due: bool,
+    reason: &'static str,
+    wal_used_bytes: usize,
+    wal_segment_count: usize,
+    wal_pressure_start_bytes: usize,
+    page_delta_pages: usize,
+    page_delta_bytes: usize,
+    mem_pages_pages: usize,
+    mem_pages_bytes: u64,
+}
 
 fn current_process_rss_bytes() -> Option<usize> {
     #[cfg(target_os = "macos")]
@@ -771,6 +793,7 @@ struct WritePathTiming {
     traverse_ns: u64,
     leaf_ns: u64,
     leaf_insert_ns: u64,
+    leaf_old_ref_lookup_ns: u64,
     leaf_cleanup_ns: u64,
     leaf_insert_root_base_ns: u64,
     leaf_insert_base_to_cache_ns: u64,
@@ -793,6 +816,11 @@ struct WritePathTiming {
     backoff_ns: u64,
     wal_append_ns: u64,
     wal_wait_ns: u64,
+    wal_lock_wait_ns: u64,
+    wal_reclaim_ns: u64,
+    wal_rotate_ns: u64,
+    wal_write_ns: u64,
+    wal_locked_ns: u64,
     visibility_read_wait_ns: u64,
     page_lock_wait_ns: u64,
     attempt_gap_ns: u64,
@@ -1069,6 +1097,7 @@ pub struct BfTree {
     pub(crate) maintenance_worker_requested: AtomicBool,
     pub(crate) maintenance_worker_thread: std::sync::Mutex<Option<std::thread::Thread>>,
     pub(crate) maintenance_candidate_cooldowns: Mutex<FxHashMap<usize, Instant>>,
+    pub(crate) hidden_retire_queue: Mutex<VecDeque<DeferredHiddenRetireCandidate>>,
     /// Tombstone set: keys with pending Deletes that may not yet be
     /// reflected on all base pages (due to change_to_base_loc eviction
     /// + page splits). Checked during reads to prevent stale Inserts
@@ -1321,6 +1350,17 @@ struct LeafRouteEntry {
     low_fence: Vec<u8>,
     high_fence: Vec<u8>,
     pid_id: u64,
+}
+
+enum HiddenRetireProcess {
+    Retired,
+    Retry,
+    Drop,
+}
+
+struct HiddenRetireDrainStats {
+    retired: usize,
+    pending: usize,
 }
 
 impl BfTree {
@@ -1798,6 +1838,7 @@ impl BfTree {
                 maintenance_worker_requested: AtomicBool::new(false),
                 maintenance_worker_thread: std::sync::Mutex::new(None),
                 maintenance_candidate_cooldowns: Mutex::new(fx_hash_map()),
+                hidden_retire_queue: Mutex::new(VecDeque::new()),
                 tombstones: rapid_dash_set(),
                 tombstones_maybe_present: AtomicBool::new(false),
                 point_read_hit_counters: PointReadHitCounters::default(),
@@ -1900,6 +1941,7 @@ impl BfTree {
             maintenance_worker_requested: AtomicBool::new(false),
             maintenance_worker_thread: std::sync::Mutex::new(None),
             maintenance_candidate_cooldowns: Mutex::new(fx_hash_map()),
+            hidden_retire_queue: Mutex::new(VecDeque::new()),
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: PointReadHitCounters::default(),
@@ -1980,7 +2022,17 @@ impl BfTree {
             .spawn(move || {
                 *worker_tree.maintenance_worker_thread.lock().unwrap() =
                     Some(std::thread::current());
+                if let Some(wal) = worker_tree.wal.as_ref() {
+                    wal.ensure_background_file_worker();
+                }
                 let mut last_leaf_materialize = std::time::Instant::now();
+                let mut no_progress_started_at = None;
+                let mut no_progress_last_log_at = std::time::Instant::now()
+                    - Duration::from_secs(MAINTENANCE_TRACE_INTERVAL_SECS);
+                let mut no_progress_loops = 0u64;
+                let mut no_progress_requested_loops = 0u64;
+                let mut no_progress_last_reason = "idle";
+                let mut parked_with_backlog_logged = false;
 
                 while worker_tree
                     .maintenance_worker_active
@@ -1991,13 +2043,17 @@ impl BfTree {
                         let _ =
                             value_log.prefill_recent_packed_slots(1 * 1024 * 1024, 4 * 1024 * 1024);
                     }
+                    let hidden_retire =
+                        worker_tree.drain_hidden_retire_candidates(HIDDEN_RETIRE_DRAIN_BATCH);
                     let requested = worker_tree
                         .maintenance_worker_requested
                         .swap(false, Ordering::AcqRel);
-                    let checkpoint_due = requested || worker_tree.background_checkpoint_needed();
+                    let checkpoint_decision = worker_tree.background_checkpoint_decision();
+                    let checkpoint_due = requested || checkpoint_decision.due;
+                    let mut flushed = 0usize;
                     if checkpoint_due {
                         let checkpoint_start = std::time::Instant::now();
-                        let flushed = worker_tree.checkpoint_flush_only_with_recent_wal_grace(
+                        flushed = worker_tree.checkpoint_flush_only_with_recent_wal_grace(
                             config.max_flush_pages.max(1),
                             config.recent_wal_grace_bytes,
                         );
@@ -2009,6 +2065,96 @@ impl BfTree {
                             requested,
                             config.max_flush_pages.max(1),
                         );
+                    }
+                    let post_checkpoint_decision = worker_tree.background_checkpoint_decision();
+                    let keep_draining = checkpoint_due
+                        && flushed > 0
+                        && (post_checkpoint_decision.wal_segment_count >= 2
+                            || post_checkpoint_decision.due);
+                    let has_nontrivial_backlog = checkpoint_decision.wal_used_bytes
+                        >= checkpoint_decision.wal_pressure_start_bytes.max(64 * 1024 * 1024) / 2
+                        || checkpoint_decision.wal_segment_count
+                            > BACKGROUND_MAINTENANCE_MAX_IDLE_WAL_SEGMENTS
+                        || checkpoint_decision.page_delta_pages >= 2_048
+                        || checkpoint_decision.page_delta_bytes >= 512 * 1024
+                        || checkpoint_decision.mem_pages_pages > 0
+                        || checkpoint_decision.mem_pages_bytes >= 512 * 1024;
+                    let stuck_no_progress = checkpoint_due && flushed == 0 && has_nontrivial_backlog;
+                    if Self::maintenance_trace_enabled() {
+                        if stuck_no_progress {
+                            if no_progress_started_at.is_none() {
+                                no_progress_started_at = Some(std::time::Instant::now());
+                                no_progress_last_log_at = std::time::Instant::now()
+                                    - Duration::from_secs(MAINTENANCE_TRACE_INTERVAL_SECS);
+                                no_progress_loops = 0;
+                                no_progress_requested_loops = 0;
+                            }
+                            no_progress_loops += 1;
+                            if requested {
+                                no_progress_requested_loops += 1;
+                            }
+                            no_progress_last_reason = if requested {
+                                "requested"
+                            } else {
+                                checkpoint_decision.reason
+                            };
+                            if no_progress_last_log_at.elapsed()
+                                >= Duration::from_secs(MAINTENANCE_TRACE_INTERVAL_SECS)
+                            {
+                                let elapsed = no_progress_started_at
+                                    .map(|started| started.elapsed())
+                                    .unwrap_or_default();
+                                eprintln!(
+                                    "bf-tree maintenance no-progress: elapsed={:.1}s loops={} requested_loops={} reason={} checkpoint_due={} wal_live={:.1}MB wal_segments={} wal_pressure_start={:.1}MB page_delta={:.1}MB/{} deferred={:.1}MB/{} recent_wal_grace={:.1}MB",
+                                    elapsed.as_secs_f64(),
+                                    no_progress_loops,
+                                    no_progress_requested_loops,
+                                    no_progress_last_reason,
+                                    checkpoint_due,
+                                    checkpoint_decision.wal_used_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.wal_segment_count,
+                                    checkpoint_decision.wal_pressure_start_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.page_delta_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.page_delta_pages,
+                                    checkpoint_decision.mem_pages_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.mem_pages_pages,
+                                    config.recent_wal_grace_bytes as f64 / 1_048_576.0
+                                );
+                                no_progress_last_log_at = std::time::Instant::now();
+                            }
+                        } else if let Some(started) = no_progress_started_at.take() {
+                            let event = if flushed > 0 {
+                                "progress-resumed"
+                            } else {
+                                "stalled-cleared-without-flush"
+                            };
+                            eprintln!(
+                                "bf-tree maintenance {}: stalled_for={:.1}s loops={} requested_loops={} flushed={} reason={} wal_live={:.1}MB wal_segments={} page_delta={:.1}MB/{} deferred={:.1}MB/{}",
+                                event,
+                                started.elapsed().as_secs_f64(),
+                                no_progress_loops,
+                                no_progress_requested_loops,
+                                flushed,
+                                checkpoint_decision.reason,
+                                checkpoint_decision.wal_used_bytes as f64 / 1_048_576.0,
+                                checkpoint_decision.wal_segment_count,
+                                checkpoint_decision.page_delta_bytes as f64 / 1_048_576.0,
+                                checkpoint_decision.page_delta_pages,
+                                checkpoint_decision.mem_pages_bytes as f64 / 1_048_576.0,
+                                checkpoint_decision.mem_pages_pages
+                            );
+                            no_progress_loops = 0;
+                            no_progress_requested_loops = 0;
+                        }
+                    }
+                    if hidden_retire.pending > 0 {
+                        worker_tree
+                            .maintenance_worker_requested
+                            .store(true, Ordering::Release);
+                        continue;
+                    }
+                    if keep_draining {
+                        continue;
                     }
                     if let Some(interval) = config.leaf_materialize_interval {
                         if last_leaf_materialize.elapsed() >= interval {
@@ -2022,7 +2168,45 @@ impl BfTree {
                     {
                         break;
                     }
-                    std::thread::park_timeout(config.interval);
+                    let pressured_park = post_checkpoint_decision.wal_segment_count >= 2
+                        || post_checkpoint_decision.wal_used_bytes >= 256 * 1024 * 1024
+                        || (post_checkpoint_decision.due
+                            && post_checkpoint_decision.page_delta_pages >= 8_192);
+                    let park_interval = if pressured_park {
+                        config
+                            .interval
+                            .min(Duration::from_millis(MAINTENANCE_PRESSURED_PARK_MS))
+                    } else {
+                        config.interval
+                    };
+                    if Self::maintenance_trace_enabled() {
+                        if !checkpoint_due && has_nontrivial_backlog {
+                            if !parked_with_backlog_logged {
+                                let stalled_for = no_progress_started_at
+                                    .map(|started| started.elapsed().as_secs_f64())
+                                    .unwrap_or(0.0);
+                                eprintln!(
+                                    "bf-tree maintenance parked-with-backlog: stalled_for={:.1}s loops={} requested_loops={} reason={} wal_live={:.1}MB wal_segments={} wal_pressure_start={:.1}MB page_delta={:.1}MB/{} deferred={:.1}MB/{} recent_wal_grace={:.1}MB",
+                                    stalled_for,
+                                    no_progress_loops,
+                                    no_progress_requested_loops,
+                                    checkpoint_decision.reason,
+                                    checkpoint_decision.wal_used_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.wal_segment_count,
+                                    checkpoint_decision.wal_pressure_start_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.page_delta_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.page_delta_pages,
+                                    checkpoint_decision.mem_pages_bytes as f64 / 1_048_576.0,
+                                    checkpoint_decision.mem_pages_pages,
+                                    config.recent_wal_grace_bytes as f64 / 1_048_576.0
+                                );
+                                parked_with_backlog_logged = true;
+                            }
+                        } else {
+                                parked_with_backlog_logged = false;
+                        }
+                    }
+                    std::thread::park_timeout(park_interval);
                 }
 
                 worker_tree.maintenance_worker_thread.lock().unwrap().take();
@@ -2055,43 +2239,257 @@ impl BfTree {
         }
     }
 
-    fn background_checkpoint_needed(&self) -> bool {
-        let Some(wal) = &self.wal else {
-            return false;
+    fn enqueue_hidden_retire_candidate(&self, candidate: DeferredHiddenRetireCandidate) {
+        if self.durable_value_log.is_none() {
+            return;
+        }
+        let mut queue = self
+            .hidden_retire_queue
+            .lock()
+            .expect("hidden retire queue poisoned");
+        if queue.len() >= HIDDEN_RETIRE_QUEUE_MAX {
+            queue.pop_front();
+        }
+        queue.push_back(candidate);
+        drop(queue);
+        self.request_background_maintenance();
+    }
+
+    fn drain_hidden_retire_candidates(&self, max_items: usize) -> HiddenRetireDrainStats {
+        if max_items == 0 || self.durable_value_log.is_none() {
+            return HiddenRetireDrainStats {
+                retired: 0,
+                pending: 0,
+            };
+        }
+
+        let mut batch = Vec::new();
+        let mut pending;
+        {
+            let mut queue = self
+                .hidden_retire_queue
+                .lock()
+                .expect("hidden retire queue poisoned");
+            let take = max_items.min(queue.len());
+            batch.reserve(take);
+            for _ in 0..take {
+                if let Some(candidate) = queue.pop_front() {
+                    batch.push(candidate);
+                }
+            }
+            pending = queue.len();
+        }
+
+        let mut retry = Vec::new();
+        let mut retired = 0usize;
+        for candidate in batch {
+            match self.process_hidden_retire_candidate(&candidate) {
+                HiddenRetireProcess::Retired => retired += 1,
+                HiddenRetireProcess::Retry => retry.push(candidate),
+                HiddenRetireProcess::Drop => {}
+            }
+        }
+
+        if !retry.is_empty() {
+            let mut queue = self
+                .hidden_retire_queue
+                .lock()
+                .expect("hidden retire queue poisoned");
+            for candidate in retry {
+                if queue.len() >= HIDDEN_RETIRE_QUEUE_MAX {
+                    queue.pop_front();
+                }
+                queue.push_back(candidate);
+            }
+            pending = queue.len();
+        }
+
+        HiddenRetireDrainStats { retired, pending }
+    }
+
+    fn process_hidden_retire_candidate(
+        &self,
+        candidate: &DeferredHiddenRetireCandidate,
+    ) -> HiddenRetireProcess {
+        let Some(value_log) = self.durable_value_log.as_ref() else {
+            return HiddenRetireProcess::Drop;
         };
+
+        let pid = PageID::from_id(candidate.pid_id);
+        let Some(mut leaf_entry) = self.mapping_table().try_get_mut(&pid) else {
+            return HiddenRetireProcess::Retry;
+        };
+
+        let base_offset = match leaf_entry.get_page_location().clone() {
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
+                let overlay = leaf_entry.load_cache_page(ptr);
+                if overlay.next_level.is_null() {
+                    return HiddenRetireProcess::Drop;
+                }
+                let overlay_base = overlay.next_level.as_offset();
+                if overlay_base != candidate.base_offset {
+                    return HiddenRetireProcess::Drop;
+                }
+                overlay_base
+            }
+            PageLocation::Base(_) | PageLocation::Null => return HiddenRetireProcess::Drop,
+        };
+
+        let hidden_ref = leaf_entry
+            .load_base_page(base_offset)
+            .value_ref_by_key(&candidate.key);
+        if let Some(old_ref) = hidden_ref {
+            if candidate.replacement_ref != Some(old_ref) {
+                value_log.retire_value_ref(old_ref);
+                return HiddenRetireProcess::Retired;
+            }
+        }
+
+        HiddenRetireProcess::Drop
+    }
+
+    fn background_checkpoint_decision(&self) -> BackgroundCheckpointDecision {
+        let Some(wal) = &self.wal else {
+            return BackgroundCheckpointDecision {
+                due: false,
+                reason: "no-wal",
+                wal_used_bytes: 0,
+                wal_segment_count: 0,
+                wal_pressure_start_bytes: 0,
+                page_delta_pages: 0,
+                page_delta_bytes: 0,
+                mem_pages_pages: 0,
+                mem_pages_bytes: 0,
+            };
+        };
+
+        let wal_used_bytes = wal.used_bytes();
+        let wal_segment_count = wal.segment_count();
+        let wal_pressure_start_bytes = wal.checkpoint_pressure_start();
+        let (page_delta_pages, page_delta_bytes) = self
+            .page_delta_log
+            .as_ref()
+            .map(|log| (log.page_count(), log.total_bytes()))
+            .unwrap_or((0, 0));
+        let (mem_pages_bytes, mem_pages_pages) = self.deferred_page_stats();
+
+        if wal_segment_count > BACKGROUND_MAINTENANCE_MAX_IDLE_WAL_SEGMENTS {
+            return BackgroundCheckpointDecision {
+                due: true,
+                reason: "wal-segments",
+                wal_used_bytes,
+                wal_segment_count,
+                wal_pressure_start_bytes,
+                page_delta_pages,
+                page_delta_bytes,
+                mem_pages_pages,
+                mem_pages_bytes,
+            };
+        }
+
+        if self.background_maintenance_enabled()
+            && page_delta_pages >= BACKGROUND_MAINTENANCE_PAGE_DELTA_WAKE_PAGES
+        {
+            return BackgroundCheckpointDecision {
+                due: true,
+                reason: "page-delta-backlog",
+                wal_used_bytes,
+                wal_segment_count,
+                wal_pressure_start_bytes,
+                page_delta_pages,
+                page_delta_bytes,
+                mem_pages_pages,
+                mem_pages_bytes,
+            };
+        }
+
         if self.mem_pages.is_none()
             && self.page_delta_log.is_some()
             && !self.point_overlay_affects_reads()
             && !self.sealed_overlay_affects_reads()
         {
-            if let Some(page_delta_log) = &self.page_delta_log {
-                let page_delta_pages = page_delta_log.page_count();
-                let page_delta_bytes = page_delta_log.total_bytes();
-                let tiny_backlog_many_pages =
-                    page_delta_pages >= 2_048 && page_delta_bytes <= 4 * 1024 * 1024;
-                if tiny_backlog_many_pages {
-                    return wal.needs_checkpoint()
-                        || wal.used_bytes() >= wal.checkpoint_pressure_severe_start();
-                }
+            let tiny_backlog_many_pages =
+                page_delta_pages >= 2_048 && page_delta_bytes <= 4 * 1024 * 1024;
+            if tiny_backlog_many_pages
+                && (wal.needs_checkpoint() || wal_used_bytes >= wal_pressure_start_bytes)
+            {
+                // Don't let the maintenance worker go fully idle on a WAL-backed workload
+                // just because the dirty backlog is spread across many tiny pages. That
+                // shape is exactly what append-heavy large-value workloads produce, and
+                // parking until "severe" pressure lets WAL retention run away.
+                return BackgroundCheckpointDecision {
+                    due: true,
+                    reason: "tiny-backlog-pressure",
+                    wal_used_bytes,
+                    wal_segment_count,
+                    wal_pressure_start_bytes,
+                    page_delta_pages,
+                    page_delta_bytes,
+                    mem_pages_pages,
+                    mem_pages_bytes,
+                };
             }
         }
 
-        if wal.needs_checkpoint() || wal.used_bytes() >= wal.checkpoint_pressure_start() {
-            return true;
+        if wal.needs_checkpoint() || wal_used_bytes >= wal_pressure_start_bytes {
+            return BackgroundCheckpointDecision {
+                due: true,
+                reason: "wal-pressure",
+                wal_used_bytes,
+                wal_segment_count,
+                wal_pressure_start_bytes,
+                page_delta_pages,
+                page_delta_bytes,
+                mem_pages_pages,
+                mem_pages_bytes,
+            };
         }
-        if let Some(mem_pages) = &self.mem_pages {
-            if self.config.mem_pages_max_pages != usize::MAX
-                && mem_pages.page_count() >= self.config.mem_pages_max_pages / 2
-            {
-                return true;
-            }
-            if self.config.mem_pages_max_bytes != usize::MAX
-                && mem_pages.total_bytes() >= self.config.mem_pages_max_bytes / 2
-            {
-                return true;
-            }
+        if self.config.mem_pages_max_pages != usize::MAX
+            && mem_pages_pages >= self.config.mem_pages_max_pages / 2
+        {
+            return BackgroundCheckpointDecision {
+                due: true,
+                reason: "mem-pages-count",
+                wal_used_bytes,
+                wal_segment_count,
+                wal_pressure_start_bytes,
+                page_delta_pages,
+                page_delta_bytes,
+                mem_pages_pages,
+                mem_pages_bytes,
+            };
         }
-        false
+        if self.config.mem_pages_max_bytes != usize::MAX
+            && mem_pages_bytes >= (self.config.mem_pages_max_bytes / 2) as u64
+        {
+            return BackgroundCheckpointDecision {
+                due: true,
+                reason: "mem-pages-bytes",
+                wal_used_bytes,
+                wal_segment_count,
+                wal_pressure_start_bytes,
+                page_delta_pages,
+                page_delta_bytes,
+                mem_pages_pages,
+                mem_pages_bytes,
+            };
+        }
+
+        BackgroundCheckpointDecision {
+            due: false,
+            reason: "idle",
+            wal_used_bytes,
+            wal_segment_count,
+            wal_pressure_start_bytes,
+            page_delta_pages,
+            page_delta_bytes,
+            mem_pages_pages,
+            mem_pages_bytes,
+        }
+    }
+
+    fn background_checkpoint_needed(&self) -> bool {
+        self.background_checkpoint_decision().due
     }
 
     fn externalize_current_leaf_values(&self) {
@@ -3473,25 +3871,37 @@ impl BfTree {
                 }
                 let insert_value =
                     self.stored_value_ref_for_base_page(value, &mut materialized_value);
-                let inserted_ok = base_ref.insert_record_value(
+                let pending_value_ref = value.as_ref();
+                let mut insert_result = base_ref.insert_record_value_result(
                     key,
                     insert_value,
                     *op_type,
                     self.config.max_fence_len,
                 );
-                if !inserted_ok {
+                if !insert_result.inserted {
                     base_ref.consolidate_inner(OpType::Insert, None, true, false, None);
                     let retry_value =
                         self.stored_value_ref_for_base_page(value, &mut materialized_value);
-                    let retry = base_ref.insert_record_value(
+                    insert_result = base_ref.insert_record_value_result(
                         key,
                         retry_value,
                         *op_type,
                         self.config.max_fence_len,
                     );
-                    if !retry {
+                    if !insert_result.inserted {
                         remaining_start = idx;
                         break;
+                    }
+                }
+                if let (Some(value_log), Some(old_ref)) =
+                    (self.durable_value_log.as_ref(), insert_result.old_value_ref)
+                {
+                    if !matches!(
+                        pending_value_ref,
+                        StoredValueRef::DurableRef(new_ref)
+                            if *op_type != OpType::Delete && new_ref == old_ref
+                    ) {
+                        value_log.retire_value_ref(old_ref);
                     }
                 }
                 inserted += 1;
@@ -4065,6 +4475,23 @@ impl BfTree {
         self.config.stall_trace_threshold_ns
     }
 
+    fn maintenance_trace_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            ["RSB_BFTREE_MAINTENANCE_TRACE", "BFTREE_MAINTENANCE_TRACE"]
+                .into_iter()
+                .find_map(|name| std::env::var(name).ok())
+                .map(|value| {
+                    let value = value.trim();
+                    !value.is_empty()
+                        && value != "0"
+                        && !value.eq_ignore_ascii_case("false")
+                        && !value.eq_ignore_ascii_case("off")
+                })
+                .unwrap_or(false)
+        })
+    }
+
     fn maintenance_candidate_cooldown_threshold_ns(&self) -> u64 {
         let threshold = self.stall_trace_threshold_ns();
         if threshold > 0 {
@@ -4119,7 +4546,7 @@ impl BfTree {
             .saturating_sub(timing.evict_pressure_flush_ns)
             .saturating_sub(timing.evict_pressure_wait_ns);
         eprintln!(
-            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} prepare_value={:.1}us alloc={:.1}us write={:.1}us slot={} size={} wal_append={:.1}us wal_wait={:.1}us vis_read_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us coop={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
+            "slow_insert: total={:.1}us threshold={:.1}us key_len={} value_len={} attempts={} restarts={} cb_full={} evict_leaders={} evict_waits={} locked={} backoffs={} prepare_value={:.1}us alloc={:.1}us write={:.1}us slot={} size={} wal_append={:.1}us wal(lock_wait/reclaim/rotate/write/locked/wait)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us vis_read_wait={:.1}us traverse={:.1}us leaf={:.1}us leaf(old_ref/insert/cleanup/replay/take/apply)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us leaf_path(rb/b2c/cd/cu/cm)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict={:.1}us coop={:.1}us evict(buf/def/admit/pr/pr_flush/pr_wait/pr_other)={:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}/{:.1}us evict_wait_loops={} backoff={:.1}us page_lock={:.1}us attempt_gap={:.1}us inner={} mem_pages={:.1}MB/{} wal_live={:.1}MB flags={} trace={}",
             to_us(total_ns),
             to_us(threshold_ns),
             key_len,
@@ -4137,10 +4564,16 @@ impl BfTree {
             if timing.prepare_value_reused_slot { "reused" } else { "new" },
             timing.prepare_value_alloc_size,
             to_us(timing.wal_append_ns),
+            to_us(timing.wal_lock_wait_ns),
+            to_us(timing.wal_reclaim_ns),
+            to_us(timing.wal_rotate_ns),
+            to_us(timing.wal_write_ns),
+            to_us(timing.wal_locked_ns),
             to_us(timing.wal_wait_ns),
             to_us(timing.visibility_read_wait_ns),
             to_us(timing.traverse_ns),
             to_us(timing.leaf_ns),
+            to_us(timing.leaf_old_ref_lookup_ns),
             to_us(timing.leaf_insert_ns),
             to_us(timing.leaf_cleanup_ns),
             to_us(timing.leaf_replay_ns),
@@ -4428,14 +4861,16 @@ impl BfTree {
     ) -> Option<CooperativeAssistPlan> {
         let wal_hot = wal_used >= wal_pressure_start;
         let wal_severe = wal_used >= wal_pressure_severe;
-        if !admitted_deferred_debt && !wal_severe {
-            return None;
-        }
-
-        let page_start = Self::cooperative_page_pressure_threshold(page_cap, 1, 8);
-        let page_medium = Self::cooperative_page_pressure_threshold(page_cap, 1, 4);
-        let page_high = Self::cooperative_page_pressure_threshold(page_cap, 3, 8);
-        let page_severe = Self::cooperative_page_pressure_threshold(page_cap, 1, 2);
+        let page_start =
+            Self::cooperative_page_pressure_threshold(page_cap, 1, 8).min(1_024);
+        let page_medium =
+            Self::cooperative_page_pressure_threshold(page_cap, 1, 4).min(4_096);
+        let page_high = Self::cooperative_page_pressure_threshold(page_cap, 3, 8)
+            .min(16_384)
+            .max(page_medium);
+        let page_severe = Self::cooperative_page_pressure_threshold(page_cap, 1, 2)
+            .min(32_768)
+            .max(page_high);
 
         let tier = if wal_severe || page_count >= page_severe {
             CooperativeAssistTier::Severe
@@ -4450,10 +4885,10 @@ impl BfTree {
         };
 
         let (max_pages, max_total_records) = match tier {
-            CooperativeAssistTier::Start => (4, 2_048),
-            CooperativeAssistTier::Medium => (8, 4_096),
-            CooperativeAssistTier::High => (12, 8_192),
-            CooperativeAssistTier::Severe => (16, 16_384),
+            CooperativeAssistTier::Start => (1, 512),
+            CooperativeAssistTier::Medium => (2, 1_024),
+            CooperativeAssistTier::High => (4, 2_048),
+            CooperativeAssistTier::Severe => (8, 4_096),
         };
         let selection = if wal_hot {
             FlushSelection::OldestWal
@@ -4588,12 +5023,6 @@ impl BfTree {
         if !self.cooperative_checkpoint_enabled() {
             return;
         }
-        if !admitted_deferred_debt {
-            self.wal_metrics
-                .cooperative_checkpoint_skipped_idle
-                .fetch_add(1, Ordering::Relaxed);
-            return;
-        }
         let Some(wal) = &self.wal else {
             return;
         };
@@ -4614,6 +5043,15 @@ impl BfTree {
                 .cooperative_checkpoint_skipped_idle
                 .fetch_add(1, Ordering::Relaxed);
             return;
+        };
+        let plan = if admitted_deferred_debt {
+            plan
+        } else {
+            CooperativeAssistPlan {
+                max_pages: plan.max_pages.min(2),
+                max_total_records: plan.max_total_records.min(1_024),
+                ..plan
+            }
         };
         let _ = self.run_cooperative_checkpoint_assist(plan, Some(timing));
     }
@@ -4830,6 +5268,7 @@ impl BfTree {
                             Err(
                                 TreeError::Locked
                                 | TreeError::NeedRestart
+                                | TreeError::NeedRestartSplit
                                 | TreeError::CircularBufferFull,
                             ) => {
                                 break;
@@ -5052,7 +5491,7 @@ impl BfTree {
                 let success = x_parent.as_mut().insert(&split_key, sibling_id);
                 if !success {
                     x_parent.as_mut().meta.set_split_flag();
-                    return Err(TreeError::NeedRestart);
+                    return Err(TreeError::NeedRestartSplit);
                 }
 
                 x_cur.as_mut().split(&mut sibling_builder);
@@ -5145,7 +5584,7 @@ impl BfTree {
                     self.wal_metrics
                         .write_leaf_split_restarts
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return Err(TreeError::NeedRestart);
+                    return Err(TreeError::NeedRestartSplit);
                 } else if !cur_is_leaf {
                     match self.try_split_inner(cur_page, parent)? {
                         InnerSplitResult::NoSplit(new_parent) => {
@@ -5317,6 +5756,7 @@ impl BfTree {
                 let loc_before = leaf_entry.get_page_location().clone();
                 let t_leaf_insert = std::time::Instant::now();
                 let mut leaf_insert_path = LeafInsertPathTiming::default();
+                let mut deferred_hidden_retire = None;
                 let leaf_insert_result = leaf_entry.insert(
                     write_op.key,
                     write_op.value,
@@ -5333,10 +5773,14 @@ impl BfTree {
                     &self.mini_page_size_classes,
                     Some(&mut leaf_insert_path),
                     Some(&self.wal_metrics),
+                    Some(&mut deferred_hidden_retire),
                 );
                 timing.leaf_insert_ns = timing
                     .leaf_insert_ns
                     .saturating_add(t_leaf_insert.elapsed().as_nanos() as u64);
+                timing.leaf_old_ref_lookup_ns = timing
+                    .leaf_old_ref_lookup_ns
+                    .saturating_add(leaf_insert_path.old_ref_lookup_ns);
                 timing.leaf_insert_root_base_ns = timing
                     .leaf_insert_root_base_ns
                     .saturating_add(leaf_insert_path.root_base_ns);
@@ -5353,6 +5797,9 @@ impl BfTree {
                     .leaf_insert_cache_merge_ns
                     .saturating_add(leaf_insert_path.cache_merge_ns);
                 leaf_insert_result?;
+                if let Some(candidate) = deferred_hidden_retire.take() {
+                    self.enqueue_hidden_retire_candidate(candidate);
+                }
 
                 let t_leaf_cleanup = std::time::Instant::now();
                 let mut merged = false;
@@ -6196,13 +6643,22 @@ impl BfTree {
             let wal_ns = t_wal.elapsed().as_nanos() as u64;
             timing.wal_append_ns = wal_ns;
             timing.wal_wait_ns = wal_append_stats.wait_ns;
+            timing.wal_lock_wait_ns = wal_append_stats.lock_wait_ns;
+            timing.wal_reclaim_ns = wal_append_stats.reclaim_ns;
+            timing.wal_rotate_ns = wal_append_stats.rotate_ns;
+            timing.wal_write_ns = wal_append_stats.write_ns;
+            timing.wal_locked_ns = wal_append_stats.locked_ns;
             timing.had_wal_wait |= wal_append_stats.had_wait();
             timing.push_trace_step(trace_enabled, |trace| {
                 use std::fmt::Write as _;
                 let _ = write!(
                     trace,
-                    "wal(total={:.1}us wait={:.1}us)",
-                    wal_ns as f64 / 1_000.0,
+                    "wal(total={:.1}us lock={:.1}us reclaim={:.1}us rotate={:.1}us write={:.1}us wait={:.1}us)",
+                    wal_append_stats.total_ns as f64 / 1_000.0,
+                    wal_append_stats.lock_wait_ns as f64 / 1_000.0,
+                    wal_append_stats.reclaim_ns as f64 / 1_000.0,
+                    wal_append_stats.rotate_ns as f64 / 1_000.0,
+                    wal_append_stats.write_ns as f64 / 1_000.0,
                     wal_append_stats.wait_ns as f64 / 1_000.0
                 );
             });
@@ -6447,24 +6903,39 @@ impl BfTree {
                     });
                     return LeafInsertResult::Success;
                 }
-                Err(TreeError::NeedRestart) => {
+                Err(err @ TreeError::NeedRestart) | Err(err @ TreeError::NeedRestartSplit) => {
                     #[cfg(all(feature = "shuttle", test))]
                     {
                         shuttle::thread::yield_now();
                     }
+                    let split_restart = err.is_split_restart();
                     counter!(InsertNeedRestart);
                     timing.had_restart = true;
                     timing.restart_count = timing.restart_count.saturating_add(1);
                     self.wal_metrics
                         .need_restart_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    timing.had_backoff = true;
+                    timing.backoff_count = timing.backoff_count.saturating_add(1);
+                    let t_backoff = std::time::Instant::now();
+                    if split_restart {
+                        backoff.spin();
+                    } else if timing.restart_count >= 2 {
+                        backoff.snooze();
+                    } else {
+                        backoff.spin();
+                    }
+                    let restart_backoff_ns = t_backoff.elapsed().as_nanos() as u64;
+                    timing.backoff_ns = timing.backoff_ns.saturating_add(restart_backoff_ns);
+                    let total_attempt_backoff_ns =
+                        timing.backoff_ns.saturating_sub(prev_backoff_ns);
                     let attempt_total_ns = t_attempt.elapsed().as_nanos() as u64;
                     let gap_ns = attempt_gap_ns(
                         attempt_total_ns,
                         attempt_traverse_ns,
                         attempt_leaf_ns,
                         attempt_evict_ns,
-                        attempt_backoff_ns,
+                        total_attempt_backoff_ns,
                         attempt_page_lock_wait_ns,
                     );
                     timing.attempt_gap_ns = timing.attempt_gap_ns.saturating_add(gap_ns);
@@ -6472,17 +6943,20 @@ impl BfTree {
                         use std::fmt::Write as _;
                         let _ = write!(
                             trace,
-                            "try{}:restart(tot={:.1}us gap={:.1}us tv={:.1}us leaf={:.1}us pl={:.1}us inner={})",
+                            "try{}:restart(kind={} tot={:.1}us gap={:.1}us tv={:.1}us leaf={:.1}us bk={:.1}us pl={:.1}us inner={})",
                             attempt,
+                            if split_restart { "split" } else { "generic" },
                             attempt_total_ns as f64 / 1_000.0,
                             gap_ns as f64 / 1_000.0,
                             attempt_traverse_ns as f64 / 1_000.0,
                             attempt_leaf_ns as f64 / 1_000.0,
+                            total_attempt_backoff_ns as f64 / 1_000.0,
                             attempt_page_lock_wait_ns as f64 / 1_000.0,
                             attempt_inner_lock_conflicts
                         );
                     });
-                    aggressive_split = true;
+                    aggressive_split =
+                        aggressive_split || split_restart || timing.restart_count >= 2;
                 }
                 Err(TreeError::CircularBufferFull) => {
                     info!("insert failed, started evict from circular buffer");
@@ -6632,6 +7106,7 @@ impl BfTree {
                 }
                 Err(TreeError::Locked) => {
                     counter!(InsertLocked);
+                    let attempt_total_ns = t_attempt.elapsed().as_nanos() as u64;
                     timing.had_backoff = true;
                     timing.locked_count = timing.locked_count.saturating_add(1);
                     timing.backoff_count = timing.backoff_count.saturating_add(1);
@@ -6642,7 +7117,6 @@ impl BfTree {
                         .saturating_add(t_backoff.elapsed().as_nanos() as u64);
                     let total_attempt_backoff_ns =
                         timing.backoff_ns.saturating_sub(prev_backoff_ns);
-                    let attempt_total_ns = t_attempt.elapsed().as_nanos() as u64;
                     let gap_ns = attempt_gap_ns(
                         attempt_total_ns,
                         attempt_traverse_ns,
@@ -7188,7 +7662,7 @@ impl BfTree {
                                 count += flushed_by_split;
                                 next_pending.drain(..flushed_by_split);
                             }
-                            Err(TreeError::NeedRestart) => {
+                            Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                                 split_ns = split_start.elapsed().as_nanos() as u64;
                                 retry = true;
                             }
@@ -7956,6 +8430,7 @@ impl BfTree {
         let mut deadline_ms = 4u64;
         let mut target_used = None;
         let mut wal_used = None;
+        let mut wal_segment_count = 0usize;
         let mut wal_severe_pressure = false;
         let mut effective_recent_wal_grace_bytes = recent_wal_grace_bytes;
 
@@ -7978,6 +8453,7 @@ impl BfTree {
         if let Some(wal) = &self.wal {
             let used = wal.used_bytes();
             wal_used = Some(used);
+            wal_segment_count = wal.segment_count();
             effective_recent_wal_grace_bytes =
                 self.adaptive_recent_wal_grace_bytes(recent_wal_grace_bytes, wal);
             if used >= wal.checkpoint_pressure_start() {
@@ -7991,9 +8467,37 @@ impl BfTree {
                 deadline_ms = deadline_ms.max(if severe { 16 } else { 10 });
                 target_used = Some(wal.checkpoint_pressure_target());
             }
+
+            if wal_segment_count >= 2 {
+                flush_pages = flush_pages.max(base_flush_pages.saturating_mul(8)).min(512);
+                max_passes = max_passes.max(3);
+                records_per_page_hint = records_per_page_hint.max(256);
+                deadline_ms = deadline_ms.max(10);
+            }
+            if wal_segment_count >= 3 {
+                flush_pages = flush_pages.max(base_flush_pages.saturating_mul(16)).min(1024);
+                max_passes = max_passes.max(4);
+                records_per_page_hint = records_per_page_hint.max(384);
+                deadline_ms = deadline_ms.max(14);
+            }
+            if wal_segment_count >= 4 {
+                flush_pages = flush_pages.max(base_flush_pages.saturating_mul(16)).min(1024);
+                max_passes = max_passes.max(6);
+                records_per_page_hint = records_per_page_hint.max(512);
+                deadline_ms = deadline_ms.max(18);
+            }
         }
 
-        if effective_recent_wal_grace_bytes > 0 && tiny_backlog_many_pages {
+        let maintenance_thread_active = self.background_maintenance_enabled();
+        let tiny_backlog_throttle_allowed = wal_used.unwrap_or(0) < TINY_BACKLOG_SKIP_MAX_WAL_BYTES
+            && wal_segment_count <= 1
+            && backlog_pages < TINY_BACKLOG_SKIP_MAX_PAGES;
+
+        if effective_recent_wal_grace_bytes > 0
+            && tiny_backlog_many_pages
+            && tiny_backlog_throttle_allowed
+            && !maintenance_thread_active
+        {
             max_passes = 1;
             if wal_severe_pressure {
                 flush_pages = flush_pages.min(16);
@@ -8006,19 +8510,27 @@ impl BfTree {
             }
         }
 
-        if effective_recent_wal_grace_bytes > 0 && tiny_backlog_many_pages && !wal_severe_pressure {
+        let tiny_backlog_skip_allowed =
+            tiny_backlog_throttle_allowed && !maintenance_thread_active;
+
+        if effective_recent_wal_grace_bytes > 0
+            && tiny_backlog_many_pages
+            && !wal_severe_pressure
+            && tiny_backlog_skip_allowed
+        {
             if self.stall_trace_threshold_ns() > 0 {
                 let total_ns = checkpoint_start.elapsed().as_nanos() as u64;
                 if total_ns >= self.stall_trace_threshold_ns() {
                     eprintln!(
-                        "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop=0.0ms wal_reclaim=0.0ms collect=0.0ms backlog_pages={} backlog_bytes={:.1}MB passes=0 flushed=0 recent_wal_grace={:.1}MB effective_recent_wal_grace={:.1}MB skipped=tiny_backlog wal_live={:.1}MB",
+                        "bf-tree checkpoint detail: total={:.1}ms compact={:.1}ms flush_loop=0.0ms wal_reclaim=0.0ms collect=0.0ms backlog_pages={} backlog_bytes={:.1}MB passes=0 flushed=0 recent_wal_grace={:.1}MB effective_recent_wal_grace={:.1}MB skipped=tiny_backlog wal_live={:.1}MB wal_segments={}",
                         total_ns as f64 / 1_000_000.0,
                         compact_ns as f64 / 1_000_000.0,
                         backlog_pages,
                         backlog_bytes as f64 / 1_048_576.0,
                         recent_wal_grace_bytes as f64 / 1_048_576.0,
                         effective_recent_wal_grace_bytes as f64 / 1_048_576.0,
-                        wal_used.unwrap_or(0) as f64 / 1_048_576.0
+                        wal_used.unwrap_or(0) as f64 / 1_048_576.0,
+                        wal_segment_count
                     );
                 }
             }
@@ -8063,10 +8575,10 @@ impl BfTree {
             flush_loop_ns = flush_loop_ns.saturating_add(flush_start.elapsed().as_nanos() as u64);
             if flushed == 0
                 && effective_recent_wal_grace_bytes > 0
-                && self
-                    .wal
-                    .as_ref()
-                    .is_some_and(|wal| wal.used_bytes() >= wal.checkpoint_pressure_severe_start())
+                && (maintenance_thread_active
+                    || self.wal.as_ref().is_some_and(|wal| {
+                        wal.used_bytes() >= wal.checkpoint_pressure_severe_start()
+                    }))
             {
                 let fallback_start = std::time::Instant::now();
                 let (fallback_flushed, _) = self.flush_page_delta_log_with_record_budget_bounded(
@@ -8136,6 +8648,7 @@ impl BfTree {
     ) -> usize {
         let _checkpoint_guard = InflightMetricGuard::new(&self.wal_metrics.checkpoint_inflight);
         let t_checkpoint = std::time::Instant::now();
+        let _ = self.drain_hidden_retire_candidates(HIDDEN_RETIRE_DRAIN_BATCH);
         if self.mem_pages.is_none()
             && self.page_delta_log.as_ref().is_some_and(|_| {
                 !self.point_overlay_affects_reads() && !self.sealed_overlay_affects_reads()
@@ -8577,7 +9090,11 @@ impl BfTree {
                     {
                         Ok(0) => break,
                         Ok(_) => evicted_any = true,
-                        Err(TreeError::Locked | TreeError::NeedRestart) => break,
+                        Err(
+                            TreeError::Locked
+                            | TreeError::NeedRestart
+                            | TreeError::NeedRestartSplit,
+                        ) => break,
                         Err(TreeError::CircularBufferFull) => break,
                     }
                 }
@@ -10356,6 +10873,7 @@ impl BfTree {
                         &self.mini_page_size_classes,
                         None,
                         None,
+                        None,
                     );
 
                     match out {
@@ -10374,7 +10892,7 @@ impl BfTree {
                             counter!(ReadPromotionFailed);
                             Err(TreeError::CircularBufferFull)
                         }
-                        Err(TreeError::NeedRestart) => {
+                        Err(TreeError::NeedRestart | TreeError::NeedRestartSplit) => {
                             // If we need restart here, potentially because parent is full.
                             counter!(ReadPromotionFailed);
                             Err(TreeError::NeedRestart)
@@ -10760,11 +11278,11 @@ mod tests {
     use crate::{storage::PageLocation, BfTree, Config, OpType};
 
     #[test]
-    fn cooperative_checkpoint_plan_requires_debt_or_severe_wal() {
+    fn cooperative_checkpoint_plan_stays_idle_without_pressure_or_backlog() {
         let plan = BfTree::cooperative_checkpoint_plan_for_limits(
             512 * 1024,
             false,
-            0,
+            128,
             32 * 1024 * 1024,
             192 * 1024 * 1024,
             224 * 1024 * 1024,
@@ -10773,20 +11291,20 @@ mod tests {
     }
 
     #[test]
-    fn cooperative_checkpoint_plan_starts_on_debtful_write() {
+    fn cooperative_checkpoint_plan_starts_on_page_backlog_without_debt() {
         let plan = BfTree::cooperative_checkpoint_plan_for_limits(
             512 * 1024,
-            true,
+            false,
             1024,
             0,
             192 * 1024 * 1024,
             224 * 1024 * 1024,
         )
-        .expect("debtful write should schedule a cheap assist");
+        .expect("page backlog should schedule a cheap assist");
         assert_eq!(plan.tier, CooperativeAssistTier::Start);
         assert_eq!(plan.selection, FlushSelection::OldestWal);
-        assert_eq!(plan.max_pages, 4);
-        assert_eq!(plan.max_total_records, 2_048);
+        assert_eq!(plan.max_pages, 1);
+        assert_eq!(plan.max_total_records, 512);
         assert!(!plan.from_wal_hot);
     }
 
@@ -10803,8 +11321,8 @@ mod tests {
         .expect("severe wal pressure should trigger the escape hatch");
         assert_eq!(plan.tier, CooperativeAssistTier::Severe);
         assert_eq!(plan.selection, FlushSelection::OldestWal);
-        assert_eq!(plan.max_pages, 16);
-        assert_eq!(plan.max_total_records, 16_384);
+        assert_eq!(plan.max_pages, 8);
+        assert_eq!(plan.max_total_records, 4_096);
         assert!(plan.from_wal_hot);
     }
 

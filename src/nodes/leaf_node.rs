@@ -591,7 +591,22 @@ impl LeafNode {
             .unwrap_or(meta.value_len() as usize)
     }
 
+    #[inline]
+    fn key_is_strictly_after_max_record(&self, search_key: &[u8]) -> bool {
+        if self.meta.meta_count_without_fence() == 0 {
+            return true;
+        }
+
+        let last_pos = self.meta.meta_count_with_fence() as usize - 1;
+        let last_meta = self.get_kv_meta(last_pos);
+        self.key_cmp(last_meta, search_key) == Ordering::Less
+    }
+
     pub(crate) fn value_ref_by_key(&self, search_key: &[u8]) -> Option<DurableValueRef> {
+        if self.key_is_strictly_after_max_record(search_key) {
+            return None;
+        }
+
         let pos = self.lower_bound(search_key) as usize;
         if pos >= self.meta.meta_count_with_fence() as usize {
             return None;
@@ -618,7 +633,7 @@ impl LeafNode {
         self.get_value_ref(meta)
     }
 
-    fn insert_stored_value(
+    fn insert_stored_value_result(
         &mut self,
         key: &[u8],
         stored_value: &[u8],
@@ -626,7 +641,7 @@ impl LeafNode {
         external_value_ref: bool,
         op_type: OpType,
         max_fence_len: usize,
-    ) -> bool {
+    ) -> InsertRecordValueResult {
         debug_assert!(key.len() as u16 >= self.prefix_len);
         match op_type {
             OpType::Insert | OpType::Cache => {
@@ -657,11 +672,16 @@ impl LeafNode {
                 .unwrap_or_else(|| self.get_remaining_key(pos_meta).cmp(search_key_postfix));
             if key_cmp == Ordering::Equal {
                 counter!(LeafInsertDuplicate);
+                let old_value_ref = self.get_value_ref(pos_meta);
                 if op_type == OpType::Delete {
                     let pos_meta = self.get_kv_meta_mut(pos);
                     pos_meta.mark_as_deleted();
                     pos_meta.clear_external_value_ref();
-                    return true;
+                    return InsertRecordValueResult {
+                        inserted: true,
+                        key_existed: true,
+                        old_value_ref,
+                    };
                 }
 
                 let pos_value_len = pos_meta.value_len();
@@ -683,11 +703,19 @@ impl LeafNode {
                     } else {
                         pos_meta.clear_external_value_ref();
                     }
-                    return true;
+                    return InsertRecordValueResult {
+                        inserted: true,
+                        key_existed: true,
+                        old_value_ref,
+                    };
                 }
 
                 if self.meta.remaining_size < kv_len {
-                    return false;
+                    return InsertRecordValueResult {
+                        inserted: false,
+                        key_existed: true,
+                        old_value_ref,
+                    };
                 }
                 assert!(op_type != OpType::Cache);
                 let offset = self.current_lowest_offset() - kv_len;
@@ -715,19 +743,31 @@ impl LeafNode {
                     );
                 }
                 self.meta.remaining_size -= kv_len;
-                return true;
+                return InsertRecordValueResult {
+                    inserted: true,
+                    key_existed: true,
+                    old_value_ref,
+                };
             }
         }
 
         if op_type == OpType::Delete && self.is_base_page() {
-            return true;
+            return InsertRecordValueResult {
+                inserted: true,
+                key_existed: false,
+                old_value_ref: None,
+            };
         }
 
         if self.full_with_fences(
             kv_len + std::mem::size_of::<LeafKVMeta>() as u16,
             max_fence_len,
         ) {
-            return false;
+            return InsertRecordValueResult {
+                inserted: false,
+                key_existed: false,
+                old_value_ref: None,
+            };
         }
 
         counter!(LeafInsertNew);
@@ -767,7 +807,31 @@ impl LeafNode {
         }
         self.meta.remaining_size -= kv_len + std::mem::size_of::<LeafKVMeta>() as u16;
         self.meta.increment_value_count();
-        true
+        InsertRecordValueResult {
+            inserted: true,
+            key_existed: false,
+            old_value_ref: None,
+        }
+    }
+
+    fn insert_stored_value(
+        &mut self,
+        key: &[u8],
+        stored_value: &[u8],
+        logical_value_len: u32,
+        external_value_ref: bool,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> bool {
+        self.insert_stored_value_result(
+            key,
+            stored_value,
+            logical_value_len,
+            external_value_ref,
+            op_type,
+            max_fence_len,
+        )
+        .inserted
     }
 
     pub(crate) fn insert_external_value_ref(
@@ -788,6 +852,24 @@ impl LeafNode {
         )
     }
 
+    pub(crate) fn insert_external_value_ref_result(
+        &mut self,
+        key: &[u8],
+        value_ref: DurableValueRef,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> InsertRecordValueResult {
+        let encoded = value_ref.encode();
+        self.insert_stored_value_result(
+            key,
+            &encoded,
+            value_ref.value_len,
+            true,
+            op_type,
+            max_fence_len,
+        )
+    }
+
     pub(crate) fn insert_record_value(
         &mut self,
         key: &[u8],
@@ -795,10 +877,28 @@ impl LeafNode {
         op_type: OpType,
         max_fence_len: usize,
     ) -> bool {
+        self.insert_record_value_result(key, value, op_type, max_fence_len)
+            .inserted
+    }
+
+    pub(crate) fn insert_record_value_result(
+        &mut self,
+        key: &[u8],
+        value: StoredValueRef<'_>,
+        op_type: OpType,
+        max_fence_len: usize,
+    ) -> InsertRecordValueResult {
         match value {
-            StoredValueRef::Inline(value) => self.insert(key, value, op_type, max_fence_len),
+            StoredValueRef::Inline(value) => self.insert_stored_value_result(
+                key,
+                value,
+                value.len() as u32,
+                false,
+                op_type,
+                max_fence_len,
+            ),
             StoredValueRef::DurableRef(value_ref) => {
-                self.insert_external_value_ref(key, value_ref, op_type, max_fence_len)
+                self.insert_external_value_ref_result(key, value_ref, op_type, max_fence_len)
             }
         }
     }
@@ -2475,6 +2575,12 @@ pub(crate) enum LeafLookupResult<'a> {
         value_ref: DurableValueRef,
         logical_len: u32,
     },
+}
+
+pub(crate) struct InsertRecordValueResult {
+    pub(crate) inserted: bool,
+    pub(crate) key_existed: bool,
+    pub(crate) old_value_ref: Option<DurableValueRef>,
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
