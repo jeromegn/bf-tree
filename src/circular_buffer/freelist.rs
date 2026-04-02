@@ -3,13 +3,10 @@
 
 use crate::{
     sync::{Mutex, MutexGuard},
+    utils::hash::{fx_hash_set, FxHashSet},
     BfTree,
 };
-use std::{
-    ops::{Deref, DerefMut},
-    ptr::NonNull,
-    sync::TryLockError,
-};
+use std::{ptr::NonNull, sync::TryLockError};
 
 /// Default block sizes to use
 const DEFAULT_FREE_LIST_SIZE_CLASSES: &[usize] = &[4096, 2048, 1024, 512, 256, 64];
@@ -17,6 +14,7 @@ const DEFAULT_FREE_LIST_SIZE_CLASSES: &[usize] = &[4096, 2048, 1024, 512, 256, 6
 #[derive(Debug)]
 pub(crate) struct ListNode {
     pub next: *mut ListNode,
+    pub prev: *mut ListNode,
 }
 
 impl ListNode {
@@ -37,7 +35,13 @@ pub enum FreeListError {
 #[derive(Debug)]
 pub(super) struct FreeList {
     pub(crate) size_classes: Vec<usize>,
-    list_heads: Vec<Mutex<*mut ListNode>>,
+    list_heads: Vec<Mutex<FreeListBucket>>,
+}
+
+#[derive(Debug)]
+pub(super) struct FreeListBucket {
+    head: *mut ListNode,
+    members: FxHashSet<usize>,
 }
 
 unsafe impl Send for FreeList {}
@@ -46,11 +50,14 @@ unsafe impl Sync for FreeList {}
 impl Default for FreeList {
     fn default() -> Self {
         let size_classes = DEFAULT_FREE_LIST_SIZE_CLASSES.to_vec();
-        let mut list_heads: Vec<Mutex<*mut ListNode>> =
+        let mut list_heads: Vec<Mutex<FreeListBucket>> =
             Vec::with_capacity(DEFAULT_FREE_LIST_SIZE_CLASSES.len());
 
         for _ in 0..size_classes.len() {
-            list_heads.push(Mutex::new(std::ptr::null_mut()));
+            list_heads.push(Mutex::new(FreeListBucket {
+                head: std::ptr::null_mut(),
+                members: fx_hash_set(),
+            }));
         }
 
         Self {
@@ -75,9 +82,12 @@ impl FreeList {
             max_fence_len,
             cache_only,
         );
-        let mut list_heads: Vec<Mutex<*mut ListNode>> = Vec::with_capacity(size_classes.len());
+        let mut list_heads: Vec<Mutex<FreeListBucket>> = Vec::with_capacity(size_classes.len());
         for _ in 0..size_classes.len() {
-            list_heads.push(Mutex::new(std::ptr::null_mut()));
+            list_heads.push(Mutex::new(FreeListBucket {
+                head: std::ptr::null_mut(),
+                members: fx_hash_set(),
+            }));
         }
 
         Self {
@@ -129,14 +139,22 @@ impl FreeList {
     #[cfg_attr(feature = "tracing", tracing::instrument)]
     pub(super) fn remove(&self, size: usize) -> Option<NonNull<u8>> {
         let size_class_idx = self.size_class_larger_than(size);
-        let mut node = self.list_heads[size_class_idx].lock().unwrap();
+        let mut bucket = self.list_heads[size_class_idx].lock().unwrap();
 
-        if node.is_null() {
+        if bucket.head.is_null() {
             return None;
         }
-        let old = *node.deref();
-        let new = unsafe { (*(*node.deref())).next };
-        *node.deref_mut() = new;
+        let old = bucket.head;
+        let new = unsafe { (*old).next };
+        bucket.head = new;
+        bucket.members.remove(&(old as usize));
+        unsafe {
+            if !new.is_null() {
+                (*new).prev = std::ptr::null_mut();
+            }
+            (*old).next = std::ptr::null_mut();
+            (*old).prev = std::ptr::null_mut();
+        }
         Some(NonNull::new(old as *mut u8).unwrap())
     }
 
@@ -148,13 +166,13 @@ impl FreeList {
         &self,
         ptr: *mut u8,
         size: usize,
-    ) -> Result<MutexGuard<'_, *mut ListNode>, FreeListError> {
+    ) -> Result<MutexGuard<'_, FreeListBucket>, FreeListError> {
         if size < *self.size_classes.last().unwrap() {
             return Err(FreeListError::SizeTooSmall);
         }
 
         let size_class_idx = self.size_class_smaller_than(size);
-        let mut head = match self.list_heads[size_class_idx].try_lock() {
+        let mut bucket = match self.list_heads[size_class_idx].try_lock() {
             Ok(v) => v,
             Err(TryLockError::WouldBlock) => return Err(FreeListError::WouldBlock),
             Err(TryLockError::Poisoned(_)) => panic!("poisoned lock"),
@@ -163,9 +181,16 @@ impl FreeList {
         debug_assert!(std::mem::align_of::<ListNode>() <= self.size_classes[size_class_idx]);
 
         let node = ListNode::from_u8_ptr_unchecked(ptr);
-        unsafe { (*node).next = *head };
-        *head = node;
-        Ok(head)
+        unsafe {
+            (*node).prev = std::ptr::null_mut();
+            (*node).next = bucket.head;
+            if !bucket.head.is_null() {
+                (*bucket.head).prev = node;
+            }
+        }
+        bucket.head = node;
+        bucket.members.insert(node as usize);
+        Ok(bucket)
     }
 
     /// Returns false if not found
@@ -176,24 +201,32 @@ impl FreeList {
     #[cfg_attr(feature = "tracing", tracing::instrument)]
     pub(super) fn find_and_remove(&self, ptr: *mut u8, size: usize) -> bool {
         let size_class_idx = self.size_class_smaller_than(size);
-        let mut node_guard = self.list_heads[size_class_idx].lock().unwrap();
-        let mut node = *node_guard.deref_mut();
-        let mut prev: *mut ListNode = std::ptr::null_mut();
-        loop {
-            if node.is_null() {
+        let mut bucket = self.list_heads[size_class_idx].lock().unwrap();
+        let node = ListNode::from_u8_ptr_unchecked(ptr);
+        if !bucket.members.remove(&(node as usize)) {
+            return false;
+        }
+        let (prev, next) = unsafe { ((*node).prev, (*node).next) };
+
+        if prev.is_null() {
+            if bucket.head != node {
+                bucket.members.insert(node as usize);
                 return false;
             }
-            if node as *mut u8 == ptr {
-                if prev.is_null() {
-                    *node_guard.deref_mut() = unsafe { (*node).next };
-                } else {
-                    unsafe { (*prev).next = (*node).next };
-                }
-                return true;
+            bucket.head = next;
+        } else {
+            unsafe {
+                (*prev).next = next;
             }
-            prev = node;
-            node = unsafe { (*node).next };
         }
+        unsafe {
+            if !next.is_null() {
+                (*next).prev = prev;
+            }
+            (*node).next = std::ptr::null_mut();
+            (*node).prev = std::ptr::null_mut();
+        }
+        true
     }
 }
 
@@ -214,7 +247,9 @@ mod test {
         let free_list = FreeList::new(min_record_size, max_record_size, leaf_page_size, 32, false);
         // Verify each list head is initialized to null.
         for head in free_list.list_heads.iter() {
-            assert!(head.lock().unwrap().is_null());
+            let bucket = head.lock().unwrap();
+            assert!(bucket.head.is_null());
+            assert!(bucket.members.is_empty());
         }
     }
 

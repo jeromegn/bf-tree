@@ -149,6 +149,16 @@ impl StdVfs {
             .next_multiple_of(Self::PREALLOC_CHUNK_SIZE);
         #[cfg(target_vendor = "apple")]
         if !apple_physical_preallocation_enabled() {
+            let set_len_start = Instant::now();
+            self.file.set_len(target_len as u64).unwrap();
+            maybe_log_vfs_stall(
+                "set_len_logical",
+                set_len_start.elapsed().as_nanos() as u64,
+                format!(
+                    "reserved_len={} required_len={} target_len={}",
+                    reserved_len, required_len, target_len
+                ),
+            );
             self.reserved_len.store(target_len, Ordering::Release);
             maybe_log_vfs_stall(
                 "ensure_capacity_logical",

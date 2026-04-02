@@ -386,21 +386,34 @@ pub(crate) struct LeafEntryXLocked<'a> {
 
 impl Drop for LeafEntryXLocked<'_> {
     fn drop(&mut self) {
-        if self.skip_writeback {
-            return;
-        }
         if let Some(ref b) = self.tmp_buffer {
             if b.is_dirty {
-                let offset = match self.raw_guard.deref() {
-                    PageLocation::Base(offset) => *offset,
+                let file_handle = self.file_handle;
+                let tmp_buffer_size = self.tmp_buffer_size;
+                let offset = match self.raw_guard.deref_mut() {
+                    PageLocation::Base(offset) => {
+                        if self.skip_writeback {
+                            let new_offset = file_handle.alloc_offset(tmp_buffer_size);
+                            *offset = new_offset;
+                            new_offset
+                        } else {
+                            *offset
+                        }
+                    }
                     PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
-                        let mini_page = self.load_cache_page_mut(*ptr);
-                        mini_page.next_level.as_offset()
+                        let mini_page = unsafe { &mut **ptr };
+                        if self.skip_writeback {
+                            let new_offset = file_handle.alloc_offset(tmp_buffer_size);
+                            mini_page.next_level = MiniPageNextLevel::new(new_offset);
+                            new_offset
+                        } else {
+                            mini_page.next_level.as_offset()
+                        }
                     }
                     PageLocation::Null => panic!("Dropping a tmp buffer of a Null page"),
                 };
                 let slice = b.as_u8_slice();
-                self.file_handle.write(offset, slice);
+                file_handle.write(offset, slice);
             }
         }
     }
@@ -929,6 +942,9 @@ impl<'a> LeafEntryXLocked<'a> {
                             // Whole page cache is different from mini page because it is a gap cache, rather than record cache.
                             // it caches the entire gap.
                             let base_offset = mini_page.next_level;
+                            let wal_backed = mem_pages.is_some()
+                                || page_delta_log.is_some()
+                                || sealed_overlay.is_some();
                             self.merge_mini_page_and_dealloc(
                                 mini_page,
                                 storage,
@@ -956,6 +972,15 @@ impl<'a> LeafEntryXLocked<'a> {
                                     )?;
 
                                     self.create_cache_page_loc(full_page_loc);
+                                    if wal_backed {
+                                        // Keep the persisted base page on disk as the last
+                                        // consistent snapshot image. Under WAL, the hot full
+                                        // page remains authoritative in memory and can be
+                                        // reconstructed from WAL after restart, but writing the
+                                        // merged base buffer back in place here can corrupt the
+                                        // older snapshot layout before metadata is persisted.
+                                        self.set_skip_writeback(true);
+                                    }
 
                                     info!(
                                         pid = self.pid.raw(),

@@ -880,12 +880,12 @@ fn main() {
         );
     }
 
+    setup.stop.store(true, Ordering::Relaxed);
+
     let mut write_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
     for handle in writer_threads {
         write_hist.add(&handle.join().unwrap()).unwrap();
     }
-
-    setup.stop.store(true, Ordering::Relaxed);
 
     let mut read_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
     for handle in setup.reader_threads.drain(..) {

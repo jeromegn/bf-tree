@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::nodes::leaf_node::OpType;
 use crate::sync::{Mutex, RwLock};
@@ -40,6 +40,7 @@ pub(crate) struct PointOverlayStore {
     inline_u64_drain_queues: Vec<Mutex<VecDeque<PointOverlayQueuedWalRef>>>,
     inline_u64_drain_cursor: AtomicU64,
     entries: RapidDashMap<Vec<u8>, PointOverlayEntry>,
+    entry_count: AtomicUsize,
     cached_min_wal_pos: AtomicU64,
     cached_min_dirty: AtomicBool,
 }
@@ -57,6 +58,7 @@ impl PointOverlayStore {
                 .collect(),
             inline_u64_drain_cursor: AtomicU64::new(0),
             entries: rapid_dash_map(),
+            entry_count: AtomicUsize::new(0),
             cached_min_wal_pos: AtomicU64::new(u64::MAX),
             cached_min_dirty: AtomicBool::new(false),
         }
@@ -79,9 +81,11 @@ impl PointOverlayStore {
             };
             let old_wal_pos = {
                 let mut shard = self.inline_u64_entries[shard_idx].write().unwrap();
-                shard
-                    .insert(inline_key, new_entry)
-                    .and_then(|entry| entry.wal_pos())
+                let old_entry = shard.insert(inline_key, new_entry);
+                if old_entry.is_none() {
+                    self.entry_count.fetch_add(1, Ordering::Relaxed);
+                }
+                old_entry.and_then(|entry| entry.wal_pos())
             };
             self.note_upsert(old_wal_pos, Some(wal_pos));
             self.inline_u64_drain_queues[shard_idx]
@@ -118,9 +122,11 @@ impl PointOverlayStore {
             let mut shard = self.inline_u64_entries[inline_u64_shard(inline_key)]
                 .write()
                 .unwrap();
-            let old_wal_pos = shard
-                .insert(inline_key, new_entry)
-                .and_then(|entry| entry.wal_pos());
+            let old_entry = shard.insert(inline_key, new_entry);
+            if old_entry.is_none() {
+                self.entry_count.fetch_add(1, Ordering::Relaxed);
+            }
+            let old_wal_pos = old_entry.and_then(|entry| entry.wal_pos());
             self.note_upsert(old_wal_pos, new_wal_pos);
             return;
         }
@@ -132,6 +138,7 @@ impl PointOverlayStore {
                 self.note_upsert(old_wal_pos, occupied.get().wal_pos());
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                self.entry_count.fetch_add(1, Ordering::Relaxed);
                 self.note_upsert(None, new_entry.wal_pos());
                 vacant.insert(new_entry);
             }
@@ -150,18 +157,11 @@ impl PointOverlayStore {
     }
 
     pub(crate) fn entry_count(&self) -> usize {
-        self.inline_u64_entries
-            .iter()
-            .map(|shard| shard.read().unwrap().len())
-            .sum::<usize>()
-            + self.entries.len()
+        self.entry_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.inline_u64_entries
-            .iter()
-            .all(|shard| shard.read().unwrap().is_empty())
-            && self.entries.is_empty()
+        self.entry_count() == 0
     }
 
     pub(crate) fn total_bytes(&self) -> usize {
@@ -233,6 +233,7 @@ impl PointOverlayStore {
                 }
                 shard.remove(&inline_key);
             }
+            self.entry_count.fetch_sub(1, Ordering::Relaxed);
             self.note_removed(wal_pos);
             return true;
         }
@@ -243,6 +244,7 @@ impl PointOverlayStore {
                     return false;
                 }
                 occupied.remove();
+                self.entry_count.fetch_sub(1, Ordering::Relaxed);
                 self.note_removed(wal_pos);
                 true
             }

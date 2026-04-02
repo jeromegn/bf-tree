@@ -285,11 +285,21 @@ impl PageFragment {
     }
 
     pub(crate) fn min_wal_pos(&self) -> u64 {
-        self.min_wal_pos
+        match self.value_backing {
+            PageFragmentValueBacking::WalBlob { wal_pos } => self.min_wal_pos.min(wal_pos),
+            PageFragmentValueBacking::Inline | PageFragmentValueBacking::ValueLogBlob { .. } => {
+                self.min_wal_pos
+            }
+        }
     }
 
     pub(crate) fn max_wal_pos(&self) -> u64 {
-        self.max_wal_pos
+        match self.value_backing {
+            PageFragmentValueBacking::WalBlob { wal_pos } => self.max_wal_pos.max(wal_pos),
+            PageFragmentValueBacking::Inline | PageFragmentValueBacking::ValueLogBlob { .. } => {
+                self.max_wal_pos
+            }
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -939,27 +949,55 @@ impl MemPage {
 
     /// Returns the minimum WAL position across all records in this page.
     fn min_wal_pos(&self) -> Option<u64> {
-        if self.records.is_empty() && self.fragments.is_empty() {
-            return None;
+        if self.fragments.is_empty() {
+            return self.raw_min_wal_pos();
         }
 
-        let cached = self.cached_min_wal_pos.load(Ordering::Relaxed);
-        let dirty = self.cached_min_dirty.load(Ordering::Relaxed);
-        if !dirty && cached != u64::MAX {
-            return Some(cached);
+        let mut oldest: Option<u64> = None;
+        let mut seen = rapid_hash_set();
+
+        for fragment in self.fragments.iter().rev() {
+            let fragment_backing_wal = match fragment.value_backing {
+                PageFragmentValueBacking::WalBlob { wal_pos } => Some(wal_pos),
+                PageFragmentValueBacking::Inline
+                | PageFragmentValueBacking::ValueLogBlob { .. } => None,
+            };
+
+            for record in fragment.records.iter().rev() {
+                let key = fragment.materialize_key(record);
+                if !seen.insert(key) {
+                    continue;
+                }
+
+                let mut live_pos = record.wal_pos;
+                if matches!(record.op_type, OpType::Insert | OpType::Cache) {
+                    if let Some(blob_wal_pos) = fragment_backing_wal {
+                        live_pos = live_pos.min(blob_wal_pos);
+                    }
+                }
+
+                oldest = Some(match oldest {
+                    Some(current) => current.min(live_pos),
+                    None => live_pos,
+                });
+            }
         }
 
-        let min = if self.fragments.is_empty() {
-            self.records.values().map(|(_, _, pos)| *pos).min()?
-        } else {
-            self.latest_records_snapshot()
-                .values()
-                .map(|(_, _, pos)| *pos)
-                .min()?
-        };
-        self.cached_min_wal_pos.store(min, Ordering::Relaxed);
-        self.cached_min_dirty.store(false, Ordering::Relaxed);
-        Some(min)
+        for (key, (_value, op_type, wal_pos)) in &self.records {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+
+            let live_pos = match op_type {
+                OpType::Insert | OpType::Cache | OpType::Delete | OpType::Phantom => *wal_pos,
+            };
+            oldest = Some(match oldest {
+                Some(current) => current.min(live_pos),
+                None => live_pos,
+            });
+        }
+
+        oldest
     }
 
     fn note_upsert(&self, old_wal_pos: Option<u64>, new_wal_pos: u64) {
@@ -1188,7 +1226,7 @@ impl MemPageGeneration {
                 page_offset,
                 pid_id: page.pid_id,
                 buffered_bytes: page.buffered_bytes(),
-                min_wal_pos: page.raw_min_wal_pos().unwrap_or(u64::MAX),
+                min_wal_pos: page.min_wal_pos().unwrap_or(u64::MAX),
             });
         }
 

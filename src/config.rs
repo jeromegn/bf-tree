@@ -161,7 +161,7 @@ impl Default for Config {
             write_ahead_log: None,
             write_load_full_page: true,
             cache_only: false,
-            evict_target_size: 1024,
+            evict_target_size: 64 * 1024,
             mem_pages_max_bytes: 2 * 1024 * 1024 * 1024, // 2GB default
             mem_pages_max_pages: usize::MAX,
             defer_mem_page_replay: false,
@@ -233,7 +233,7 @@ impl Config {
             write_ahead_log: None,
             write_load_full_page: config_file.write_load_full_page,
             cache_only: config_file.cache_only,
-            evict_target_size: 1024,
+            evict_target_size: 64 * 1024,
             mem_pages_max_bytes: 2 * 1024 * 1024 * 1024,
             mem_pages_max_pages: usize::MAX,
             defer_mem_page_replay: false,
@@ -457,8 +457,9 @@ impl Config {
         self
     }
 
-    /// How many bytes to evict per eviction call. Default: 1024.
-    /// For high-concurrency workloads with WAL, use 64 * 1024 (64KB).
+    /// How many bytes to evict per eviction call. Default: 64 * 1024 (64KB).
+    /// For high-concurrency workloads with WAL, this larger default reduces
+    /// eviction-leader churn and writer stalls.
     pub fn evict_target_size(&mut self, size: usize) -> &mut Self {
         self.evict_target_size = size;
         self

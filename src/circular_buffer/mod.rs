@@ -774,15 +774,15 @@ impl CircularBuffer {
     ///
     /// ```
     /// use bf_tree::circular_buffer::CircularBuffer;
-    /// let mut buffer = CircularBuffer::new(1024 * 2, 0.1, 64, 256, 1024, 32, None, true);
+    /// let mut buffer = CircularBuffer::new(4096 * 2, 0.1, 64, 1952, 4096, 32, None, true);
     ///
-    /// for _i in 0..7 {
-    ///     let alloc = buffer.alloc(256).unwrap();
+    /// for _i in 0..4 {
+    ///     let alloc = buffer.alloc(1952).unwrap();
     ///     unsafe { *alloc.as_ptr() = 42 };
     ///     drop(alloc);
     /// }
     ///
-    /// let not_allocated = buffer.alloc(400);
+    /// let not_allocated = buffer.alloc(1952);
     /// assert!(not_allocated.is_err());
     /// drop(not_allocated);
     ///
@@ -795,7 +795,7 @@ impl CircularBuffer {
     ///     },
     /// );
     ///
-    /// let allocated = buffer.alloc(400).unwrap();
+    /// let allocated = buffer.alloc(1952).unwrap();
     /// let ptr = allocated.as_ptr();
     /// drop(allocated);
     /// let v = unsafe { buffer.acquire_exclusive_dealloc_handle(ptr).unwrap() };

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io;
 #[cfg(unix)]
@@ -15,6 +15,7 @@ use std::time::Instant;
 use crate::{
     fs::{OffsetAlloc, VfsImpl},
     nodes::DISK_PAGE_SIZE,
+    utils::hash::{fx_hash_set, FxHashMap, FxHashSet},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -247,14 +248,20 @@ enum ValueLogBackend {
     Chunked(ChunkedValueLogState),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DurableValueLogCreateBackend {
+    Vfs,
+    Chunked,
+}
+
 pub(crate) struct ValueLog {
     backend: ValueLogBackend,
 }
 
 #[derive(Default)]
 struct FreeSlotState {
-    offsets_by_size: BTreeMap<usize, Vec<usize>>,
-    retired_offsets_by_size: BTreeMap<usize, HashSet<usize>>,
+    offsets_by_size: FxHashMap<usize, Vec<usize>>,
+    retired_offsets_by_size: FxHashMap<usize, FxHashSet<usize>>,
 }
 
 const MIN_PACKED_VALUE_SLOT_SIZE: usize = 512;
@@ -335,6 +342,22 @@ fn chunk_size_from_env() -> Option<usize> {
         .map(|mb| normalize_chunk_size(mb.saturating_mul(1024 * 1024)))
 }
 
+fn durable_backend_from_env() -> Option<DurableValueLogCreateBackend> {
+    ["RSB_BFTREE_OVERFLOW_BACKEND", "BFTREE_OVERFLOW_BACKEND"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok())
+        .and_then(|value| {
+            let value = value.trim();
+            if value.eq_ignore_ascii_case("vfs") {
+                Some(DurableValueLogCreateBackend::Vfs)
+            } else if value.eq_ignore_ascii_case("chunked") {
+                Some(DurableValueLogCreateBackend::Chunked)
+            } else {
+                None
+            }
+        })
+}
+
 fn scan_chunked_virtual_len(dir: &Path, chunk_size: usize) -> io::Result<usize> {
     if !dir.exists() {
         return Ok(0);
@@ -381,6 +404,24 @@ fn open_chunk_file(dir: &Path, chunk_id: usize, create: bool) -> io::Result<Arc<
     Ok(file)
 }
 
+fn packed_allocation_batch_pages(alloc_size: usize) -> usize {
+    if alloc_size == 0 || alloc_size >= DISK_PAGE_SIZE {
+        return 1;
+    }
+
+    // Keep a modest runway of packed slots available after a foreground miss
+    // so large-value writers in zero-worker mode do not alternate between
+    // "reuse" and "allocate fresh page" on every other insert.
+    let target_free_bytes = 128 * 1024usize;
+    let slots_per_page = (DISK_PAGE_SIZE / alloc_size).max(1);
+    let target_slots = target_free_bytes
+        .saturating_add(alloc_size.saturating_sub(1))
+        .checked_div(alloc_size)
+        .unwrap_or(1)
+        .max(slots_per_page);
+    target_slots.div_ceil(slots_per_page).clamp(1, 32)
+}
+
 fn allocate_vfs_blob_offset(
     state: &VfsValueLogState,
     free_slots: &mut FreeSlotState,
@@ -391,11 +432,17 @@ fn allocate_vfs_blob_offset(
     }
 
     if alloc_size < DISK_PAGE_SIZE {
-        let page_offset = state.vfs.alloc_offset(DISK_PAGE_SIZE);
+        let batch_pages = packed_allocation_batch_pages(alloc_size);
+        let total_bytes = DISK_PAGE_SIZE.saturating_mul(batch_pages);
+        let page_offset = state.vfs.alloc_offset(total_bytes);
         let slots_per_page = DISK_PAGE_SIZE / alloc_size;
-        if slots_per_page > 1 {
-            for slot_idx in (1..slots_per_page).rev() {
-                push_free_offset(free_slots, alloc_size, page_offset + slot_idx * alloc_size);
+        for page_idx in (0..batch_pages).rev() {
+            let base_offset = page_offset + page_idx * DISK_PAGE_SIZE;
+            let first_slot = if page_idx == 0 { 1 } else { 0 };
+            if slots_per_page > first_slot {
+                for slot_idx in (first_slot..slots_per_page).rev() {
+                    push_free_offset(free_slots, alloc_size, base_offset + slot_idx * alloc_size);
+                }
             }
         }
         return (page_offset, false);
@@ -425,11 +472,17 @@ fn allocate_chunked_blob_offset(
     }
 
     if alloc_size < DISK_PAGE_SIZE {
-        let page_offset = allocate_chunked_virtual_offset(state, DISK_PAGE_SIZE);
+        let batch_pages = packed_allocation_batch_pages(alloc_size);
+        let total_bytes = DISK_PAGE_SIZE.saturating_mul(batch_pages);
+        let page_offset = allocate_chunked_virtual_offset(state, total_bytes);
         let slots_per_page = DISK_PAGE_SIZE / alloc_size;
-        if slots_per_page > 1 {
-            for slot_idx in (1..slots_per_page).rev() {
-                push_free_offset(free_slots, alloc_size, page_offset + slot_idx * alloc_size);
+        for page_idx in (0..batch_pages).rev() {
+            let base_offset = page_offset + page_idx * DISK_PAGE_SIZE;
+            let first_slot = if page_idx == 0 { 1 } else { 0 };
+            if slots_per_page > first_slot {
+                for slot_idx in (first_slot..slots_per_page).rev() {
+                    push_free_offset(free_slots, alloc_size, base_offset + slot_idx * alloc_size);
+                }
             }
         }
         return (page_offset, false);
@@ -544,7 +597,7 @@ fn push_free_offset(free_slots: &mut FreeSlotState, alloc_size: usize, offset: u
     let retired = free_slots
         .retired_offsets_by_size
         .entry(alloc_size)
-        .or_default();
+        .or_insert_with(fx_hash_set);
     if !retired.insert(offset) {
         return false;
     }
@@ -663,6 +716,12 @@ impl ValueLog {
             );
         }
         if allow_env_create {
+            if matches!(
+                durable_backend_from_env(),
+                Some(DurableValueLogCreateBackend::Vfs)
+            ) {
+                return Ok(Self::new_vfs_with_free_slots(vfs, free_slots));
+            }
             return Self::new_chunked_with_free_slots_and_chunk_size(
                 db_path,
                 free_slots,
@@ -1059,8 +1118,49 @@ fn maybe_log_value_log_stall(op: &str, total_ns: u64, detail: String) {
 #[cfg(test)]
 mod tests {
     use super::{align_allocation_size, DurableValueRef, PersistedFreeValueSlot, ValueLog};
-    use crate::{fs::MemoryVfs, nodes::DISK_PAGE_SIZE};
-    use std::sync::Arc;
+    use crate::{
+        fs::{MemoryVfs, StdVfs, VfsImpl},
+        nodes::DISK_PAGE_SIZE,
+    };
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct TestEnvVarGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        key: &'static str,
+        old_value: Option<String>,
+    }
+
+    impl TestEnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let lock = env_lock().lock().unwrap();
+            let old_value = std::env::var(key).ok();
+            unsafe {
+                std::env::set_var(key, value);
+            }
+            Self {
+                _lock: lock,
+                key,
+                old_value,
+            }
+        }
+    }
+
+    impl Drop for TestEnvVarGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if let Some(value) = &self.old_value {
+                    std::env::set_var(self.key, value);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
 
     #[test]
     fn value_log_appends_and_reads_blobs() {
@@ -1255,22 +1355,84 @@ mod tests {
         let db_path = dir.path().join("bf_tree.db");
 
         let value_ref = {
-            let log =
-                ValueLog::new_durable_for_db_path(&db_path, Arc::new(MemoryVfs::new())).unwrap();
-            log.append_value(b"default chunked durable value log")
-                .unwrap()
+            let log = ValueLog::new_durable_for_db_path(&db_path, Arc::new(StdVfs::open(&db_path)))
+                .unwrap();
+            let value_ref = log
+                .append_value(b"default chunked durable value log")
+                .unwrap();
+            log.flush().unwrap();
+            value_ref
         };
 
         let chunk_dir = db_path.with_extension("overflow");
         assert!(chunk_dir.join("FORMAT").exists());
         assert!(chunk_dir.exists());
 
-        let reopened =
-            ValueLog::open_durable_for_db_path(&db_path, Arc::new(MemoryVfs::new()), Vec::new())
-                .unwrap();
+        let reopened = ValueLog::open_durable_for_db_path(
+            &db_path,
+            Arc::new(StdVfs::open(&db_path)),
+            Vec::new(),
+        )
+        .unwrap();
         let mut out = vec![0u8; value_ref.value_len as usize];
         let len = reopened.read_value_ref(value_ref, &mut out).unwrap();
         assert_eq!(len, value_ref.value_len as usize);
         assert_eq!(&out, b"default chunked durable value log");
+    }
+
+    #[test]
+    fn new_durable_for_db_path_can_opt_into_vfs_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+        let _env_guard = TestEnvVarGuard::set("BFTREE_OVERFLOW_BACKEND", "vfs");
+
+        let value_ref = {
+            let log = ValueLog::new_durable_for_db_path(&db_path, Arc::new(StdVfs::open(&db_path)))
+                .unwrap();
+            let value_ref = log.append_value(b"vfs durable value log").unwrap();
+            log.flush().unwrap();
+            value_ref
+        };
+
+        let chunk_dir = db_path.with_extension("overflow");
+        assert!(!chunk_dir.exists());
+
+        let reopened = ValueLog::open_durable_for_db_path(
+            &db_path,
+            Arc::new(StdVfs::open(&db_path)),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut out = vec![0u8; value_ref.value_len as usize];
+        let len = reopened.read_value_ref(value_ref, &mut out).unwrap();
+        assert_eq!(len, value_ref.value_len as usize);
+        assert_eq!(&out, b"vfs durable value log");
+    }
+
+    #[test]
+    fn open_durable_for_db_path_reopens_existing_vfs_backend_without_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bf_tree.db");
+
+        let value_ref = {
+            let log = ValueLog::new_vfs(Arc::new(StdVfs::open(&db_path)));
+            let value_ref = log.append_value(b"legacy vfs durable value log").unwrap();
+            log.flush().unwrap();
+            value_ref
+        };
+
+        let chunk_dir = db_path.with_extension("overflow");
+        assert!(!chunk_dir.exists());
+
+        let reopened = ValueLog::open_durable_for_db_path(
+            &db_path,
+            Arc::new(StdVfs::open(&db_path)),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut out = vec![0u8; value_ref.value_len as usize];
+        let len = reopened.read_value_ref(value_ref, &mut out).unwrap();
+        assert_eq!(len, value_ref.value_len as usize);
+        assert_eq!(&out, b"legacy vfs durable value log");
     }
 }

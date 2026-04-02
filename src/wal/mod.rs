@@ -29,9 +29,12 @@ pub(crate) use operations::{BatchMarker, BatchMarkerKind, LogEntry, WriteOp};
 use operations::parse_batch_marker;
 
 const NO_LIVE_POS: u64 = 0;
+pub(crate) const FIRST_LIVE_WAL_POS: u64 = 1u64 << 32;
 const MIN_SEGMENT_FILE_SIZE: usize = 1024 * 1024;
 const MAX_SEGMENT_FILE_SIZE: usize = 16 * 1024 * 1024;
 const MAX_CACHED_SEALED_SEGMENT_FILES: usize = 128;
+const RECLAIM_SEGMENT_GRACE: u64 = 2;
+const RECLAIM_READ_GRACE_MS: u64 = 1_000;
 const PAGE_DELTA_VALUE_BLOB_TAG: u8 = 0xFF;
 const PAGE_DELTA_VALUE_BLOB_HEADER_LEN: usize = 9;
 
@@ -89,15 +92,34 @@ struct PendingSegmentTruncation {
     len: usize,
 }
 
+struct PendingRetiredSegment {
+    segment_id: u64,
+    file: std::fs::File,
+    mmap: MmapMut,
+}
+
+struct RotateResult {
+    pending_truncation: PendingSegmentTruncation,
+    retired_segment: PendingRetiredSegment,
+}
+
+struct ReclaimedSegmentGrace {
+    path: PathBuf,
+    len: usize,
+    delete_after: std::time::Instant,
+}
+
 #[derive(Default)]
 struct ReclaimResult {
     freed_space: bool,
+    grace_segments: Vec<(u64, PathBuf, usize)>,
     deleted_segments: Vec<(u64, PathBuf)>,
 }
 
 impl ReclaimResult {
     fn merge(&mut self, other: Self) {
         self.freed_space |= other.freed_space;
+        self.grace_segments.extend(other.grace_segments);
         self.deleted_segments.extend(other.deleted_segments);
     }
 }
@@ -162,6 +184,8 @@ impl SealedSegmentFileCache {
 pub(crate) struct WriteAheadLog {
     state: Mutex<WalState>,
     sealed_segment_files: Mutex<SealedSegmentFileCache>,
+    reclaimed_segment_grace: Mutex<BTreeMap<u64, ReclaimedSegmentGrace>>,
+    pending_retired_segments: Mutex<VecDeque<PendingRetiredSegment>>,
     pending_segment_truncations: Mutex<VecDeque<PendingSegmentTruncation>>,
     background_file_worker_thread: Mutex<Option<std::thread::Thread>>,
     space_available: Condvar,
@@ -180,9 +204,12 @@ pub(crate) struct WriteAheadLog {
 
 impl Drop for WriteAheadLog {
     fn drop(&mut self) {
-        if let Ok(state) = self.state.lock() {
+        if let Ok(mut state) = self.state.lock() {
             let _ = state.active_mmap.flush();
             let _ = state.active_file.sync_data();
+            if let Some(prepared) = state.spare_segment.take() {
+                let _ = std::fs::remove_file(prepared.path);
+            }
         }
     }
 }
@@ -201,9 +228,11 @@ impl WriteAheadLog {
             create_fresh_state(&config.file_path, segment_file_size)
                 .expect("Failed to initialize WAL state")
         });
-        Arc::new(Self {
+        let wal = Arc::new(Self {
             state: Mutex::new(state),
             sealed_segment_files: Mutex::new(SealedSegmentFileCache::default()),
+            reclaimed_segment_grace: Mutex::new(BTreeMap::new()),
+            pending_retired_segments: Mutex::new(VecDeque::new()),
             pending_segment_truncations: Mutex::new(VecDeque::new()),
             background_file_worker_thread: Mutex::new(None),
             space_available: Condvar::new(),
@@ -218,7 +247,8 @@ impl WriteAheadLog {
             segment_file_size,
             config,
             metrics,
-        })
+        });
+        wal
     }
 
     pub(crate) fn dir_path(&self) -> &Path {
@@ -426,16 +456,25 @@ impl WriteAheadLog {
 
             if state.active_len + required_bytes > self.segment_file_size {
                 let rotate_start = std::time::Instant::now();
-                let pending_truncation =
+                let rotate_result =
                     rotate_locked(&self.config.file_path, &mut state, self.segment_file_size)
                         .expect("Failed to rotate WAL");
-                if let Some(pending_truncation) = pending_truncation {
+                sync_retired_segment(&rotate_result.retired_segment)
+                    .expect("Failed to sync retired WAL segment");
+                if self.background_file_worker_started.load(Ordering::Acquire) {
+                    self.pending_retired_segments
+                        .lock()
+                        .unwrap()
+                        .push_back(rotate_result.retired_segment);
                     self.pending_segment_truncations
                         .lock()
                         .unwrap()
-                        .push_back(pending_truncation);
+                        .push_back(rotate_result.pending_truncation);
+                    self.request_background_file_work();
+                } else {
+                    drop(rotate_result.retired_segment);
+                    truncate_segment_now(&rotate_result.pending_truncation);
                 }
-                self.request_background_file_work();
                 rotate_ns += rotate_start.elapsed().as_nanos() as u64;
                 let reclaim_start = std::time::Instant::now();
                 reclaim_result.merge(self.reclaim_locked(&mut state, false));
@@ -823,15 +862,44 @@ impl WriteAheadLog {
 
         let (segment_path, segment_len) = {
             let state = self.state.lock().unwrap();
-            let meta = state.segments.get(&segment_id).ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "WAL segment {} not found for wal_pos {}",
-                        segment_id, wal_pos
-                    ),
+            let Some(meta) = state.segments.get(&segment_id) else {
+                drop(state);
+                let (segment_path, segment_len) =
+                    self.grace_segment_meta(segment_id).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!(
+                                "WAL segment {} not found for wal_pos {}",
+                                segment_id, wal_pos
+                            ),
+                        )
+                    })?;
+                let file = self.cached_sealed_segment_file(segment_id, &segment_path)?;
+                return read_page_delta_value_from_segment_file(
+                    &file,
+                    offset,
+                    segment_len,
+                    value_offset,
+                    value_len,
+                    out_buffer,
                 )
-            })?;
+                .map_err(|err| {
+                    std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "{} (wal_pos={} segment={} offset={} segment_len={} value_offset={} value_len={} path={})",
+                            err,
+                            wal_pos,
+                            segment_id,
+                            offset,
+                            segment_len,
+                            value_offset,
+                            value_len,
+                            segment_path.display()
+                        ),
+                    )
+                });
+            };
 
             if segment_id == state.active_id {
                 return read_page_delta_value_from_segment_slice(
@@ -841,7 +909,22 @@ impl WriteAheadLog {
                     value_offset,
                     value_len,
                     out_buffer,
-                );
+                )
+                .map_err(|err| {
+                    std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "{} (wal_pos={} segment={} offset={} segment_len={} value_offset={} value_len={} active_segment=true)",
+                            err,
+                            wal_pos,
+                            segment_id,
+                            offset,
+                            state.active_len,
+                            value_offset,
+                            value_len
+                        ),
+                    )
+                });
             } else {
                 (meta.path.clone(), meta.len)
             }
@@ -856,11 +939,26 @@ impl WriteAheadLog {
             value_len,
             out_buffer,
         )
+        .map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "{} (wal_pos={} segment={} offset={} segment_len={} value_offset={} value_len={} path={})",
+                    err,
+                    wal_pos,
+                    segment_id,
+                    offset,
+                    segment_len,
+                    value_offset,
+                    value_len,
+                    segment_path.display()
+                ),
+            )
+        })
     }
 
     pub(crate) fn set_oldest_live_pos(&self, pos: Option<u64>) {
-        self.oldest_live_pos
-            .store(pos.unwrap_or(NO_LIVE_POS), Ordering::Release);
+        self.update_oldest_live_pos(pos);
         let reclaim_start = std::time::Instant::now();
         self.reclaim();
         let reclaim_ns = reclaim_start.elapsed().as_nanos() as u64;
@@ -872,6 +970,11 @@ impl WriteAheadLog {
                 self.segment_count()
             )
         });
+    }
+
+    pub(crate) fn update_oldest_live_pos(&self, pos: Option<u64>) {
+        self.oldest_live_pos
+            .store(pos.unwrap_or(NO_LIVE_POS), Ordering::Release);
     }
 
     pub(crate) fn advance_safe_cursor(&self, new_safe_pos: usize) {
@@ -899,30 +1002,31 @@ impl WriteAheadLog {
                 .collect();
             for id in sealed_ids {
                 if let Some(meta) = detach_segment_locked(state, id) {
-                    result.deleted_segments.push((id, meta.path));
+                    result.grace_segments.push((id, meta.path, meta.len));
                 }
             }
-            if allow_active_reset && state.active_len > 0 {
-                state.used_bytes = state.used_bytes.saturating_sub(state.active_len);
-                state.active_len = 0;
-                if let Some(meta) = state.segments.get_mut(&state.active_id) {
-                    meta.len = 0;
-                }
-                write_end_sentinel(&mut state.active_mmap, 0);
-            }
+            let _ = allow_active_reset;
+            // Reusing the active segment is only safe if every in-flight WAL
+            // reference is already reflected in `oldest_live_pos`. The tree can
+            // still hold short-lived local page fragments across foreground
+            // eviction, flush, or maintenance handoffs, so resetting `active_len`
+            // here can strand otherwise-live wal_pos values inside the reused
+            // segment. Keep the active segment append-only and reclaim only
+            // sealed segments instead.
             result.freed_space = state.used_bytes < used_before;
             return result;
         }
 
         let live_segment_id = wal_segment_id(oldest_live);
+        let reclaim_before_segment = live_segment_id.saturating_sub(RECLAIM_SEGMENT_GRACE);
         let reclaimable: Vec<u64> = state
             .segments
             .iter()
-            .filter_map(|(id, meta)| (*id < live_segment_id && meta.sealed).then_some(*id))
+            .filter_map(|(id, meta)| (*id < reclaim_before_segment && meta.sealed).then_some(*id))
             .collect();
         for id in reclaimable {
             if let Some(meta) = detach_segment_locked(state, id) {
-                result.deleted_segments.push((id, meta.path));
+                result.grace_segments.push((id, meta.path, meta.len));
             }
         }
         result.freed_space = state.used_bytes < used_before;
@@ -930,12 +1034,29 @@ impl WriteAheadLog {
     }
 
     fn finish_reclaim_result(&self, reclaim_result: ReclaimResult) {
-        let deleted_count = reclaim_result.deleted_segments.len();
+        if !reclaim_result.grace_segments.is_empty() {
+            let delete_after =
+                std::time::Instant::now() + std::time::Duration::from_millis(RECLAIM_READ_GRACE_MS);
+            let mut grace = self.reclaimed_segment_grace.lock().unwrap();
+            for (segment_id, path, len) in reclaim_result.grace_segments {
+                grace.insert(
+                    segment_id,
+                    ReclaimedSegmentGrace {
+                        path,
+                        len,
+                        delete_after,
+                    },
+                );
+            }
+        }
+        let mut deleted_segments = reclaim_result.deleted_segments;
+        deleted_segments.extend(self.reap_expired_grace_segments());
+        let deleted_count = deleted_segments.len();
         let unlink_start = std::time::Instant::now();
         if reclaim_result.freed_space {
             self.space_available.notify_all();
         }
-        for (segment_id, path) in reclaim_result.deleted_segments {
+        for (segment_id, path) in deleted_segments {
             self.remove_cached_segment_file(segment_id);
             let _ = std::fs::remove_file(path);
         }
@@ -975,6 +1096,31 @@ impl WriteAheadLog {
     #[cfg(test)]
     fn cached_segment_file_count(&self) -> usize {
         self.sealed_segment_files.lock().unwrap().len()
+    }
+
+    fn grace_segment_meta(&self, segment_id: u64) -> Option<(PathBuf, usize)> {
+        self.reclaimed_segment_grace
+            .lock()
+            .unwrap()
+            .get(&segment_id)
+            .map(|meta| (meta.path.clone(), meta.len))
+    }
+
+    fn reap_expired_grace_segments(&self) -> Vec<(u64, PathBuf)> {
+        let now = std::time::Instant::now();
+        let mut grace = self.reclaimed_segment_grace.lock().unwrap();
+        let expired_ids: Vec<u64> = grace
+            .iter()
+            .filter_map(|(&segment_id, meta)| (meta.delete_after <= now).then_some(segment_id))
+            .collect();
+        expired_ids
+            .into_iter()
+            .filter_map(|segment_id| {
+                grace
+                    .remove(&segment_id)
+                    .map(|meta| (segment_id, meta.path))
+            })
+            .collect()
     }
 
     fn append_budget_limit(&self) -> usize {
@@ -1042,6 +1188,7 @@ impl WriteAheadLog {
                     .background_file_worker_requested
                     .swap(false, Ordering::AcqRel)
                 {
+                    wal.process_pending_retired_segments(1);
                     wal.process_pending_segment_truncations(1);
                     wal.maybe_prepare_spare_segment(0);
                     continue;
@@ -1053,7 +1200,6 @@ impl WriteAheadLog {
             .expect("Failed to spawn WAL background file worker");
 
         *self.background_file_worker_thread.lock().unwrap() = Some(thread.thread().clone());
-        self.request_background_file_work();
     }
 
     pub(crate) fn request_background_file_work(&self) {
@@ -1111,10 +1257,55 @@ impl WriteAheadLog {
         }
     }
 
+    pub(crate) fn process_pending_retired_segments(&self, max_count: usize) {
+        if max_count == 0 {
+            return;
+        }
+
+        let mut pending = Vec::new();
+        {
+            let mut queue = self.pending_retired_segments.lock().unwrap();
+            for _ in 0..max_count {
+                let Some(item) = queue.pop_front() else {
+                    break;
+                };
+                pending.push(item);
+            }
+        }
+
+        for retired in pending {
+            let start = std::time::Instant::now();
+            let segment_id = retired.segment_id;
+            let mapped_len = retired.mmap.len();
+            let _ = retired.file.metadata();
+            drop(retired);
+            let elapsed = start.elapsed().as_nanos() as u64;
+            self.maybe_log_stall("retire_segment", elapsed, || {
+                format!(
+                    "segment={} mapped_len={:.1}MB",
+                    segment_id,
+                    mapped_len as f64 / 1_048_576.0
+                )
+            });
+        }
+    }
+
     pub(crate) fn segment_count(&self) -> usize {
         self.state.lock().unwrap().segments.len()
     }
 }
+fn truncate_segment_now(truncation: &PendingSegmentTruncation) {
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&truncation.path)
+        .and_then(|file| file.set_len(truncation.len as u64));
+}
+
+fn sync_retired_segment(retired: &PendingRetiredSegment) -> std::io::Result<()> {
+    retired.mmap.flush()?;
+    retired.file.sync_data()
+}
+
 fn compute_segment_file_size(total_budget: usize) -> usize {
     if total_budget <= MIN_SEGMENT_FILE_SIZE {
         return total_budget;
@@ -1918,7 +2109,7 @@ fn rotate_locked(
     anchor: &Path,
     state: &mut WalState,
     segment_file_size: usize,
-) -> std::io::Result<Option<PendingSegmentTruncation>> {
+) -> std::io::Result<RotateResult> {
     if let Some(meta) = state.segments.get_mut(&state.active_id) {
         meta.sealed = true;
         meta.len = state.active_len;
@@ -1950,8 +2141,6 @@ fn rotate_locked(
         .expect("active WAL segment missing from segment map");
     let old_file = std::mem::replace(&mut state.active_file, next_file);
     let old_mmap = std::mem::replace(&mut state.active_mmap, next_mmap);
-    drop(old_mmap);
-    drop(old_file);
     state.active_id = next_id;
     state.active_len = 0;
     state.segments.insert(
@@ -1962,11 +2151,18 @@ fn rotate_locked(
             sealed: false,
         },
     );
-    Ok(Some(PendingSegmentTruncation {
-        segment_id: old_id,
-        path: old_path,
-        len: old_len,
-    }))
+    Ok(RotateResult {
+        pending_truncation: PendingSegmentTruncation {
+            segment_id: old_id,
+            path: old_path,
+            len: old_len,
+        },
+        retired_segment: PendingRetiredSegment {
+            segment_id: old_id,
+            file: old_file,
+            mmap: old_mmap,
+        },
+    })
 }
 
 fn detach_segment_locked(state: &mut WalState, id: u64) -> Option<WalSegmentMeta> {
@@ -1984,6 +2180,9 @@ fn reset_locked(anchor: &Path, state: &mut WalState) -> std::io::Result<()> {
         if let Some(meta) = state.segments.remove(&id) {
             let _ = std::fs::remove_file(meta.path);
         }
+    }
+    if let Some(prepared) = state.spare_segment.take() {
+        let _ = std::fs::remove_file(prepared.path);
     }
 
     let fresh = create_fresh_state(anchor, state.active_mmap.len())?;
@@ -2380,5 +2579,47 @@ mod tests {
 
         wal.clear_cached_segment_files();
         let _ = std::fs::remove_dir_all(&wal.config.file_path);
+    }
+
+    #[test]
+    fn first_live_wal_pos_does_not_trigger_no_live_reclaim() {
+        let tmp_dir = std::env::temp_dir();
+        let tmp_file = tmp_dir.join("wal_first_live_pos_reclaim_test");
+        let _ = std::fs::remove_dir_all(&tmp_file);
+        let _ = std::fs::remove_file(&tmp_file);
+
+        let mut wal_config = WalConfig::new(&tmp_file);
+        wal_config
+            .total_budget(16 * 1024)
+            .max_segment_size(4 * 1024);
+        let wal = WriteAheadLog::new(Arc::new(wal_config), None);
+        wal.set_oldest_live_pos(Some(FIRST_LIVE_WAL_POS));
+
+        let mut appended = 0usize;
+        while wal.segment_count() == 1 && appended < 4096 {
+            let log = TestLogEntry::new(appended);
+            let _ = wal.append(&log);
+            appended += 1;
+        }
+
+        let segment_count_before = wal.segment_count();
+        assert!(
+            segment_count_before > 1,
+            "test should create sealed segments before reclaim"
+        );
+
+        assert_eq!(
+            wal.segment_count(),
+            segment_count_before,
+            "the first valid WAL position must keep sealed segments live"
+        );
+
+        wal.set_oldest_live_pos(None);
+        assert!(
+            wal.segment_count() < segment_count_before,
+            "NO_LIVE_POS should still allow sealed segments to be reclaimed"
+        );
+
+        let _ = std::fs::remove_dir_all(tmp_file);
     }
 }

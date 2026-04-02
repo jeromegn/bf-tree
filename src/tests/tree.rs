@@ -30,6 +30,7 @@ fn tree_insert_read_delete_scan(
         let _ = std::fs::remove_file(&bf_tree_config.file_path);
     }
     if let Some(ref wal_cfg) = bf_tree_config.write_ahead_log {
+        let _ = std::fs::remove_dir_all(&wal_cfg.file_path);
         let _ = std::fs::remove_file(&wal_cfg.file_path);
     }
 
@@ -390,7 +391,7 @@ fn test_wal_insert_read_delete_proptest() {
 #[test]
 fn test_wal_memory_bounded_with_flush() {
     // AC6.2 automated: Run 10 rounds of insert-1000 + flush_mem_pages(usize::MAX),
-    // asserting mem_pages.page_count() == 0 after each flush.
+    // asserting the active deferred-write tier is empty after each flush.
     // Uses default WAL segment_size.
     use crate::config::WalConfig;
     use std::sync::Arc;
@@ -403,7 +404,6 @@ fn test_wal_memory_bounded_with_flush() {
     config.enable_write_ahead_log(Arc::new(wal_config));
 
     let tree = BfTree::with_config(config, None).unwrap();
-    let mem_pages = tree.mem_pages.as_ref().expect("mem_pages should exist");
 
     for round in 0..10 {
         // Insert 1000 records in this round
@@ -416,13 +416,14 @@ fn test_wal_memory_bounded_with_flush() {
         // Flush all mem_pages
         let (flushed, _) = tree.flush_mem_pages(usize::MAX);
 
-        // Verify mem_pages is empty after flush
+        // Verify whichever deferred-write tier is active is empty after flush.
+        let stats = tree
+            .mem_pages_generation_stats()
+            .expect("WAL-backed deferred-write tier should exist");
         assert_eq!(
-            mem_pages.page_count(),
-            0,
-            "mem_pages should be empty after flush in round {} (flushed={} pages)",
-            round,
-            flushed
+            stats.active_pages, 0,
+            "deferred-write tier should be empty after flush in round {} (flushed={} pages)",
+            round, flushed
         );
     }
 }

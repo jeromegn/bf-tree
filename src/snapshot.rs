@@ -23,7 +23,7 @@ use crate::{
     nodes::{InnerNode, InnerNodeBuilder, PageID, DISK_PAGE_SIZE, INNER_NODE_SIZE},
     range_scan::ScanReturnField,
     storage::{make_vfs, LeafStorage, PageLocation, PageTable},
-    sync::atomic::{AtomicBool, AtomicU64},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicU8},
     tree::eviction_callback,
     utils::{
         hash::{fx_hash_map, rapid_dash_set},
@@ -284,7 +284,9 @@ impl BfTree {
             point_overlay,
             point_overlay_enabled,
             point_overlay_materialize_cursor,
+            deferred_admission_oldest_pos: AtomicU64::new(u64::MAX),
             leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            dirty_hot_leaf_maybe_present: AtomicBool::new(false),
             leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
             leaf_materialize_cursor: AtomicU64::new(0),
             leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
@@ -299,7 +301,7 @@ impl BfTree {
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             cooperative_checkpoint_seq: AtomicU64::new(0),
             maintenance_worker_active: AtomicBool::new(false),
-            maintenance_worker_requested: AtomicBool::new(false),
+            maintenance_worker_requested: AtomicU8::new(0),
             maintenance_worker_thread: std::sync::Mutex::new(None),
             maintenance_candidate_cooldowns: std::sync::Mutex::new(
                 crate::utils::hash::fx_hash_map(),
@@ -497,7 +499,9 @@ impl BfTree {
             point_overlay,
             point_overlay_enabled,
             point_overlay_materialize_cursor,
+            deferred_admission_oldest_pos: AtomicU64::new(u64::MAX),
             leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            dirty_hot_leaf_maybe_present: AtomicBool::new(false),
             leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
             leaf_materialize_cursor: AtomicU64::new(0),
             leaf_oldest_recompute_last_wal_bytes: AtomicU64::new(0),
@@ -512,7 +516,7 @@ impl BfTree {
             foreground_checkpoint_assist_active: AtomicBool::new(false),
             cooperative_checkpoint_seq: AtomicU64::new(0),
             maintenance_worker_active: AtomicBool::new(false),
-            maintenance_worker_requested: AtomicBool::new(false),
+            maintenance_worker_requested: AtomicU8::new(0),
             maintenance_worker_thread: std::sync::Mutex::new(None),
             maintenance_candidate_cooldowns: std::sync::Mutex::new(
                 crate::utils::hash::fx_hash_map(),
@@ -571,6 +575,90 @@ impl BfTree {
                 };
                 leaf_mapping.push((pid, offset));
             }
+        }
+
+        let (leaf_offset, leaf_size) = serialize_vec_to_disk(&leaf_mapping, &self.storage.vfs);
+        let overflow_free_slots = self
+            .durable_value_log
+            .as_ref()
+            .map(|value_log| value_log.persisted_free_slots())
+            .unwrap_or_default();
+        let (overflow_free_list_offset, overflow_free_list_size) =
+            serialize_vec_to_disk(&overflow_free_slots, &self.storage.vfs);
+
+        let file_size = snapshot_file_size(
+            leaf_offset,
+            leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
+        );
+
+        let metadata = BfTreeMeta {
+            magic_begin: *BF_TREE_MAGIC_BEGIN,
+            root_id: root_id.0,
+            inner_offset,
+            inner_size,
+            leaf_offset,
+            leaf_size,
+            overflow_free_list_offset,
+            overflow_free_list_size,
+            file_size,
+            magic_end: *BF_TREE_MAGIC_END,
+        };
+
+        self.storage
+            .vfs
+            .write(META_DATA_PAGE_OFFSET, metadata.as_slice());
+        self.storage.vfs.flush();
+        self.config.file_path.clone()
+    }
+
+    /// Persist-safe variant of `snapshot_light()` that waits for locked inner
+    /// and leaf-mapping entries instead of silently skipping them.
+    pub(crate) fn snapshot_light_consistent(&self) -> PathBuf {
+        let root_id = self.get_root_page();
+        let mut inner_mapping: Vec<(*const InnerNode, usize)> = Vec::new();
+        let visitor = BfsVisitor::new_inner_only(self);
+        for node in visitor {
+            match node {
+                NodeInfo::Inner { ptr, .. } => {
+                    let inner = loop {
+                        match ReadGuard::try_read(ptr) {
+                            Ok(inner) => break inner,
+                            Err(crate::error::TreeError::Locked) => std::thread::yield_now(),
+                            Err(err) => panic!(
+                                "snapshot_light_consistent failed to lock inner node: {:?}",
+                                err
+                            ),
+                        }
+                    };
+                    if inner.as_ref().is_valid_disk_offset() {
+                        let offset = inner.as_ref().disk_offset as usize;
+                        self.storage.vfs.write(offset, inner.as_ref().as_slice());
+                        inner_mapping.push((ptr, offset));
+                    }
+                }
+                NodeInfo::Leaf { .. } => {}
+            }
+        }
+        let (inner_offset, inner_size) = serialize_vec_to_disk(&inner_mapping, &self.storage.vfs);
+
+        let mut leaf_mapping = Vec::new();
+        let page_table_iter = self.storage.page_table.iter();
+        for (entry, pid) in page_table_iter {
+            if !pid.is_id() {
+                continue;
+            }
+            let guard = entry.read();
+            let offset = match guard.as_ref() {
+                PageLocation::Base(offset) => *offset,
+                PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
+                    let mini_page = unsafe { &**ptr };
+                    mini_page.next_level.as_offset()
+                }
+                PageLocation::Null => continue,
+            };
+            leaf_mapping.push((pid, offset));
         }
 
         let (leaf_offset, leaf_size) = serialize_vec_to_disk(&leaf_mapping, &self.storage.vfs);
