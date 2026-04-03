@@ -201,3 +201,40 @@ impl<T> MappingTable<T> {
         (page_id, self.get(page_id))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MappingTable;
+
+    #[test]
+    fn mapping_table_handles_batch_boundaries() {
+        let table = MappingTable::new(2);
+
+        let (id0, value0) = table.insert(10usize);
+        let (id1, value1) = table.insert(11usize);
+        let (id2, value2) = table.insert(12usize);
+        let (id3, value3) = table.insert(13usize);
+
+        assert_eq!((id0, *value0), (0, 10));
+        assert_eq!((id1, *value1), (1, 11));
+        assert_eq!((id2, *value2), (2, 12));
+        assert_eq!((id3, *value3), (3, 13));
+
+        assert_eq!(*table.get(0), 10);
+        assert_eq!(*table.get(1), 11);
+        assert_eq!(*table.get(2), 12);
+        assert_eq!(*table.get(3), 13);
+        assert_eq!(table.peek_next_id(), 4);
+    }
+
+    #[test]
+    fn mapping_table_new_from_iter_restores_ids_and_next_id() {
+        let table =
+            MappingTable::new_from_iter([(0u64, "zero"), (1u64, "one"), (2u64, "two")].into_iter());
+
+        assert_eq!(table.peek_next_id(), 3);
+        assert_eq!(table.get(0), &"zero");
+        assert_eq!(table.get(1), &"one");
+        assert_eq!(table.get(2), &"two");
+    }
+}

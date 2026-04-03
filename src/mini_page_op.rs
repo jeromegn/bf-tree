@@ -1612,3 +1612,73 @@ pub(crate) fn upgrade_to_full_page(
 
     Ok(PageLocation::Full(full_page.as_ptr() as *mut LeafNode))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::LeafOperations;
+    use crate::{
+        fs::MemoryVfs,
+        nodes::leaf_node::{MiniPageNextLevel, OpType},
+        storage::{PageLocation, PageTable},
+        value_log::{DurableValueRef, StoredValueRef},
+        Config,
+    };
+
+    #[test]
+    fn change_to_null_loc_clears_cached_fence_bounds() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let config = Arc::new(Config::default());
+        let table = PageTable::new(vfs, config.clone());
+
+        let (pid, mut leaf) = table.alloc_base_page_mapping();
+        leaf.load_base_page_mut().initialize(
+            b"key_1000",
+            b"key_2000",
+            config.leaf_page_size,
+            MiniPageNextLevel::new_null(),
+            true,
+            false,
+        );
+        drop(leaf);
+
+        let mut leaf = table.get_mut(&pid);
+        leaf.change_to_null_loc();
+        drop(leaf);
+
+        let leaf = table.get(&pid);
+        assert_eq!(leaf.base_fence_bounds_hint(), None);
+        assert!(matches!(leaf.get_page_location(), PageLocation::Null));
+    }
+
+    #[test]
+    fn visible_external_value_ref_by_key_reads_base_page_refs() {
+        let vfs = Arc::new(MemoryVfs::new());
+        let config = Arc::new(Config::default());
+        let table = PageTable::new(vfs, config.clone());
+
+        let (pid, mut leaf) = table.alloc_base_page_mapping();
+        let expected = DurableValueRef {
+            blob_pos: 99,
+            value_len: 7,
+        };
+        leaf.load_base_page_mut().insert_record_value(
+            b"key",
+            StoredValueRef::DurableRef(expected),
+            OpType::Insert,
+            config.max_fence_len,
+        );
+        drop(leaf);
+
+        let mut leaf = table.get_mut(&pid);
+        assert_eq!(
+            leaf.visible_external_value_ref_by_key(b"key", false),
+            Some(expected)
+        );
+        assert_eq!(
+            leaf.visible_external_value_ref_by_key(b"missing", false),
+            None
+        );
+    }
+}

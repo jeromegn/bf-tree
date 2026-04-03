@@ -212,3 +212,54 @@ impl<T> RwLockWriteGuard<'_, T> {
         unsafe { &*self.lock.val.get() }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::RwLock;
+
+    #[test]
+    fn try_upgrade_succeeds_for_single_reader() {
+        let lock = RwLock::new(1usize);
+        let reader = lock.read();
+        let mut writer = match reader.try_upgrade() {
+            Ok(writer) => writer,
+            Err(_) => panic!("single reader should upgrade"),
+        };
+        *writer = 7;
+        drop(writer);
+        assert_eq!(*lock.read(), 7);
+    }
+
+    #[test]
+    fn try_upgrade_fails_when_another_reader_is_present() {
+        let lock = RwLock::new(1usize);
+        let reader_a = lock.read();
+        let reader_b = lock.read();
+
+        let reader_a = match reader_a.try_upgrade() {
+            Ok(_) => panic!("upgrade should fail with competing reader"),
+            Err(reader) => reader,
+        };
+        drop(reader_a);
+        drop(reader_b);
+
+        let mut writer = lock.write();
+        *writer = 9;
+        drop(writer);
+        assert_eq!(*lock.read(), 9);
+    }
+
+    #[test]
+    fn try_write_fails_while_reader_is_held() {
+        let lock = RwLock::new(0usize);
+        let reader = lock.read();
+        assert!(lock.try_write().is_err());
+        drop(reader);
+        let mut writer = lock
+            .try_write()
+            .expect("writer should acquire after reader drops");
+        *writer = 1;
+        drop(writer);
+        assert_eq!(*lock.read(), 1);
+    }
+}

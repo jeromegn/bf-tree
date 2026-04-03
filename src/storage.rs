@@ -172,7 +172,7 @@ pub(crate) struct PageTable {
 }
 
 impl PageTable {
-    fn new(file_handle: Arc<dyn VfsImpl>, config: Arc<Config>) -> Self {
+    pub(crate) fn new(file_handle: Arc<dyn VfsImpl>, config: Arc<Config>) -> Self {
         let mapping = MappingTable::default();
         Self {
             table: mapping,
@@ -242,12 +242,19 @@ impl PageTable {
     #[must_use = "this function allocates resources, your responsibility to cleanup if not used."]
     pub(crate) fn alloc_base_page_mapping(&self) -> (PageID, LeafEntryXLocked<'_>) {
         counter!(AllocDiskID);
-        let loc = PageLocation::Base(self.vfs.alloc_offset(self.config.leaf_page_size)); // Allocate space in disk for a full leaf page
+        let base_offset = self.vfs.alloc_offset(self.config.leaf_page_size);
+        let loc = PageLocation::Base(base_offset); // Allocate space in disk for a full leaf page
         let entry = PageTableEntry::new(loc);
         let (id, value) = self.table.insert(entry);
         let pid = PageID::from_id(id);
         let lock_guard = value.page_location().try_write().unwrap();
         let base_ptr = LeafNode::make_base_page(self.config.leaf_page_size);
+        // Initialize newly allocated base pages eagerly so later reads of untouched
+        // pages see a valid empty leaf regardless of the VFS allocator backend.
+        let base_slice = unsafe {
+            std::slice::from_raw_parts(base_ptr as *const u8, self.config.leaf_page_size)
+        };
+        self.vfs.write(base_offset, base_slice);
         let x_locked = LeafEntryXLocked::with_buffer(
             lock_guard,
             value,

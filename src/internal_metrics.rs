@@ -98,3 +98,46 @@ impl MetricU64 {
         Ok(current)
     }
 }
+
+#[cfg(all(test, feature = "internal-metrics"))]
+mod tests {
+    use super::{MetricU64, INTERNAL_METRICS_ENABLED};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn metric_u64_tracks_values_when_enabled() {
+        let metric = MetricU64::new(10);
+        assert!(INTERNAL_METRICS_ENABLED);
+        assert_eq!(metric.fetch_add(5, Ordering::Relaxed), 10);
+        assert_eq!(metric.load(Ordering::Relaxed), 15);
+        assert_eq!(
+            metric.compare_exchange_weak(15, 20, Ordering::Relaxed, Ordering::Relaxed),
+            Ok(15)
+        );
+        assert_eq!(metric.load(Ordering::Relaxed), 20);
+        assert_eq!(metric.swap(7, Ordering::Relaxed), 20);
+        assert_eq!(metric.load(Ordering::Relaxed), 7);
+    }
+}
+
+#[cfg(all(test, not(feature = "internal-metrics")))]
+mod tests {
+    use super::{MetricU64, INTERNAL_METRICS_ENABLED};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn metric_u64_is_noop_when_disabled() {
+        let metric = MetricU64::new(10);
+        assert!(!INTERNAL_METRICS_ENABLED);
+        assert_eq!(metric.fetch_add(5, Ordering::Relaxed), 0);
+        assert_eq!(metric.fetch_sub(5, Ordering::Relaxed), 0);
+        assert_eq!(metric.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            metric.compare_exchange_weak(0, 1, Ordering::Relaxed, Ordering::Relaxed),
+            Ok(0)
+        );
+        metric.store(99, Ordering::Relaxed);
+        assert_eq!(metric.swap(7, Ordering::Relaxed), 0);
+        assert_eq!(metric.load(Ordering::Relaxed), 0);
+    }
+}

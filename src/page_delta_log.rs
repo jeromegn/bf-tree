@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use crate::sync::RwLock;
+use crate::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::utils::hash::{fx_hash_map, FxHashMap, RapidHashSet};
 
 use crate::{
@@ -1333,7 +1333,7 @@ impl PageDeltaLog {
     fn shard(
         &self,
         page_offset: usize,
-    ) -> std::sync::RwLockReadGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
+    ) -> RwLockReadGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
         self.shards[self.shard_index(page_offset)]
             .read()
             .expect("page-delta shard poisoned")
@@ -1342,7 +1342,7 @@ impl PageDeltaLog {
     fn shard_mut(
         &self,
         page_offset: usize,
-    ) -> std::sync::RwLockWriteGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
+    ) -> RwLockWriteGuard<'_, FxHashMap<usize, Arc<PageDeltaEntry>>> {
         self.shards[self.shard_index(page_offset)]
             .write()
             .expect("page-delta shard poisoned")

@@ -9,6 +9,7 @@ use crate::{
     },
     nodes::leaf_node::{GetScanRecordByPosResult, MiniPageNextLevel, OpType},
     storage::PageLocation,
+    sync::RwLockReadGuard,
     utils::{inner_lock::ReadGuard, Backoff},
     BfTree,
 };
@@ -218,7 +219,7 @@ impl ScanLock<'_> {
 
 pub struct ScanIterMut<'a, 'b: 'a> {
     tree: &'b BfTree,
-    _visibility_guard: std::sync::RwLockReadGuard<'b, ()>,
+    _visibility_guard: RwLockReadGuard<'b, ()>,
     scan_cnt: usize,
     page_id: usize,
 
@@ -402,7 +403,7 @@ impl<'b> ScanIterMut<'_, 'b> {
 /// The scan iterator obtained from [BfTree::scan].
 pub struct ScanIter<'a, 'b: 'a> {
     tree: &'b BfTree,
-    _visibility_guard: std::sync::RwLockReadGuard<'b, ()>,
+    _visibility_guard: RwLockReadGuard<'b, ()>,
     scan_cnt: usize,
     page_id: usize,
 

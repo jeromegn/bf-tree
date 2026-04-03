@@ -195,6 +195,59 @@ impl<'a> LogEntryImpl<'a> for BatchMarker {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{
+        parse_batch_marker, BatchMarker, BatchMarkerKind, WriteOp, WRITE_OP_EXTERNAL_VALUE_REF_FLAG,
+    };
+    use crate::{
+        nodes::leaf_node::OpType,
+        value_log::{DurableValueRef, StoredValueRef},
+        wal::LogEntryImpl,
+    };
+
+    #[test]
+    fn write_op_roundtrip_inline_value() {
+        let op = WriteOp::make_insert(b"key", b"value");
+        let mut buffer = vec![0u8; op.log_size()];
+        op.write_to_buffer(&mut buffer);
+        let restored = WriteOp::read_from_buffer(&buffer);
+
+        assert_eq!(restored.key, b"key");
+        assert_eq!(restored.value, StoredValueRef::Inline(b"value"));
+        assert_eq!(restored.op_type, OpType::Insert);
+        assert_eq!(buffer[5], 0);
+    }
+
+    #[test]
+    fn write_op_roundtrip_external_value_ref() {
+        let value_ref = DurableValueRef {
+            blob_pos: 1234,
+            value_len: 56,
+        };
+        let op = WriteOp::make_insert_value_ref(b"key", value_ref);
+        let mut buffer = vec![0u8; op.log_size()];
+        op.write_to_buffer(&mut buffer);
+        let restored = WriteOp::read_from_buffer(&buffer);
+
+        assert_eq!(restored.key, b"key");
+        assert_eq!(restored.value, StoredValueRef::DurableRef(value_ref));
+        assert_eq!(restored.op_type, OpType::Insert);
+        assert_eq!(buffer[5], WRITE_OP_EXTERNAL_VALUE_REF_FLAG);
+    }
+
+    #[test]
+    fn batch_marker_roundtrip_and_parse() {
+        let marker = BatchMarker::commit();
+        let mut buffer = vec![0u8; marker.log_size()];
+        marker.write_to_buffer(&mut buffer);
+        assert_eq!(parse_batch_marker(&buffer), Some(BatchMarkerKind::Commit));
+
+        buffer[0] = 1;
+        assert_eq!(parse_batch_marker(&buffer), None);
+    }
+}
+
 pub(crate) enum LogEntry<'a> {
     Write(WriteOp<'a>),
     Split(SplitOp),

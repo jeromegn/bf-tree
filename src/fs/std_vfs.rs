@@ -299,6 +299,52 @@ fn maybe_log_vfs_stall(op: &str, total_ns: u64, detail: String) {
     maybe_log_vfs_stall_with_threshold(vfs_stall_trace_threshold_ns(), op, total_ns, detail);
 }
 
+#[cfg(test)]
+mod tests {
+    use super::StdVfs;
+    use crate::fs::VfsImpl;
+
+    #[test]
+    fn std_vfs_read_write_round_trip_and_reopen_advances_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("std_vfs_round_trip.db");
+
+        let first_offset = {
+            let vfs = StdVfs::open(&path);
+            let offset = vfs.alloc_offset(8);
+            vfs.write(offset, b"payload!");
+            vfs.flush();
+            offset
+        };
+
+        let reopened = StdVfs::open(&path);
+        let mut out = [0u8; 8];
+        reopened.read(first_offset, &mut out);
+        assert_eq!(&out, b"payload!");
+
+        let second_offset = reopened.alloc_offset(8);
+        assert!(
+            second_offset >= first_offset + 8,
+            "reopened allocator should continue after existing file contents"
+        );
+    }
+
+    #[test]
+    fn std_vfs_reserve_bytes_grows_file_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("std_vfs_reserve.db");
+        let vfs = StdVfs::open(&path);
+
+        vfs.reserve_bytes(1);
+
+        let file_len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(
+            file_len >= 1,
+            "reserve_bytes should ensure backing file capacity"
+        );
+    }
+}
+
 fn maybe_log_vfs_stall_with_threshold(threshold: u64, op: &str, total_ns: u64, detail: String) {
     if threshold == 0 || total_ns < threshold {
         return;

@@ -1165,7 +1165,10 @@ fn maybe_log_value_log_stall(op: &str, total_ns: u64, detail: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{align_allocation_size, DurableValueRef, PersistedFreeValueSlot, ValueLog};
+    use super::{
+        align_allocation_size, packed_allocation_batch_pages, DurableValueRef,
+        PersistedFreeValueSlot, ValueLog,
+    };
     use crate::{
         fs::{MemoryVfs, StdVfs, VfsImpl},
         nodes::DISK_PAGE_SIZE,
@@ -1179,32 +1182,35 @@ mod tests {
 
     struct TestEnvVarGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
-        key: &'static str,
-        old_value: Option<String>,
+        saved: Vec<(&'static str, Option<String>)>,
     }
 
     impl TestEnvVarGuard {
-        fn set(key: &'static str, value: &str) -> Self {
+        fn set_all(vars: &[(&'static str, Option<&str>)]) -> Self {
             let lock = env_lock().lock().unwrap();
-            let old_value = std::env::var(key).ok();
-            unsafe {
-                std::env::set_var(key, value);
+            let mut saved = Vec::with_capacity(vars.len());
+            for (key, value) in vars {
+                saved.push((*key, std::env::var(key).ok()));
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
             }
-            Self {
-                _lock: lock,
-                key,
-                old_value,
-            }
+            Self { _lock: lock, saved }
         }
     }
 
     impl Drop for TestEnvVarGuard {
         fn drop(&mut self) {
             unsafe {
-                if let Some(value) = &self.old_value {
-                    std::env::set_var(self.key, value);
-                } else {
-                    std::env::remove_var(self.key);
+                for (key, old_value) in self.saved.iter().rev() {
+                    if let Some(value) = old_value {
+                        std::env::set_var(key, value);
+                    } else {
+                        std::env::remove_var(key);
+                    }
                 }
             }
         }
@@ -1293,10 +1299,13 @@ mod tests {
 
         log.retire_value_ref(first);
         let free_slots = log.persisted_free_slots();
-        assert_eq!(free_slots.len(), 7);
+        let alloc_size = align_allocation_size(first.value_len as usize);
+        let expected_slots =
+            packed_allocation_batch_pages(alloc_size) * (DISK_PAGE_SIZE / alloc_size) - 1;
+        assert_eq!(free_slots.len(), expected_slots);
         assert!(free_slots.contains(&PersistedFreeValueSlot {
             blob_pos: first.blob_pos,
-            alloc_size: align_allocation_size(first.value_len as usize) as u64,
+            alloc_size: alloc_size as u64,
         }));
 
         let restored = ValueLog::new_vfs_with_free_slots(vfs, free_slots);
@@ -1399,6 +1408,10 @@ mod tests {
 
     #[test]
     fn new_durable_for_db_path_defaults_to_chunked_backend() {
+        let _env_guard = TestEnvVarGuard::set_all(&[
+            ("BFTREE_OVERFLOW_BACKEND", None),
+            ("RSB_BFTREE_OVERFLOW_BACKEND", None),
+        ]);
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("bf_tree.db");
 
@@ -1432,7 +1445,10 @@ mod tests {
     fn new_durable_for_db_path_can_opt_into_vfs_backend() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("bf_tree.db");
-        let _env_guard = TestEnvVarGuard::set("BFTREE_OVERFLOW_BACKEND", "vfs");
+        let _env_guard = TestEnvVarGuard::set_all(&[
+            ("BFTREE_OVERFLOW_BACKEND", Some("vfs")),
+            ("RSB_BFTREE_OVERFLOW_BACKEND", Some("vfs")),
+        ]);
 
         let value_ref = {
             let log = ValueLog::new_durable_for_db_path(&db_path, Arc::new(StdVfs::open(&db_path)))

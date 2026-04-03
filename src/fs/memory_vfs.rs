@@ -1,15 +1,21 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+use std::{alloc::Layout, collections::HashMap, sync::Mutex};
+
 use crate::nodes::LeafNode;
 
 use super::VfsImpl;
 
-pub(crate) struct MemoryVfs {}
+pub(crate) struct MemoryVfs {
+    allocations: Mutex<HashMap<usize, Layout>>,
+}
 
 impl MemoryVfs {
     pub(crate) fn new() -> Self {
-        Self {}
+        Self {
+            allocations: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -35,10 +41,28 @@ impl VfsImpl for MemoryVfs {
     }
 
     fn alloc_offset(&self, size: usize) -> usize {
-        LeafNode::make_base_page(size) as usize
+        let size = size.max(1);
+        let layout = Layout::from_size_align(size, std::mem::align_of::<LeafNode>()).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        self.allocations
+            .lock()
+            .expect("memory vfs poisoned")
+            .insert(ptr as usize, layout);
+        ptr as usize
     }
 
     fn dealloc_offset(&self, offset: usize) {
-        LeafNode::free_base_page(offset as *mut LeafNode);
+        let layout = self
+            .allocations
+            .lock()
+            .expect("memory vfs poisoned")
+            .remove(&offset)
+            .expect("memory vfs dealloc unknown offset");
+        unsafe {
+            std::alloc::dealloc(offset as *mut u8, layout);
+        }
     }
 }

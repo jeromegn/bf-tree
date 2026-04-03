@@ -23,7 +23,10 @@ use crate::{
     nodes::{InnerNode, InnerNodeBuilder, PageID, DISK_PAGE_SIZE, INNER_NODE_SIZE},
     range_scan::ScanReturnField,
     storage::{make_vfs, LeafStorage, PageLocation, PageTable},
-    sync::atomic::{AtomicBool, AtomicU64, AtomicU8},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicU8},
+        RwLock,
+    },
     tree::eviction_callback,
     utils::{
         hash::{fx_hash_map, rapid_dash_set},
@@ -139,7 +142,7 @@ impl BfTree {
 
         let bf_meta = unsafe { (metadata.as_ptr() as *const BfTreeMeta).read() };
         bf_meta.check_magic();
-        assert_eq!(reader.metadata().unwrap().len(), bf_meta.file_size);
+        validate_snapshot_file_len(&reader, &bf_meta);
 
         let config = Arc::new(bf_tree_config);
 
@@ -277,7 +280,7 @@ impl BfTree {
             durable_value_log,
             durable_value_read_cache,
             adaptive_leaf_hints: crate::adaptive_hint::AdaptiveLeafHintCache::new(),
-            commit_visibility_lock: std::sync::RwLock::new(()),
+            commit_visibility_lock: RwLock::new(()),
             mem_pages,
             page_delta_log,
             sealed_overlay,
@@ -356,6 +359,7 @@ impl BfTree {
         if &bf_meta.magic_begin != BF_TREE_MAGIC_BEGIN || &bf_meta.magic_end != BF_TREE_MAGIC_END {
             return Err(ConfigError::General("Invalid snapshot magic".to_string()));
         }
+        validate_snapshot_file_len(&reader, &bf_meta);
 
         let config = Arc::new(bf_tree_config);
         let vfs = make_vfs(&config.storage_backend, &config.file_path);
@@ -494,7 +498,7 @@ impl BfTree {
             durable_value_log,
             durable_value_read_cache,
             adaptive_leaf_hints: crate::adaptive_hint::AdaptiveLeafHintCache::new(),
-            commit_visibility_lock: std::sync::RwLock::new(()),
+            commit_visibility_lock: RwLock::new(()),
             mem_pages,
             page_delta_log,
             sealed_overlay,
@@ -936,6 +940,16 @@ impl BfTreeMeta {
         assert_eq!(self.magic_begin, *BF_TREE_MAGIC_BEGIN);
         assert_eq!(self.magic_end, *BF_TREE_MAGIC_END);
     }
+}
+
+fn validate_snapshot_file_len(reader: &std::fs::File, meta: &BfTreeMeta) {
+    let actual_len = reader.metadata().unwrap().len();
+    assert!(
+        actual_len >= meta.file_size,
+        "snapshot file shorter than logical snapshot: actual={} logical={}",
+        actual_len,
+        meta.file_size
+    );
 }
 
 fn load_persisted_free_slots(

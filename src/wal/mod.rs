@@ -2309,9 +2309,12 @@ const _: () = assert!(LogHeader::size() == 24);
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::Path;
     use std::time::Duration;
 
     use crate::utils;
+    use crate::{nodes::leaf_node::OpType, value_log::StoredValue, wal::operations::WriteOp};
 
     use super::*;
 
@@ -2340,16 +2343,24 @@ mod tests {
         }
     }
 
+    fn test_wal_config(path: &Path, segment_size: usize) -> Arc<WalConfig> {
+        let mut wal_config = WalConfig::new(path);
+        wal_config.segment_size(segment_size);
+        wal_config.flush_interval(Duration::from_micros(1));
+        Arc::new(wal_config)
+    }
+
     fn make_test_wal(name: &str, segment_size: usize) -> Arc<WriteAheadLog> {
         let tmp_dir = std::env::temp_dir();
         let tmp_file = tmp_dir.join(name);
         let _ = std::fs::remove_dir_all(&tmp_file);
         let _ = std::fs::remove_file(&tmp_file);
 
-        let mut wal_config = WalConfig::new(&tmp_file);
-        wal_config.segment_size(segment_size);
-        wal_config.flush_interval(Duration::from_micros(1));
-        WriteAheadLog::new(Arc::new(wal_config), None)
+        WriteAheadLog::new(test_wal_config(&tmp_file, segment_size), None)
+    }
+
+    fn reopen_test_wal(path: &Path, segment_size: usize) -> Arc<WriteAheadLog> {
+        WriteAheadLog::new(test_wal_config(path, segment_size), None)
     }
 
     #[test]
@@ -2619,6 +2630,78 @@ mod tests {
             wal.segment_count() < segment_count_before,
             "NO_LIVE_POS should still allow sealed segments to be reclaimed"
         );
+
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_recovery_skips_corrupt_tail_entry() {
+        let capacity = 64 * 1024;
+        let wal = make_test_wal("wal_recover_corrupt_tail.log", capacity);
+        let tmp_file = wal.config.file_path.clone();
+
+        let _ = wal.append(&WriteOp::make_insert(b"alpha", b"one"));
+        let _ = wal.append(&WriteOp::make_insert(b"beta", b"two"));
+        wal.fsync();
+        drop(wal);
+
+        let segment_path = tmp_file.join(segment_file_name(1));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&segment_path)
+            .unwrap();
+
+        let mut first_header = [0u8; LogHeader::size()];
+        file.read_exact(&mut first_header).unwrap();
+        let first_header = LogHeader::from_slice(&first_header);
+        let corrupt_pos = first_header.log_len + LogHeader::size();
+        file.seek(SeekFrom::Start(corrupt_pos as u64)).unwrap();
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte).unwrap();
+        byte[0] ^= 0xFF;
+        file.seek(SeekFrom::Start(corrupt_pos as u64)).unwrap();
+        file.write_all(&byte).unwrap();
+        file.sync_all().unwrap();
+
+        let recovered = reopen_test_wal(&tmp_file, capacity).recover();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, b"alpha");
+        assert_eq!(recovered[0].1, StoredValue::Inline(b"one".to_vec()));
+        assert_eq!(recovered[0].2, OpType::Insert);
+
+        let _ = std::fs::remove_dir_all(tmp_file);
+    }
+
+    #[test]
+    fn wal_recovery_stops_at_truncated_tail_entry() {
+        let capacity = 64 * 1024;
+        let wal = make_test_wal("wal_recover_truncated_tail.log", capacity);
+        let tmp_file = wal.config.file_path.clone();
+
+        let _ = wal.append(&WriteOp::make_insert(b"alpha", b"one"));
+        let _ = wal.append(&WriteOp::make_insert(b"beta", b"two"));
+        wal.fsync();
+        drop(wal);
+
+        let segment_path = tmp_file.join(segment_file_name(1));
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&segment_path)
+            .unwrap();
+        let mut first_header = [0u8; LogHeader::size()];
+        file.read_exact(&mut first_header).unwrap();
+        let first_header = LogHeader::from_slice(&first_header);
+        let truncated_len = first_header.log_len + LogHeader::size() + 1;
+        file.set_len(truncated_len as u64).unwrap();
+        file.sync_all().unwrap();
+
+        let recovered = reopen_test_wal(&tmp_file, capacity).recover();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, b"alpha");
+        assert_eq!(recovered[0].1, StoredValue::Inline(b"one".to_vec()));
+        assert_eq!(recovered[0].2, OpType::Insert);
 
         let _ = std::fs::remove_dir_all(tmp_file);
     }

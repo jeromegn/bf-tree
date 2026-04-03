@@ -80,3 +80,28 @@ impl VfsImpl for StdDirectVfs {
         self.file.write_at(buf, offset as u64).unwrap();
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::StdDirectVfs;
+    use crate::fs::VfsImpl;
+
+    #[test]
+    fn std_direct_vfs_read_write_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("std_direct_vfs.db");
+        let vfs = StdDirectVfs::open(&path);
+
+        let offset = vfs.alloc_offset(4096);
+        let mut write_buf = vec![0u8; 4096];
+        for (i, byte) in write_buf.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        vfs.write(offset, &write_buf);
+        vfs.flush();
+
+        let mut read_buf = vec![0u8; 4096];
+        vfs.read(offset, &mut read_buf);
+        assert_eq!(read_buf, write_buf);
+    }
+}

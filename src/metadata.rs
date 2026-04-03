@@ -288,3 +288,64 @@ impl BfTree {
         (root_page_id, ptr_map)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{meta_path, TreeMetadata, META_MAGIC};
+    use crate::{BfTree, Config};
+
+    #[test]
+    fn tree_metadata_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.meta");
+        let metadata = TreeMetadata {
+            root_page_id: 42,
+            wal_safe_cursor: 128,
+            leaf_mappings: vec![(1, 4096), (2, 8192)],
+            inner_nodes: vec![(99, vec![7u8; crate::nodes::INNER_NODE_SIZE])],
+        };
+
+        metadata.write_to_file(&path).unwrap();
+        let restored = TreeMetadata::read_from_file(&path).expect("metadata should round-trip");
+
+        assert_eq!(restored.root_page_id, metadata.root_page_id);
+        assert_eq!(restored.wal_safe_cursor, metadata.wal_safe_cursor);
+        assert_eq!(restored.leaf_mappings, metadata.leaf_mappings);
+        assert_eq!(restored.inner_nodes, metadata.inner_nodes);
+    }
+
+    #[test]
+    fn tree_metadata_rejects_invalid_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tree.meta");
+        std::fs::write(&path, b"not-a-valid-metadata-file").unwrap();
+
+        assert!(TreeMetadata::read_from_file(&path).is_none());
+        assert_ne!(
+            &std::fs::read(&path).unwrap()[..META_MAGIC.len().min(8)],
+            META_MAGIC
+        );
+    }
+
+    #[test]
+    fn save_metadata_writes_restart_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tree.db");
+        let metadata_path = meta_path(&db_path);
+        let tree = BfTree::with_config(Config::new(&db_path, 64 * 1024), None).unwrap();
+
+        for i in 0..64 {
+            let key = format!("key-{i:04}");
+            let value = format!("value-{i:04}");
+            tree.insert(key.as_bytes(), value.as_bytes());
+        }
+        tree.persist();
+        tree.save_metadata(&metadata_path);
+
+        let restored = TreeMetadata::read_from_file(&metadata_path).expect("metadata should exist");
+        assert!(
+            !restored.leaf_mappings.is_empty(),
+            "saved metadata should capture on-disk leaf mappings"
+        );
+    }
+}

@@ -161,8 +161,16 @@ fn tree_insert_read_delete_scan(
 }
 
 fn leaf_insert_read_inner(len_range: Range<usize>, bf_tree_config: &BfTreeConfig) {
+    leaf_insert_read_inner_with_cases(len_range, bf_tree_config, 1);
+}
+
+fn leaf_insert_read_inner_with_cases(
+    len_range: Range<usize>,
+    bf_tree_config: &BfTreeConfig,
+    cases: u32,
+) {
     let config = Config {
-        cases: 1,
+        cases,
         max_local_rejects: 1,
         max_global_rejects: 1,
         max_shrink_iters: 0,
@@ -386,6 +394,17 @@ fn test_wal_insert_read_delete_proptest() {
     config.enable_write_ahead_log(Arc::new(wal_config));
 
     leaf_insert_read_inner(500..5000, &config);
+}
+
+#[test]
+fn test_tree_insert_read_small_proptest_has_multiple_cases() {
+    let mut config = BfTreeConfig::default();
+    config.cb_min_record_size = 64;
+    config.cb_max_record_size = 512;
+    config.leaf_page_size = 4096;
+    config.cache_only = true;
+
+    leaf_insert_read_inner_with_cases(64..256, &config, 16);
 }
 
 #[test]
