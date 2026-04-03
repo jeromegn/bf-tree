@@ -68,9 +68,16 @@ impl VfsImpl for StdVfs {
     #[cfg(unix)]
     fn read(&self, offset: usize, buf: &mut [u8]) {
         counter!(IOReadRequest);
+        let threshold = vfs_stall_trace_threshold_ns();
+        if threshold == 0 {
+            self.file.read_at(buf, offset as u64).unwrap();
+            return;
+        }
+
         let start = Instant::now();
         self.file.read_at(buf, offset as u64).unwrap();
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "read_at",
             start.elapsed().as_nanos() as u64,
             format!("offset={} len={}", offset, buf.len()),
@@ -84,15 +91,33 @@ impl VfsImpl for StdVfs {
     }
 
     fn flush(&self) {
+        let threshold = vfs_stall_trace_threshold_ns();
+        if threshold == 0 {
+            self.file.sync_all().unwrap();
+            return;
+        }
+
         let start = Instant::now();
         self.file.sync_all().unwrap();
-        maybe_log_vfs_stall("sync_all", start.elapsed().as_nanos() as u64, String::new());
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
+            "sync_all",
+            start.elapsed().as_nanos() as u64,
+            String::new(),
+        );
     }
 
     fn truncate(&self, len: usize) {
+        let threshold = vfs_stall_trace_threshold_ns();
+        if threshold == 0 {
+            self.file.set_len(len as u64).unwrap();
+            return;
+        }
+
         let start = Instant::now();
         self.file.set_len(len as u64).unwrap();
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "truncate",
             start.elapsed().as_nanos() as u64,
             format!("len={}", len),
@@ -113,9 +138,16 @@ impl VfsImpl for StdVfs {
     #[cfg(unix)]
     fn write(&self, offset: usize, buf: &[u8]) {
         counter!(IOWriteRequest);
+        let threshold = vfs_stall_trace_threshold_ns();
+        if threshold == 0 {
+            self.file.write_at(buf, offset as u64).unwrap();
+            return;
+        }
+
         let start = Instant::now();
         self.file.write_at(buf, offset as u64).unwrap();
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "write_at",
             start.elapsed().as_nanos() as u64,
             format!("offset={} len={}", offset, buf.len()),
@@ -133,6 +165,12 @@ impl StdVfs {
     const PREALLOC_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
     fn ensure_capacity(&self, required_len: usize) {
+        let threshold = vfs_stall_trace_threshold_ns();
+        if threshold == 0 {
+            self.ensure_capacity_without_timing(required_len);
+            return;
+        }
+
         let total_start = Instant::now();
         if required_len <= self.reserved_len.load(Ordering::Acquire) {
             return;
@@ -151,7 +189,8 @@ impl StdVfs {
         if !apple_physical_preallocation_enabled() {
             let set_len_start = Instant::now();
             self.file.set_len(target_len as u64).unwrap();
-            maybe_log_vfs_stall(
+            maybe_log_vfs_stall_with_threshold(
+                threshold,
                 "set_len_logical",
                 set_len_start.elapsed().as_nanos() as u64,
                 format!(
@@ -160,7 +199,8 @@ impl StdVfs {
                 ),
             );
             self.reserved_len.store(target_len, Ordering::Release);
-            maybe_log_vfs_stall(
+            maybe_log_vfs_stall_with_threshold(
+                threshold,
                 "ensure_capacity_logical",
                 total_start.elapsed().as_nanos() as u64,
                 format!(
@@ -172,7 +212,8 @@ impl StdVfs {
         }
         let prealloc_start = Instant::now();
         let _ = preallocate_physical_space(&self.file, target_len.saturating_sub(reserved_len));
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "preallocate_physical_space",
             prealloc_start.elapsed().as_nanos() as u64,
             format!(
@@ -182,7 +223,8 @@ impl StdVfs {
         );
         let set_len_start = Instant::now();
         self.file.set_len(target_len as u64).unwrap();
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "set_len",
             set_len_start.elapsed().as_nanos() as u64,
             format!(
@@ -191,7 +233,8 @@ impl StdVfs {
             ),
         );
         self.reserved_len.store(target_len, Ordering::Release);
-        maybe_log_vfs_stall(
+        maybe_log_vfs_stall_with_threshold(
+            threshold,
             "ensure_capacity",
             total_start.elapsed().as_nanos() as u64,
             format!(
@@ -199,6 +242,34 @@ impl StdVfs {
                 reserved_len, required_len, target_len
             ),
         );
+    }
+}
+
+impl StdVfs {
+    fn ensure_capacity_without_timing(&self, required_len: usize) {
+        if required_len <= self.reserved_len.load(Ordering::Acquire) {
+            return;
+        }
+
+        let _guard = self.reserve_lock.lock().unwrap();
+        let reserved_len = self.reserved_len.load(Ordering::Acquire);
+        if required_len <= reserved_len {
+            return;
+        }
+
+        let target_len = required_len
+            .max(reserved_len.saturating_add(Self::PREALLOC_CHUNK_SIZE))
+            .next_multiple_of(Self::PREALLOC_CHUNK_SIZE);
+        #[cfg(target_vendor = "apple")]
+        if !apple_physical_preallocation_enabled() {
+            self.file.set_len(target_len as u64).unwrap();
+            self.reserved_len.store(target_len, Ordering::Release);
+            return;
+        }
+
+        let _ = preallocate_physical_space(&self.file, target_len.saturating_sub(reserved_len));
+        self.file.set_len(target_len as u64).unwrap();
+        self.reserved_len.store(target_len, Ordering::Release);
     }
 }
 
@@ -225,7 +296,10 @@ fn apple_physical_preallocation_enabled() -> bool {
 }
 
 fn maybe_log_vfs_stall(op: &str, total_ns: u64, detail: String) {
-    let threshold = vfs_stall_trace_threshold_ns();
+    maybe_log_vfs_stall_with_threshold(vfs_stall_trace_threshold_ns(), op, total_ns, detail);
+}
+
+fn maybe_log_vfs_stall_with_threshold(threshold: u64, op: &str, total_ns: u64, detail: String) {
     if threshold == 0 || total_ns < threshold {
         return;
     }

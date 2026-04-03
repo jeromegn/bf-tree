@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io;
 #[cfg(unix)]
@@ -15,7 +15,7 @@ use std::time::Instant;
 use crate::{
     fs::{OffsetAlloc, VfsImpl},
     nodes::DISK_PAGE_SIZE,
-    utils::hash::{fx_hash_set, FxHashMap, FxHashSet},
+    utils::hash::{fx_hash_map, fx_hash_set, FxHashMap, FxHashSet},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -237,9 +237,15 @@ struct ChunkedValueLogState {
     chunk_size: usize,
     offset_alloc: OffsetAlloc,
     alloc_lock: Mutex<()>,
-    open_files: Mutex<HashMap<usize, Arc<std::fs::File>>>,
+    open_files: Mutex<FxHashMap<usize, Arc<std::fs::File>>>,
     free_slots: Mutex<FreeSlotState>,
     last_packed_alloc_size: AtomicUsize,
+}
+
+struct CachedChunkFile {
+    state_id: usize,
+    chunk_id: usize,
+    file: Arc<std::fs::File>,
 }
 
 enum ValueLogBackend {
@@ -268,6 +274,10 @@ const MIN_PACKED_VALUE_SLOT_SIZE: usize = 512;
 const DEFAULT_CHUNKED_VALUE_LOG_CHUNK_SIZE: usize = 512 * 1024 * 1024;
 const CHUNKED_VALUE_LOG_MARKER_FILE: &str = "FORMAT";
 const CHUNKED_VALUE_LOG_MARKER_VERSION: &str = "bf-tree-overflow-chunks-v1";
+
+thread_local! {
+    static LAST_CHUNK_FILE: RefCell<Option<CachedChunkFile>> = const { RefCell::new(None) };
+}
 
 fn align_allocation_size(value_len: usize) -> usize {
     if value_len == 0 {
@@ -380,7 +390,9 @@ fn scan_chunked_virtual_len(dir: &Path, chunk_size: usize) -> io::Result<usize> 
 }
 
 fn open_chunk_file(dir: &Path, chunk_id: usize, create: bool) -> io::Result<Arc<std::fs::File>> {
-    let start = Instant::now();
+    let start = value_log_stall_trace_threshold_ns()
+        .gt(&0)
+        .then(Instant::now);
     let path = overflow_chunk_file_path(dir, chunk_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -391,16 +403,18 @@ fn open_chunk_file(dir: &Path, chunk_id: usize, create: bool) -> io::Result<Arc<
         options.create(true);
     }
     let file = options.open(&path).map(Arc::new)?;
-    maybe_log_value_log_stall(
-        "open_chunk_file",
-        start.elapsed().as_nanos() as u64,
-        format!(
-            "chunk_id={} create={} path={}",
-            chunk_id,
-            create,
-            path.display()
-        ),
-    );
+    if let Some(start) = start {
+        maybe_log_value_log_stall(
+            "open_chunk_file",
+            start.elapsed().as_nanos() as u64,
+            format!(
+                "chunk_id={} create={} path={}",
+                chunk_id,
+                create,
+                path.display()
+            ),
+        );
+    }
     Ok(file)
 }
 
@@ -496,21 +510,24 @@ fn chunked_write_all_at(
     mut offset: usize,
     mut buffer: &[u8],
 ) -> io::Result<()> {
+    let stall_trace_enabled = value_log_stall_trace_threshold_ns() > 0;
     while !buffer.is_empty() {
         let chunk_id = offset / state.chunk_size;
         let chunk_offset = offset % state.chunk_size;
         let chunk_len = (state.chunk_size - chunk_offset).min(buffer.len());
         let file = state.chunk_file(chunk_id, true)?;
-        let start = Instant::now();
+        let start = stall_trace_enabled.then(Instant::now);
         write_all_at(file.as_ref(), &buffer[..chunk_len], chunk_offset as u64)?;
-        maybe_log_value_log_stall(
-            "chunked_write_all_at",
-            start.elapsed().as_nanos() as u64,
-            format!(
-                "chunk_id={} chunk_offset={} len={}",
-                chunk_id, chunk_offset, chunk_len
-            ),
-        );
+        if let Some(start) = start {
+            maybe_log_value_log_stall(
+                "chunked_write_all_at",
+                start.elapsed().as_nanos() as u64,
+                format!(
+                    "chunk_id={} chunk_offset={} len={}",
+                    chunk_id, chunk_offset, chunk_len
+                ),
+            );
+        }
         buffer = &buffer[chunk_len..];
         offset = offset.saturating_add(chunk_len);
     }
@@ -551,27 +568,56 @@ impl ChunkedValueLogState {
             chunk_size,
             offset_alloc: OffsetAlloc::new_with(next_virtual_offset),
             alloc_lock: Mutex::new(()),
-            open_files: Mutex::new(HashMap::new()),
+            open_files: Mutex::new(fx_hash_map()),
             free_slots: Mutex::new(FreeSlotState::from_persisted(free_slots)),
             last_packed_alloc_size: AtomicUsize::new(0),
         })
     }
 
     fn chunk_file(&self, chunk_id: usize, create: bool) -> io::Result<Arc<std::fs::File>> {
+        let state_id = self as *const Self as usize;
+        if let Some(file) = cached_chunk_file(state_id, chunk_id) {
+            return Ok(file);
+        }
+
         {
             let open_files = self.open_files.lock().expect("chunked value log poisoned");
             if let Some(file) = open_files.get(&chunk_id) {
-                return Ok(file.clone());
+                let file = file.clone();
+                cache_chunk_file(state_id, chunk_id, &file);
+                return Ok(file);
             }
         }
 
         let file = open_chunk_file(&self.dir, chunk_id, create)?;
         let mut open_files = self.open_files.lock().expect("chunked value log poisoned");
-        Ok(open_files
+        let file = open_files
             .entry(chunk_id)
             .or_insert_with(|| file.clone())
-            .clone())
+            .clone();
+        cache_chunk_file(state_id, chunk_id, &file);
+        Ok(file)
     }
+}
+
+fn cached_chunk_file(state_id: usize, chunk_id: usize) -> Option<Arc<std::fs::File>> {
+    LAST_CHUNK_FILE.with(|cached| {
+        cached
+            .borrow()
+            .as_ref()
+            .filter(|cached| cached.state_id == state_id && cached.chunk_id == chunk_id)
+            .map(|cached| cached.file.clone())
+    })
+}
+
+fn cache_chunk_file(state_id: usize, chunk_id: usize, file: &Arc<std::fs::File>) {
+    LAST_CHUNK_FILE.with(|cached| {
+        *cached.borrow_mut() = Some(CachedChunkFile {
+            state_id,
+            chunk_id,
+            file: file.clone(),
+        });
+    });
 }
 
 impl FreeSlotState {
@@ -732,26 +778,27 @@ impl ValueLog {
     }
 
     pub(crate) fn append_blob(&self, values: &[u8]) -> io::Result<u64> {
-        Ok(self.append_blob_with_stats(values)?.0)
+        Ok(self.append_blob_with_stats(values, false)?.0)
     }
 
     pub(crate) fn append_blob_with_stats(
         &self,
         values: &[u8],
+        measure_stats: bool,
     ) -> io::Result<(u64, AppendValueStats)> {
-        let total_start = std::time::Instant::now();
+        let total_start = measure_stats.then(std::time::Instant::now);
         match &self.backend {
             ValueLogBackend::File(state) => {
                 let mut state = state.lock().expect("value log poisoned");
                 let pos = state.len;
-                let write_start = std::time::Instant::now();
+                let write_start = measure_stats.then(std::time::Instant::now);
                 write_all_at(&state.file, values, pos)?;
-                let write_ns = write_start.elapsed().as_nanos() as u64;
+                let write_ns = write_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
                 state.len = state.len.saturating_add(values.len() as u64);
                 Ok((
                     pos,
                     AppendValueStats {
-                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        total_ns: total_start.map_or(0, |start| start.elapsed().as_nanos() as u64),
                         alloc_ns: 0,
                         write_ns,
                         reused_slot: false,
@@ -766,7 +813,7 @@ impl ValueLog {
                         .last_packed_alloc_size
                         .store(alloc_size, Ordering::Release);
                 }
-                let alloc_start = std::time::Instant::now();
+                let alloc_start = measure_stats.then(std::time::Instant::now);
                 let (offset, reused_slot) = {
                     let mut free_slots = state
                         .free_slots
@@ -774,16 +821,16 @@ impl ValueLog {
                         .expect("value log free list poisoned");
                     allocate_vfs_blob_offset(state, &mut free_slots, alloc_size)
                 };
-                let alloc_ns = alloc_start.elapsed().as_nanos() as u64;
-                let write_start = std::time::Instant::now();
+                let alloc_ns = alloc_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                let write_start = measure_stats.then(std::time::Instant::now);
                 if !values.is_empty() {
                     state.vfs.write(offset, values);
                 }
-                let write_ns = write_start.elapsed().as_nanos() as u64;
+                let write_ns = write_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
                 Ok((
                     offset as u64,
                     AppendValueStats {
-                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        total_ns: total_start.map_or(0, |start| start.elapsed().as_nanos() as u64),
                         alloc_ns,
                         write_ns,
                         reused_slot,
@@ -798,7 +845,7 @@ impl ValueLog {
                         .last_packed_alloc_size
                         .store(alloc_size, Ordering::Release);
                 }
-                let alloc_start = std::time::Instant::now();
+                let alloc_start = measure_stats.then(std::time::Instant::now);
                 let (offset, reused_slot) = {
                     let mut free_slots = state
                         .free_slots
@@ -806,16 +853,16 @@ impl ValueLog {
                         .expect("value log free list poisoned");
                     allocate_chunked_blob_offset(state, &mut free_slots, alloc_size)
                 };
-                let alloc_ns = alloc_start.elapsed().as_nanos() as u64;
-                let write_start = std::time::Instant::now();
+                let alloc_ns = alloc_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
+                let write_start = measure_stats.then(std::time::Instant::now);
                 if !values.is_empty() {
                     chunked_write_all_at(state, offset, values)?;
                 }
-                let write_ns = write_start.elapsed().as_nanos() as u64;
+                let write_ns = write_start.map_or(0, |start| start.elapsed().as_nanos() as u64);
                 Ok((
                     offset as u64,
                     AppendValueStats {
-                        total_ns: total_start.elapsed().as_nanos() as u64,
+                        total_ns: total_start.map_or(0, |start| start.elapsed().as_nanos() as u64),
                         alloc_ns,
                         write_ns,
                         reused_slot,
@@ -837,8 +884,9 @@ impl ValueLog {
     pub(crate) fn append_value_with_stats(
         &self,
         value: &[u8],
+        measure_stats: bool,
     ) -> io::Result<(DurableValueRef, AppendValueStats)> {
-        let (blob_pos, stats) = self.append_blob_with_stats(value)?;
+        let (blob_pos, stats) = self.append_blob_with_stats(value, measure_stats)?;
         Ok(DurableValueRef {
             blob_pos,
             value_len: value.len() as u32,

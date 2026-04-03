@@ -52,7 +52,8 @@ pub use range_scan::{ScanIter, ScanReturnField};
 pub use tree::{
     BfTree, DurableValueLogVacuumConfig, DurableValueLogVacuumHandle, LeafInsertResult,
     MaintenanceWorkerConfig, MaintenanceWorkerHandle, OwnedWriteBatch, PageDeltaLogPruneStats,
-    PageDeltaLogStats, PointReadHitStats, ScanIterError, WalMetrics, WriteBatch, WriteBatchError,
+    PageDeltaLogStats, PointReadHitStats, ReadIoStats, ScanIterError, WalMetrics, WriteBatch,
+    WriteBatchError,
 };
 pub use wal::WalReader;
 

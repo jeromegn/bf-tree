@@ -286,6 +286,7 @@ impl BfTree {
             point_overlay_materialize_cursor,
             deferred_admission_oldest_pos: AtomicU64::new(u64::MAX),
             leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            dirty_hot_leaf_count: AtomicU64::new(0),
             dirty_hot_leaf_maybe_present: AtomicBool::new(false),
             leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
             leaf_materialize_cursor: AtomicU64::new(0),
@@ -310,6 +311,7 @@ impl BfTree {
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
+            read_io_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -501,6 +503,7 @@ impl BfTree {
             point_overlay_materialize_cursor,
             deferred_admission_oldest_pos: AtomicU64::new(u64::MAX),
             leaf_external_value_oldest_pos: AtomicU64::new(u64::MAX),
+            dirty_hot_leaf_count: AtomicU64::new(0),
             dirty_hot_leaf_maybe_present: AtomicBool::new(false),
             leaf_stabilize_last_wal_bytes: AtomicU64::new(0),
             leaf_materialize_cursor: AtomicU64::new(0),
@@ -525,6 +528,7 @@ impl BfTree {
             tombstones: rapid_dash_set(),
             tombstones_maybe_present: AtomicBool::new(false),
             point_read_hit_counters: Default::default(),
+            read_io_counters: Default::default(),
             #[cfg(any(feature = "metrics-rt-debug-all", feature = "metrics-rt-debug-timer"))]
             metrics_recorder: Some(Arc::new(ThreadLocal::new())),
         })
@@ -562,7 +566,7 @@ impl BfTree {
             if !pid.is_id() {
                 continue;
             }
-            if let Ok(guard) = entry.try_read() {
+            if let Ok(guard) = entry.page_location().try_read() {
                 let offset = match guard.as_ref() {
                     PageLocation::Base(offset) => *offset,
                     PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
@@ -649,7 +653,7 @@ impl BfTree {
             if !pid.is_id() {
                 continue;
             }
-            let guard = entry.read();
+            let guard = entry.page_location().read();
             let offset = match guard.as_ref() {
                 PageLocation::Base(offset) => *offset,
                 PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
@@ -745,7 +749,7 @@ impl BfTree {
         let page_table_iter = self.storage.page_table.iter();
         for (entry, pid) in page_table_iter {
             assert!(pid.is_id());
-            match entry.try_read().unwrap().as_ref() {
+            match entry.page_location().try_read().unwrap().as_ref() {
                 PageLocation::Base(base) => leaf_mapping.push((pid, *base)),
                 PageLocation::Full(_) | PageLocation::Mini(_) => {
                     unreachable!("Circular buffer should already be drained!")

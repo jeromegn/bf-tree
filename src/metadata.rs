@@ -166,7 +166,7 @@ impl BfTree {
         let page_table_iter = self.storage.page_table.iter();
         for (entry, pid) in page_table_iter {
             if pid.is_id() {
-                if let Ok(guard) = entry.try_read() {
+                if let Ok(guard) = entry.page_location().try_read() {
                     match *guard {
                         PageLocation::Base(offset) => {
                             leaf_mappings.push((pid.raw(), offset));

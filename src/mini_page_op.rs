@@ -20,7 +20,7 @@ use crate::{
     page_delta_log::PageDeltaLog,
     range_scan::{ScanError, ScanPosition, ScanReturnField},
     sealed_overlay::SealedOverlayStore,
-    storage::{LeafStorage, PageLocation},
+    storage::{LeafStorage, PageFenceBounds, PageLocation, PageTableEntry},
     tree::{key_value_physical_size, WalMetrics},
     utils::stats::LeafStats,
     utils::{
@@ -278,6 +278,7 @@ pub(crate) trait LeafOperations {
 /// Page table read locked entry.
 pub(crate) struct LeafEntrySLocked<'a> {
     raw_guard: RwLockReadGuard<'a, PageLocation>,
+    page_entry: &'a PageTableEntry,
     #[cfg(feature = "tracing")]
     pid: PageID,
     file_handle: &'a dyn VfsImpl,
@@ -303,6 +304,8 @@ impl LeafOperations for LeafEntrySLocked<'_> {
                 let mut buffer = TmpBuffer::new(self.tmp_buffer_size);
                 let slice = buffer.as_u8_slice_mut();
                 self.file_handle.read(offset, slice);
+                self.page_entry
+                    .update_fence_bounds_from_leaf(buffer.as_leaf_node());
 
                 self.tmp_buffer = Some(buffer);
                 self.load_base_page(offset)
@@ -314,17 +317,32 @@ impl LeafOperations for LeafEntrySLocked<'_> {
 impl<'a> LeafEntrySLocked<'a> {
     pub(crate) fn new(
         guard: RwLockReadGuard<'a, PageLocation>,
+        page_entry: &'a PageTableEntry,
         #[cfg(feature = "tracing")] pid: PageID,
         file_handle: &'a dyn VfsImpl,
         leaf_page_size: usize,
     ) -> Self {
         Self {
             raw_guard: guard,
+            page_entry,
             #[cfg(feature = "tracing")]
             pid,
             file_handle,
             tmp_buffer_size: leaf_page_size,
             tmp_buffer: None,
+        }
+    }
+
+    pub(crate) fn base_fence_bounds_hint(&self) -> Option<PageFenceBounds> {
+        match self.raw_guard.deref() {
+            PageLocation::Base(_) => match self.tmp_buffer.as_ref() {
+                Some(buffer) => Some(PageFenceBounds::from_leaf(buffer.as_leaf_node())),
+                None => match self.page_entry.cached_fence_bounds() {
+                    PageFenceBounds::Unknown => None,
+                    bounds => Some(bounds),
+                },
+            },
+            _ => None,
         }
     }
 
@@ -334,6 +352,7 @@ impl<'a> LeafEntrySLocked<'a> {
             Ok(g) => {
                 let x = LeafEntryXLocked {
                     raw_guard: g,
+                    page_entry: self.page_entry,
                     #[cfg(feature = "tracing")]
                     pid: self.pid,
                     file_handle: self.file_handle,
@@ -376,6 +395,7 @@ pub(crate) enum ReadResult {
 /// Page table write locked entry.
 pub(crate) struct LeafEntryXLocked<'a> {
     raw_guard: RwLockWriteGuard<'a, PageLocation>,
+    page_entry: &'a PageTableEntry,
     #[cfg(feature = "tracing")]
     pid: PageID,
     file_handle: &'a dyn VfsImpl,
@@ -414,6 +434,8 @@ impl Drop for LeafEntryXLocked<'_> {
                 };
                 let slice = b.as_u8_slice();
                 file_handle.write(offset, slice);
+                self.page_entry
+                    .update_fence_bounds_from_leaf(b.as_leaf_node());
             }
         }
     }
@@ -437,6 +459,8 @@ impl LeafOperations for LeafEntryXLocked<'_> {
                 let mut buffer = TmpBuffer::new(self.tmp_buffer_size);
                 let slice = buffer.as_u8_slice_mut();
                 self.file_handle.read(offset, slice);
+                self.page_entry
+                    .update_fence_bounds_from_leaf(buffer.as_leaf_node());
 
                 self.tmp_buffer = Some(buffer);
 
@@ -453,12 +477,14 @@ impl LeafOperations for LeafEntryXLocked<'_> {
 impl<'a> LeafEntryXLocked<'a> {
     pub(crate) fn new(
         raw_guard: RwLockWriteGuard<'a, PageLocation>,
+        page_entry: &'a PageTableEntry,
         #[cfg(feature = "tracing")] page_id: PageID,
         file_handle: &'a dyn VfsImpl,
         tmp_buffer_size: usize,
     ) -> Self {
         Self {
             raw_guard,
+            page_entry,
             file_handle,
             #[cfg(feature = "tracing")]
             pid: page_id,
@@ -470,18 +496,35 @@ impl<'a> LeafEntryXLocked<'a> {
 
     /// Set the page location directly. Used by flush to atomically swap Base offsets.
     pub(crate) fn set_page_location(&mut self, loc: PageLocation) {
-        *self.raw_guard.deref_mut() = loc;
+        *self.raw_guard.deref_mut() = loc.clone();
+        match loc {
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => self
+                .page_entry
+                .update_fence_bounds_from_leaf(self.load_cache_page(ptr)),
+            PageLocation::Base(_) => {
+                if let Some(ref buffer) = self.tmp_buffer {
+                    self.page_entry
+                        .update_fence_bounds_from_leaf(buffer.as_leaf_node());
+                } else {
+                    self.page_entry.clear_fence_bounds();
+                }
+            }
+            PageLocation::Null => self.page_entry.clear_fence_bounds(),
+        }
     }
 
     pub(crate) fn with_buffer(
         raw_guard: RwLockWriteGuard<'a, PageLocation>,
+        page_entry: &'a PageTableEntry,
         file_handle: &'a dyn VfsImpl,
         #[cfg(feature = "tracing")] page_id: PageID,
         tmp_buffer_size: usize,
         leaf_buffer: *mut LeafNode,
     ) -> Self {
+        page_entry.update_fence_bounds_from_leaf(unsafe { &*leaf_buffer });
         Self {
             raw_guard,
+            page_entry,
             file_handle,
             #[cfg(feature = "tracing")]
             pid: page_id,
@@ -493,6 +536,19 @@ impl<'a> LeafEntryXLocked<'a> {
 
     pub(crate) fn set_skip_writeback(&mut self, skip: bool) {
         self.skip_writeback = skip;
+    }
+
+    pub(crate) fn base_fence_bounds_hint(&self) -> Option<PageFenceBounds> {
+        match self.raw_guard.deref() {
+            PageLocation::Base(_) => match self.tmp_buffer.as_ref() {
+                Some(buffer) => Some(PageFenceBounds::from_leaf(buffer.as_leaf_node())),
+                None => match self.page_entry.cached_fence_bounds() {
+                    PageFenceBounds::Unknown => None,
+                    bounds => Some(bounds),
+                },
+            },
+            _ => None,
+        }
     }
 
     #[allow(dead_code)]
@@ -1089,6 +1145,8 @@ impl<'a> LeafEntryXLocked<'a> {
                 let mut buffer = TmpBuffer::new(self.tmp_buffer_size);
                 let slice = buffer.as_u8_slice_mut();
                 self.file_handle.read(offset, slice);
+                self.page_entry
+                    .update_fence_bounds_from_leaf(buffer.as_leaf_node());
 
                 self.tmp_buffer = Some(buffer);
 
@@ -1447,7 +1505,18 @@ impl<'a> LeafEntryXLocked<'a> {
     pub(crate) fn create_cache_page_loc(&mut self, cache_page_loc: PageLocation) {
         // (1) we don't need to manually flush buffer here, it will auto evict when the lock drops.
         // (2) It's possible that we are already mini page, due to mini page grow.
-        let _old_loc = std::mem::replace(self.raw_guard.deref_mut(), cache_page_loc);
+        let _old_loc = std::mem::replace(self.raw_guard.deref_mut(), cache_page_loc.clone());
+        if let Some(ref buffer) = self.tmp_buffer {
+            self.page_entry
+                .update_fence_bounds_from_leaf(buffer.as_leaf_node());
+            return;
+        }
+        match cache_page_loc {
+            PageLocation::Mini(ptr) | PageLocation::Full(ptr) => self
+                .page_entry
+                .update_fence_bounds_from_leaf(self.load_cache_page(ptr)),
+            PageLocation::Base(_) | PageLocation::Null => self.page_entry.clear_fence_bounds(),
+        }
     }
 
     pub(crate) fn change_to_base_loc(&mut self) {
@@ -1457,8 +1526,17 @@ impl<'a> LeafEntryXLocked<'a> {
                 panic!("the page is already base page!");
             }
             PageLocation::Mini(ptr) | PageLocation::Full(ptr) => {
-                let mini_page = self.load_cache_page_mut(ptr);
-                let offset = mini_page.next_level.as_offset();
+                let offset = {
+                    let mini_page = self.load_cache_page_mut(ptr);
+                    let offset = mini_page.next_level.as_offset();
+                    if let Some(ref buffer) = self.tmp_buffer {
+                        self.page_entry
+                            .update_fence_bounds_from_leaf(buffer.as_leaf_node());
+                    } else {
+                        self.page_entry.update_fence_bounds_from_leaf(mini_page);
+                    }
+                    offset
+                };
                 let base_loc = PageLocation::Base(offset);
 
                 let _old_loc = std::mem::replace(self.raw_guard.deref_mut(), base_loc);
@@ -1471,6 +1549,7 @@ impl<'a> LeafEntryXLocked<'a> {
     // Change the mapping entry to null
     pub(crate) fn change_to_null_loc(&mut self) {
         let _old_loc = std::mem::replace(self.raw_guard.deref_mut(), PageLocation::Null);
+        self.page_entry.clear_fence_bounds();
     }
 
     pub(crate) fn get_disk_offset(&self) -> u64 {

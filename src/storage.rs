@@ -20,7 +20,13 @@ use crate::{
     utils::{rw_lock::RwLock, MappingTable},
     Config, StorageBackend,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
 
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub(crate) enum PageLocation {
@@ -37,6 +43,93 @@ impl From<CircularBufferError> for TreeError {
             CircularBufferError::Full => TreeError::CircularBufferFull,
             CircularBufferError::EmptyAlloc => unreachable!(),
         }
+    }
+}
+
+pub(crate) struct PageTableEntry {
+    page_location: RwLock<PageLocation>,
+    dirty_hot_leaf: AtomicBool,
+    fence_bounds: RwLock<PageFenceBounds>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum PageFenceBounds {
+    #[default]
+    Unknown,
+    NoFence,
+    Bounded {
+        low_fence: Vec<u8>,
+        high_fence: Vec<u8>,
+    },
+}
+
+impl PageFenceBounds {
+    pub(crate) fn from_leaf(leaf: &LeafNode) -> Self {
+        if !leaf.has_fence() {
+            Self::NoFence
+        } else {
+            Self::Bounded {
+                low_fence: leaf.get_low_fence_key(),
+                high_fence: leaf.get_high_fence_key(),
+            }
+        }
+    }
+
+    pub(crate) fn contains_key(&self, key: &[u8]) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::NoFence => Some(true),
+            Self::Bounded {
+                low_fence,
+                high_fence,
+            } => {
+                let above_low = low_fence.is_empty() || low_fence.as_slice() <= key;
+                let below_high = high_fence.is_empty() || key < high_fence.as_slice();
+                Some(above_low && below_high)
+            }
+        }
+    }
+}
+
+impl PageTableEntry {
+    fn new(page_location: PageLocation) -> Self {
+        Self {
+            page_location: RwLock::new(page_location),
+            dirty_hot_leaf: AtomicBool::new(false),
+            fence_bounds: RwLock::new(PageFenceBounds::Unknown),
+        }
+    }
+
+    pub(crate) fn mark_dirty_hot_leaf(&self) -> bool {
+        !self.dirty_hot_leaf.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn clear_dirty_hot_leaf(&self) -> bool {
+        self.dirty_hot_leaf.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn dirty_hot_leaf(&self) -> bool {
+        self.dirty_hot_leaf.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn page_location(&self) -> &RwLock<PageLocation> {
+        &self.page_location
+    }
+
+    pub(crate) fn cached_fence_bounds(&self) -> PageFenceBounds {
+        self.fence_bounds.read().clone()
+    }
+
+    pub(crate) fn cached_fence_contains_key(&self, key: &[u8]) -> Option<bool> {
+        self.fence_bounds.read().contains_key(key)
+    }
+
+    pub(crate) fn update_fence_bounds_from_leaf(&self, leaf: &LeafNode) {
+        *self.fence_bounds.write() = PageFenceBounds::from_leaf(leaf);
+    }
+
+    pub(crate) fn clear_fence_bounds(&self) {
+        *self.fence_bounds.write() = PageFenceBounds::Unknown;
     }
 }
 
@@ -58,7 +151,7 @@ impl<'a> PageTableIter<'a> {
 }
 
 impl<'a> Iterator for PageTableIter<'a> {
-    type Item = (&'a RwLock<PageLocation>, PageID);
+    type Item = (&'a PageTableEntry, PageID);
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.cur_id == self.high_id {
@@ -73,7 +166,7 @@ impl<'a> Iterator for PageTableIter<'a> {
 }
 
 pub(crate) struct PageTable {
-    table: MappingTable<RwLock<PageLocation>>,
+    table: MappingTable<PageTableEntry>,
     vfs: Arc<dyn VfsImpl>,
     pub(crate) config: Arc<Config>,
 }
@@ -93,7 +186,7 @@ impl PageTable {
         vfs: Arc<dyn VfsImpl>,
         config: Arc<Config>,
     ) -> Self {
-        let mapping = mapping.map(|(pid, loc)| (pid.as_id(), RwLock::new(loc)));
+        let mapping = mapping.map(|(pid, loc)| (pid.as_id(), PageTableEntry::new(loc)));
         Self {
             table: MappingTable::new_from_iter(mapping),
             vfs,
@@ -101,12 +194,16 @@ impl PageTable {
         }
     }
 
+    pub(crate) fn get_entry(&self, pid: &PageID) -> &PageTableEntry {
+        self.table.get(pid.as_id())
+    }
+
     pub(crate) fn get(&self, pid: &PageID) -> LeafEntrySLocked<'_> {
-        let id = pid.as_id();
-        let v = self.table.get(id);
-        let v = v.read();
+        let entry = self.get_entry(pid);
+        let v = entry.page_location().read();
         LeafEntrySLocked::new(
             v,
+            entry,
             #[cfg(feature = "tracing")]
             *pid,
             self.vfs.as_ref(),
@@ -115,11 +212,11 @@ impl PageTable {
     }
 
     pub(crate) fn get_mut(&self, pid: &PageID) -> LeafEntryXLocked<'_> {
-        let id = pid.as_id();
-        let v = self.table.get(id);
-        let v = v.write();
+        let entry = self.get_entry(pid);
+        let v = entry.page_location().write();
         LeafEntryXLocked::new(
             v,
+            entry,
             #[cfg(feature = "tracing")]
             *pid,
             self.vfs.as_ref(),
@@ -129,11 +226,11 @@ impl PageTable {
 
     /// Non-blocking try_get_mut. Returns None if the page is already locked.
     pub(crate) fn try_get_mut(&self, pid: &PageID) -> Option<LeafEntryXLocked<'_>> {
-        let id = pid.as_id();
-        let v = self.table.get(id);
-        let v = v.try_write().ok()?;
+        let entry = self.get_entry(pid);
+        let v = entry.page_location().try_write().ok()?;
         Some(LeafEntryXLocked::new(
             v,
+            entry,
             #[cfg(feature = "tracing")]
             *pid,
             self.vfs.as_ref(),
@@ -146,13 +243,14 @@ impl PageTable {
     pub(crate) fn alloc_base_page_mapping(&self) -> (PageID, LeafEntryXLocked<'_>) {
         counter!(AllocDiskID);
         let loc = PageLocation::Base(self.vfs.alloc_offset(self.config.leaf_page_size)); // Allocate space in disk for a full leaf page
-        let entry = RwLock::new(loc);
+        let entry = PageTableEntry::new(loc);
         let (id, value) = self.table.insert(entry);
         let pid = PageID::from_id(id);
-        let lock_guard = value.try_write().unwrap();
+        let lock_guard = value.page_location().try_write().unwrap();
         let base_ptr = LeafNode::make_base_page(self.config.leaf_page_size);
         let x_locked = LeafEntryXLocked::with_buffer(
             lock_guard,
+            value,
             self.vfs.as_ref(),
             #[cfg(feature = "tracing")]
             pid,
@@ -183,13 +281,14 @@ impl PageTable {
                 panic!("Expecting to insert a new mini-page into mapping table but got a full/base page.");
             }
         }
-        let entry = RwLock::new(mini_loc);
+        let entry = PageTableEntry::new(mini_loc);
         let (id, value) = self.table.insert(entry);
         let pid = PageID::from_id(id);
-        let lock_guard = value.try_write().unwrap();
+        let lock_guard = value.page_location().try_write().unwrap();
 
         let x_locked = LeafEntryXLocked::new(
             lock_guard,
+            value,
             #[cfg(feature = "tracing")]
             pid,
             self.vfs.as_ref(),
@@ -425,15 +524,71 @@ pub(crate) fn make_vfs(
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
-    use super::{PageLocation, PageTable};
+    use super::{PageFenceBounds, PageLocation, PageTable};
     use crate::{
         fs::{MemoryVfs, VfsImpl},
         mini_page_op::LeafOperations,
+        nodes::leaf_node::MiniPageNextLevel,
         utils::MappingTable,
         Config,
     };
+
+    struct CountingMemoryVfs {
+        inner: MemoryVfs,
+        reads: AtomicUsize,
+    }
+
+    impl CountingMemoryVfs {
+        fn new() -> Self {
+            Self {
+                inner: MemoryVfs::new(),
+                reads: AtomicUsize::new(0),
+            }
+        }
+
+        fn read_count(&self) -> usize {
+            self.reads.load(Ordering::Acquire)
+        }
+
+        fn reset_reads(&self) {
+            self.reads.store(0, Ordering::Release);
+        }
+    }
+
+    impl VfsImpl for CountingMemoryVfs {
+        fn read(&self, offset: usize, buf: &mut [u8]) {
+            self.reads.fetch_add(1, Ordering::AcqRel);
+            self.inner.read(offset, buf);
+        }
+
+        fn write(&self, offset: usize, buf: &[u8]) {
+            self.inner.write(offset, buf);
+        }
+
+        fn alloc_offset(&self, size: usize) -> usize {
+            self.inner.alloc_offset(size)
+        }
+
+        fn dealloc_offset(&self, offset: usize) {
+            self.inner.dealloc_offset(offset);
+        }
+
+        fn flush(&self) {
+            self.inner.flush();
+        }
+
+        fn open(_path: impl AsRef<std::path::Path>) -> Self
+        where
+            Self: Sized,
+        {
+            Self::new()
+        }
+    }
 
     #[test]
     fn page_table_de_ser_round_trip() {
@@ -458,8 +613,8 @@ mod tests {
             assert_eq!(a.0, b.1);
         }
 
-        let pt_iter = table.iter().map(|(lock, pid)| {
-            let loc = lock.try_read().unwrap();
+        let pt_iter = table.iter().map(|(entry, pid)| {
+            let loc = entry.page_location().try_read().unwrap();
             (pid, loc.clone())
         });
 
@@ -475,5 +630,43 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn base_leaf_fence_cache_survives_relock_without_reloading_disk() {
+        let vfs = Arc::new(CountingMemoryVfs::new());
+        let config = Arc::new(Config::default());
+        let table = PageTable {
+            table: MappingTable::new(16),
+            vfs: vfs.clone(),
+            config: config.clone(),
+        };
+
+        let (pid, mut leaf) = table.alloc_base_page_mapping();
+        let base = leaf.load_base_page_mut();
+        base.initialize(
+            b"key_1000",
+            b"key_2000",
+            config.leaf_page_size,
+            MiniPageNextLevel::new_null(),
+            true,
+            false,
+        );
+        drop(leaf);
+
+        vfs.reset_reads();
+        let leaf = table.get(&pid);
+        assert_eq!(
+            leaf.base_fence_bounds_hint(),
+            Some(PageFenceBounds::Bounded {
+                low_fence: b"key_1000".to_vec(),
+                high_fence: b"key_2000".to_vec(),
+            })
+        );
+        assert_eq!(
+            vfs.read_count(),
+            0,
+            "cached fence lookup should not reload the base page"
+        );
     }
 }
